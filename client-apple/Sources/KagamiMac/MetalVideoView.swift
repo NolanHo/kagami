@@ -124,12 +124,17 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
 
     private func applyPointerLock(_ locked: Bool) {
         if locked {
-            // Center cursor inside window before detaching so NSTrackingArea never drops mouseMoved near edges
-            if let win = self.window, let screen = win.screen ?? NSScreen.main {
+            // Center cursor inside THIS window using Primary Screen height for Cocoa -> Quartz Y flip!
+            // (Using `win.screen.frame.maxY` on a secondary/external monitor warps to the wrong display
+            // so the next click hits another app and immediately kicks the user out of the game!)
+            if let win = self.window, let primaryH = NSScreen.screens.first?.frame.height {
+                NSApp.activate(ignoringOtherApps: true)
+                win.makeKeyAndOrderFront(nil)
                 win.acceptsMouseMovedEvents = true
                 win.makeFirstResponder(self)
-                let centerWin = CGPoint(x: win.frame.midX, y: win.frame.midY)
-                let cgPoint = CGPoint(x: centerWin.x, y: screen.frame.maxY - centerWin.y)
+                let winRect = win.convertToScreen(self.convert(self.bounds, to: nil))
+                let centerCocoa = CGPoint(x: winRect.midX, y: winRect.midY)
+                let cgPoint = CGPoint(x: centerCocoa.x, y: primaryH - centerCocoa.y)
                 CGWarpMouseCursorPosition(cgPoint)
             }
             CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
