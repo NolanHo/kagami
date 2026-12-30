@@ -34,6 +34,7 @@ public final class QuicTransport {
     private var group: NWConnectionGroup?
     private var controlConn: NWConnection?
     private var inputConn: NWConnection?
+    private var videoConn: NWConnection?
     private var audioConn: NWConnection?
     private var pingTimer: DispatchSourceTimer?
 
@@ -64,10 +65,10 @@ public final class QuicTransport {
     public func connect() {
         let quicOptions = NWProtocolQUIC.Options(alpn: [KagamiProtocol.alpn])
         quicOptions.direction = .bidirectional
-        quicOptions.initialMaxStreamsBidirectional = 16
-        quicOptions.initialMaxStreamsUnidirectional = 512
-        quicOptions.initialMaxData = 16 * 1024 * 1024
-        quicOptions.initialMaxStreamDataUnidirectional = 8 * 1024 * 1024
+        quicOptions.initialMaxStreamsBidirectional = 64
+        quicOptions.initialMaxStreamsUnidirectional = 65535
+        quicOptions.initialMaxData = 64 * 1024 * 1024
+        quicOptions.initialMaxStreamDataUnidirectional = 16 * 1024 * 1024
         quicOptions.initialMaxStreamDataBidirectionalLocal = 1 * 1024 * 1024
         quicOptions.initialMaxStreamDataBidirectionalRemote = 1 * 1024 * 1024
 
@@ -138,10 +139,12 @@ public final class QuicTransport {
     public func disconnect() {
         pingTimer?.cancel()
         pingTimer = nil
+        videoConn?.cancel()
         audioConn?.cancel()
         controlConn?.cancel()
         inputConn?.cancel()
         group?.cancel()
+        videoConn = nil
         audioConn = nil
         controlConn = nil
         inputConn = nil
@@ -363,6 +366,8 @@ public final class QuicTransport {
             }
             switch kind {
             case KagamiProtocol.streamVideo:
+                self.videoConn?.cancel()
+                self.videoConn = conn
                 self.readVideoUniStream(conn, prefix: first)
             case KagamiProtocol.streamAudio:
                 self.audioConn?.cancel()

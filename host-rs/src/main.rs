@@ -581,23 +581,22 @@ impl ClientStreams {
     fn attach(&mut self, conn: quinn::Connection, session: Arc<RunningSession>) {
         self.detach();
 
-        // Spawn Video fan-out task using MoQ-style GOP-per-QUIC-uni-stream:
-        // - Every IDR keyframe opens a fresh QUIC uni-stream (zero cross-GOP HOL blocking).
-        // - Subsequent P-frames in the same GOP are written sequentially on that exact stream,
-        //   guaranteeing 100% strict decode order in Apple VideoToolbox during 60fps cutscenes!
-        // - Lossless PNG refinement frames are independent and sent on their own uni-stream.
+        // Spawn persistent QUIC uni-stream for video + inline lossless PNG frames.
+        // Keeping ONE stream per session (only rotating on real `Lagged` congestion or write error)
+        // avoids exhausting Apple Network.framework's uni-stream credits after ~20 min of gameplay,
+        // while still guaranteeing 100% strict decode order and instant recovery on congestion!
         let mut v_rx = session.video_bcast.subscribe();
         let v_conn = conn.clone();
         let v_sess = session.clone();
         let v_task = tokio::spawn(async move {
-            let mut gop_stream: Option<quinn::SendStream> = None;
+            let mut video_stream: Option<quinn::SendStream> = None;
             loop {
                 let pkt = match v_rx.recv().await {
                     Ok(p) => p,
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        debug!(skipped = n, "Dropped lagged frames -> closing GOP stream and requesting IDR");
-                        if let Some(mut old) = gop_stream.take() {
-                            let _ = old.finish();
+                        debug!(skipped = n, "Dropped lagged frames -> rotating video uni-stream and requesting IDR");
+                        if let Some(mut old) = video_stream.take() {
+                            let _ = old.reset(0u32.into());
                         }
                         v_sess.request_keyframe_and_refresh();
                         continue;
@@ -610,50 +609,38 @@ impl ClientStreams {
 
                 let header = pkt.encode_header();
                 let payload = pkt.payload.clone();
-
-                // Independent lossless refinement PNG -> standalone uni-stream
-                if pkt.frame_kind == FRAME_KIND_LOSSLESS_PNG {
-                    let c = v_conn.clone();
-                    tokio::spawn(async move {
-                        if let Ok(mut uni) = c.open_uni().await {
-                            if uni.write_all(&header).await.is_ok()
-                                && uni.write_all(&payload).await.is_ok()
-                            {
-                                let _ = uni.finish();
-                            }
-                        }
-                    });
-                    continue;
-                }
-
+                let is_lossless = pkt.frame_kind == FRAME_KIND_LOSSLESS_PNG;
                 let is_keyframe = (pkt.flags & FLAG_KEYFRAME) != 0;
-                if is_keyframe {
-                    // Finish previous GOP stream cleanly so it never blocks the new GOP
-                    if let Some(mut old) = gop_stream.take() {
-                        let _ = old.finish();
+
+                if video_stream.is_none() {
+                    if !is_keyframe && !is_lossless {
+                        // Wait for first IDR keyframe before opening the persistent video stream
+                        v_sess.request_keyframe_and_refresh();
+                        continue;
                     }
-                    match v_conn.open_uni().await {
-                        Ok(uni) => {
+                    match tokio::time::timeout(Duration::from_secs(3), v_conn.open_uni()).await {
+                        Ok(Ok(uni)) => {
                             let _ = uni.set_priority(0);
-                            gop_stream = Some(uni);
+                            video_stream = Some(uni);
                         }
-                        Err(_) => break,
+                        Ok(Err(_)) => break,
+                        Err(_) => {
+                            warn!("Timed out waiting for QUIC uni-stream credit from client");
+                            break;
+                        }
                     }
                 }
 
-                if let Some(uni) = gop_stream.as_mut() {
+                if let Some(uni) = video_stream.as_mut() {
                     if uni.write_all(&header).await.is_err()
                         || uni.write_all(&payload).await.is_err()
                     {
-                        gop_stream = None;
+                        video_stream = None;
                         v_sess.request_keyframe_and_refresh();
                     }
-                } else {
-                    // Waiting for first IDR keyframe before starting a GOP stream
-                    v_sess.request_keyframe_and_refresh();
                 }
             }
-            if let Some(mut old) = gop_stream.take() {
+            if let Some(mut old) = video_stream.take() {
                 let _ = old.finish();
             }
         });
