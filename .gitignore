@@ -1,0 +1,19 @@
+# Target & build artifacts
+/host-rs/target/
+/client-apple/.build/
+/client-apple/.swiftpm/
+*.xcworkspace/
+*.xcodeproj/
+DerivedData/
+
+# OS & editor files
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
+
+# Runtime certs & logs
+*.pem
+*.key
+*.log
