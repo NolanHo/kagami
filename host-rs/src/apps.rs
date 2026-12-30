@@ -222,7 +222,7 @@ pub fn discover_apps(config_dir: &Path) -> Vec<AppSpec> {
                     id: "l4d2".to_string(),
                     name: "Left 4 Dead 2".to_string(),
                     category: "FPS".to_string(),
-                    description: "原生 Linux Vulkan + 24Mbps 低延迟流（进游戏后按 ⌘G 锁定视角鼠标，支持 WASD/射击/滚轮切枪）".to_string(),
+                    description: "原生 Linux Vulkan + 16Mbps 低延迟流（进游戏后按 ⌘G 锁定视角鼠标，⌘F 全屏，⌘I 状态条）".to_string(),
                     default_width: 1600,
                     default_height: 900,
                 },
@@ -236,20 +236,36 @@ pub fn discover_apps(config_dir: &Path) -> Vec<AppSpec> {
         }
     }
 
-    // 3. Auto-add Steam (Big Picture / Windowed) if installed
+    // 3. Auto-add Steam (Big Picture) if installed.
+    // Steam is single-instance per user: if an idle Steam is already running on KDE (:0),
+    // gracefully hand it over so Big Picture renders inside this headless labwc session
+    // instead of silently forwarding to KDE and leaving a blank headless screen!
     if Path::new("/usr/bin/steam").exists() && seen_ids.insert("steam".to_string()) {
+        let takeover_cmd = concat!(
+            "if pgrep -u \"$USER\" -x steam >/dev/null 2>&1; then ",
+            "/usr/bin/steam -shutdown >/dev/null 2>&1 || true; ",
+            "for _ in $(seq 1 15); do pgrep -u \"$USER\" -x steam >/dev/null 2>&1 || break; sleep 0.2; done; ",
+            "if pgrep -u \"$USER\" -x steam >/dev/null 2>&1; then ",
+            "pkill -9 -u \"$USER\" -x steam 2>/dev/null || true; ",
+            "pkill -9 -u \"$USER\" -x steamwebhelper 2>/dev/null || true; ",
+            "sleep 0.5; ",
+            "fi; ",
+            "fi; ",
+            "rm -f \"$HOME/.steampid\" \"$HOME/.steam/steam.pid\" 2>/dev/null || true; ",
+            "exec /usr/bin/steam -tenfoot -fulldesktopres"
+        );
         specs.push(AppSpec {
             entry: AppEntry {
                 id: "steam".to_string(),
-                name: "Steam".to_string(),
+                name: "Steam 大屏幕".to_string(),
                 category: "Launcher".to_string(),
-                description: "Launch Steam games (e.g. Left 4 Dead 2, Strategy) in headless display".to_string(),
-                default_width: 1920,
-                default_height: 1080,
+                description: "自动接管后台 Steam 并在无头窗口启动 Big Picture（可浏览并启动 Steam 库内所有游戏）".to_string(),
+                default_width: 1600,
+                default_height: 900,
             },
             launch: AppLaunchKind::HeadlessCommand {
-                command: "/usr/bin/steam".to_string(),
-                args: vec!["-tenfoot".to_string()],
+                command: "/usr/bin/bash".to_string(),
+                args: vec!["-lc".to_string(), takeover_cmd.to_string()],
                 working_dir: None,
                 env: HashMap::new(),
             },

@@ -165,6 +165,26 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
         return latestPixelBuffer != nil
     }
 
+    public func clearPixelBuffer() {
+        frameLock.lock()
+        latestPixelBuffer = nil
+        frameLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            self?.needsDisplay = true
+        }
+    }
+
+    public func forceRedraw() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.needsDisplay = true
+            if self.bounds.width > 0 && self.bounds.height > 0 {
+                self.draw()
+            }
+        }
+    }
+
     public func updatePixelBuffer(_ pb: CVPixelBuffer) {
         frameLock.lock()
         latestPixelBuffer = pb
@@ -511,8 +531,14 @@ public struct MetalVideoRepresentable: NSViewRepresentable {
         if KagamiMetalNSView.activeViewForDiag !== nsView {
             KagamiDiagLog.write("MetalVideoRepresentable.rebindView")
             bindView(nsView)
-        } else if !nsView.hasPixelBuffer, let existing = session.latestPixelBuffer {
-            nsView.updatePixelBuffer(existing)
+        }
+        if let existing = session.latestPixelBuffer {
+            if !nsView.hasPixelBuffer {
+                nsView.updatePixelBuffer(existing)
+            }
+        } else if nsView.hasPixelBuffer {
+            // Clear stale frame from previous game so it never ghosts behind the next app's loading screen!
+            nsView.clearPixelBuffer()
         }
     }
 }

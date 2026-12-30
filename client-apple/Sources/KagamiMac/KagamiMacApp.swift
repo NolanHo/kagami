@@ -978,6 +978,12 @@ struct GamePlayerWindowView: View {
             }
         }
         .onAppear {
+            if let existing = session.latestPixelBuffer {
+                KagamiMetalNSView.activeViewForDiag?.updatePixelBuffer(existing)
+            } else {
+                KagamiMetalNSView.activeViewForDiag?.clearPixelBuffer()
+            }
+            KagamiMetalNSView.activeViewForDiag?.forceRedraw()
             if session.isStreaming {
                 session.requestKeyframe(reason: "window_appear")
             }
