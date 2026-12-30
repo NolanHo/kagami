@@ -1,0 +1,296 @@
+use anyhow::{anyhow, Context, Result};
+use futures_util::StreamExt;
+use std::collections::HashMap;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tracing::{debug, info, warn};
+use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::{Connection, MatchRule, MessageStream, Proxy};
+
+use crate::protocol::InputEvent;
+
+const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const IFACE_REMOTE_DESKTOP: &str = "org.freedesktop.portal.RemoteDesktop";
+const IFACE_SCREEN_CAST: &str = "org.freedesktop.portal.ScreenCast";
+const IFACE_REQUEST: &str = "org.freedesktop.portal.Request";
+
+static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub struct PortalSession {
+    conn: Connection,
+    session_handle: OwnedObjectPath,
+    pub pipewire_fd: OwnedFd,
+    pub stream_node_id: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl PortalSession {
+    /// Opens a combined XDG Desktop Portal RemoteDesktop + ScreenCast session.
+    ///
+    /// On KDE Plasma / GNOME Wayland this pops up the native window/screen picker,
+    /// granting both a PipeWire stream FD/node for the chosen single window AND
+    /// window-relative absolute pointer + keyboard injection without root privileges.
+    pub async fn start_window_capture() -> Result<Self> {
+        let conn = Connection::session()
+            .await
+            .context("connect to user session D-Bus (make sure DBUS_SESSION_BUS_ADDRESS is set)")?;
+
+        let unique_name = conn
+            .unique_name()
+            .ok_or_else(|| anyhow!("D-Bus connection has no unique name"))?
+            .as_str()
+            .trim_start_matches(':')
+            .replace('.', "_");
+
+        let rd_proxy = Proxy::new(&conn, PORTAL_DEST, PORTAL_PATH, IFACE_REMOTE_DESKTOP).await?;
+        let sc_proxy = Proxy::new(&conn, PORTAL_DEST, PORTAL_PATH, IFACE_SCREEN_CAST).await?;
+
+        // 1. CreateSession
+        let req_tok = next_token("create");
+        let sess_tok = next_token("sess");
+        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+        opts.insert("handle_token", Value::from(req_tok.as_str()));
+        opts.insert("session_handle_token", Value::from(sess_tok.as_str()));
+
+        let resp = call_portal_request(&conn, &unique_name, &req_tok, async {
+            let _: OwnedObjectPath = rd_proxy.call("CreateSession", &(opts,)).await?;
+            Ok(())
+        })
+        .await
+        .context("RemoteDesktop.CreateSession failed")?;
+
+        let session_handle_str: String = resp
+            .get("session_handle")
+            .and_then(|v| String::try_from(v.clone()).ok())
+            .ok_or_else(|| anyhow!("CreateSession response missing session_handle"))?;
+        let session_handle = OwnedObjectPath::try_from(session_handle_str)?;
+        info!(session = %session_handle, "XDG RemoteDesktop session created");
+
+        // 2. SelectDevices (Keyboard=1 | Pointer=2 => 3)
+        let req_tok = next_token("devices");
+        let mut dev_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        dev_opts.insert("handle_token", Value::from(req_tok.as_str()));
+        dev_opts.insert("types", Value::from(3u32));
+        dev_opts.insert("persist_mode", Value::from(2u32));
+
+        let _ = call_portal_request(&conn, &unique_name, &req_tok, async {
+            let _: OwnedObjectPath = rd_proxy
+                .call("SelectDevices", &(&session_handle, dev_opts))
+                .await?;
+            Ok(())
+        })
+        .await
+        .context("RemoteDesktop.SelectDevices failed")?;
+
+        // 3. ScreenCast.SelectSources (Monitor=1 | Window=2 => 3, cursor_mode=1 Hidden)
+        let req_tok = next_token("sources");
+        let mut src_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        src_opts.insert("handle_token", Value::from(req_tok.as_str()));
+        src_opts.insert("types", Value::from(3u32));
+        src_opts.insert("multiple", Value::from(false));
+        src_opts.insert("cursor_mode", Value::from(1u32));
+        src_opts.insert("persist_mode", Value::from(2u32));
+
+        let _ = call_portal_request(&conn, &unique_name, &req_tok, async {
+            let _: OwnedObjectPath = sc_proxy
+                .call("SelectSources", &(&session_handle, src_opts))
+                .await?;
+            Ok(())
+        })
+        .await
+        .context("ScreenCast.SelectSources failed")?;
+
+        // 4. RemoteDesktop.Start (shows native KDE/GNOME window picker)
+        info!("Waiting for user to pick a window or screen in the desktop portal dialog...");
+        let req_tok = next_token("start");
+        let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        start_opts.insert("handle_token", Value::from(req_tok.as_str()));
+
+        let start_resp = call_portal_request(&conn, &unique_name, &req_tok, async {
+            let _: OwnedObjectPath = rd_proxy
+                .call("Start", &(&session_handle, "", start_opts))
+                .await?;
+            Ok(())
+        })
+        .await
+        .context("RemoteDesktop.Start failed (cancelled or denied)")?;
+
+        // Parse streams: a(ua{sv})
+        let streams_val = start_resp
+            .get("streams")
+            .ok_or_else(|| anyhow!("Portal Start response contained no PipeWire streams"))?;
+        let streams: Vec<(u32, HashMap<String, OwnedValue>)> =
+            Vec::try_from(streams_val.clone()).context("decode portal streams array")?;
+        let (stream_node_id, stream_props) = streams
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("Portal returned empty stream list"))?;
+
+        let (mut width, mut height) = (1280u32, 720u32);
+        if let Some(size_val) = stream_props.get("size") {
+            if let Ok((w, h)) = <(i32, i32)>::try_from(size_val.clone()) {
+                if w > 0 && h > 0 {
+                    width = w as u32;
+                    height = h as u32;
+                }
+            }
+        }
+        info!(
+            node_id = stream_node_id,
+            width, height, "Portal stream granted"
+        );
+
+        // 5. OpenPipeWireRemote -> OwnedFd
+        let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        let zfd: zbus::zvariant::OwnedFd = sc_proxy
+            .call("OpenPipeWireRemote", &(&session_handle, empty_opts))
+            .await
+            .context("ScreenCast.OpenPipeWireRemote failed")?;
+        let pipewire_fd: OwnedFd = zfd.into();
+        debug!(fd = pipewire_fd.as_raw_fd(), "Opened PipeWire remote FD");
+
+        Ok(Self {
+            conn,
+            session_handle,
+            pipewire_fd,
+            stream_node_id,
+            width,
+            height,
+        })
+    }
+
+    pub fn input_handle(&self) -> PortalInput {
+        PortalInput {
+            conn: self.conn.clone(),
+            session_handle: self.session_handle.clone(),
+            stream_node_id: self.stream_node_id,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct PortalInput {
+    conn: Connection,
+    session_handle: OwnedObjectPath,
+    stream_node_id: u32,
+}
+
+impl PortalInput {
+    pub async fn inject(&self, ev: InputEvent, width: u32, height: u32) {
+        let proxy = match Proxy::new(&self.conn, PORTAL_DEST, PORTAL_PATH, IFACE_REMOTE_DESKTOP).await {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(error = %e, "failed to get RemoteDesktop proxy");
+                return;
+            }
+        };
+        let empty: HashMap<&str, Value<'_>> = HashMap::new();
+
+        let res: zbus::Result<()> = match ev {
+            InputEvent::MouseMove { x_norm, y_norm } => {
+                let x = (x_norm as f64) * (width.max(1) as f64);
+                let y = (y_norm as f64) * (height.max(1) as f64);
+                proxy
+                    .call(
+                        "NotifyPointerMotionAbsolute",
+                        &(&self.session_handle, &empty, self.stream_node_id, x, y),
+                    )
+                    .await
+            }
+            InputEvent::MouseButton {
+                button,
+                pressed,
+                x_norm,
+                y_norm,
+            } => {
+                let x = (x_norm as f64) * (width.max(1) as f64);
+                let y = (y_norm as f64) * (height.max(1) as f64);
+                let _ = proxy
+                    .call::<_, _, ()>(
+                        "NotifyPointerMotionAbsolute",
+                        &(&self.session_handle, &empty, self.stream_node_id, x, y),
+                    )
+                    .await;
+                let btn_code: i32 = match button {
+                    1 => 0x110, // BTN_LEFT
+                    2 => 0x111, // BTN_RIGHT
+                    3 => 0x112, // BTN_MIDDLE
+                    4 => 0x113, // BTN_SIDE
+                    5 => 0x114, // BTN_EXTRA
+                    _ => 0x110,
+                };
+                let state: u32 = if pressed { 1 } else { 0 };
+                proxy
+                    .call(
+                        "NotifyPointerButton",
+                        &(&self.session_handle, &empty, btn_code, state),
+                    )
+                    .await
+            }
+            InputEvent::MouseScroll { dx, dy } => {
+                proxy
+                    .call(
+                        "NotifyPointerAxis",
+                        &(&self.session_handle, &empty, dx as f64, dy as f64),
+                    )
+                    .await
+            }
+            InputEvent::KeyEvent {
+                evdev_code,
+                pressed,
+            } => {
+                let state: u32 = if pressed { 1 } else { 0 };
+                proxy
+                    .call(
+                        "NotifyKeyboardKeycode",
+                        &(&self.session_handle, &empty, evdev_code as i32, state),
+                    )
+                    .await
+            }
+        };
+
+        if let Err(e) = res {
+            debug!(error = %e, "portal input injection warning");
+        }
+    }
+}
+
+fn next_token(prefix: &str) -> String {
+    let n = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("kagami_{prefix}_{n}_{}", std::process::id())
+}
+
+async fn call_portal_request<F>(
+    conn: &Connection,
+    unique_name: &str,
+    handle_token: &str,
+    invoke: F,
+) -> Result<HashMap<String, OwnedValue>>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    let req_path = format!("/org/freedesktop/portal/desktop/request/{unique_name}/{handle_token}");
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(IFACE_REQUEST)?
+        .member("Response")?
+        .path(ObjectPath::try_from(req_path.as_str())?)?
+        .build();
+
+    let mut stream = MessageStream::for_match_rule(rule, conn, Some(4)).await?;
+    invoke.await?;
+
+    while let Some(msg) = stream.next().await {
+        let msg = msg?;
+        let (code, results): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize()?;
+        if code != 0 {
+            return Err(anyhow!(
+                "portal request rejected or cancelled (response code = {code})"
+            ));
+        }
+        return Ok(results);
+    }
+    Err(anyhow!("portal Response signal stream ended unexpectedly"))
+}
