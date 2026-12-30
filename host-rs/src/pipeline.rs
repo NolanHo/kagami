@@ -6,6 +6,7 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -25,6 +26,14 @@ pub enum VideoCodec {
 }
 
 impl VideoCodec {
+    pub fn from_str_lossy(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("hevc") || s.eq_ignore_ascii_case("h265") {
+            VideoCodec::Hevc
+        } else {
+            VideoCodec::H264
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             VideoCodec::H264 => "h264",
@@ -46,6 +55,11 @@ pub enum CaptureConfig {
         height: u32,
         interactive: Arc<Mutex<InteractiveTestState>>,
     },
+    ExternalBgra {
+        width: u32,
+        height: u32,
+        rx: std_mpsc::Receiver<(Vec<u8>, u32, u32)>,
+    },
     PipeWire {
         fd: RawFd,
         node_id: u32,
@@ -61,6 +75,7 @@ pub struct PipelineConfig {
     pub fps: u32,
     pub still_delay_ms: u64,
     pub lossless_enabled: Arc<AtomicBool>,
+    pub frame_counter: Arc<AtomicU64>,
 }
 
 pub struct StreamDimensions {
@@ -84,7 +99,8 @@ impl MediaPipeline {
         gst::init().context("initialize GStreamer")?;
 
         let (init_w, init_h) = match &cfg.source {
-            CaptureConfig::TestPattern { width, height, .. } => (*width, *height),
+            CaptureConfig::TestPattern { width, height, .. }
+            | CaptureConfig::ExternalBgra { width, height, .. } => (*width, *height),
             CaptureConfig::PipeWire {
                 initial_width,
                 initial_height,
@@ -100,13 +116,21 @@ impl MediaPipeline {
         let (enc_desc, encoder_name) = select_encoder_chain(cfg.codec, cfg.bitrate_kbps, cfg.fps)?;
         info!(encoder = %encoder_name, codec = cfg.codec.as_str(), bitrate_kbps = cfg.bitrate_kbps, "Selected GStreamer video encoder");
 
+        let has_raw_sink = !matches!(cfg.source, CaptureConfig::ExternalBgra { .. });
         let pipeline_str = match &cfg.source {
             CaptureConfig::TestPattern { width, height, .. } => format!(
-                "appsrc name=test_src is-live=true format=time do-timestamp=true \
+                "appsrc name=app_src is-live=true format=time do-timestamp=true \
                  caps=video/x-raw,format=BGRA,width={width},height={height},framerate={fps}/1 \
                  ! tee name=t \
                  t. ! queue leaky=downstream max-size-buffers=2 ! {enc_desc} ! appsink name=video_sink sync=false drop=true max-buffers=2 \
                  t. ! queue leaky=downstream max-size-buffers=1 ! appsink name=raw_sink sync=false drop=true max-buffers=1",
+                fps = cfg.fps
+            ),
+            CaptureConfig::ExternalBgra { width, height, .. } => format!(
+                "appsrc name=app_src is-live=true format=time do-timestamp=true \
+                 caps=video/x-raw,format=BGRA,width={width},height={height},framerate={fps}/1 \
+                 ! queue leaky=downstream max-size-buffers=2 ! {enc_desc} \
+                 ! appsink name=video_sink sync=false drop=true max-buffers=2",
                 fps = cfg.fps
             ),
             CaptureConfig::PipeWire { fd, node_id, .. } => format!(
@@ -130,18 +154,12 @@ impl MediaPipeline {
             .downcast::<gst_app::AppSink>()
             .map_err(|_| anyhow!("video_sink is not an AppSink"))?;
 
-        let raw_sink = pipeline
-            .by_name("raw_sink")
-            .ok_or_else(|| anyhow!("missing raw_sink"))?
-            .downcast::<gst_app::AppSink>()
-            .map_err(|_| anyhow!("raw_sink is not an AppSink"))?;
-
         let video_sink_pad = video_sink
             .static_pad("sink")
             .ok_or_else(|| anyhow!("video_sink has no sink pad"))?;
 
         let start_epoch = Instant::now();
-        let frame_counter = Arc::new(AtomicU64::new(1));
+        let frame_counter = cfg.frame_counter.clone();
         let is_still_refined = Arc::new(AtomicBool::new(false));
         let last_video_sent = Arc::new(Mutex::new(Instant::now()));
 
@@ -153,7 +171,6 @@ impl MediaPipeline {
             let still_flag = is_still_refined.clone();
             let last_sent = last_video_sent.clone();
             let codec = cfg.codec;
-            let frame_interval_us = 1_000_000u64 / (cfg.fps.max(1) as u64);
 
             video_sink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
@@ -161,7 +178,6 @@ impl MediaPipeline {
                         let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                         let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
 
-                        // Update actual negotiated window dimensions dynamically
                         if let Some(caps) = sample.caps() {
                             if let Some(s) = caps.structure(0) {
                                 if let (Ok(w), Ok(h)) = (s.get::<i32>("width"), s.get::<i32>("height")) {
@@ -174,9 +190,6 @@ impl MediaPipeline {
                         }
 
                         let is_keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
-
-                        // While the screen is completely still and a lossless refinement PNG
-                        // has already been sent, suppress redundant P-frames (keep only periodic IDR).
                         if still_flag.load(Ordering::Relaxed) && !is_keyframe {
                             if let Ok(t) = last_sent.lock() {
                                 if t.elapsed() < Duration::from_secs(2) {
@@ -190,17 +203,12 @@ impl MediaPipeline {
                         let w = dims.width.load(Ordering::Relaxed) as u16;
                         let h = dims.height.load(Ordering::Relaxed) as u16;
 
-                        let encode_us = buffer
-                            .duration()
-                            .map(|d| (d.useconds()).min(frame_interval_us) as u32)
-                            .unwrap_or(2000);
-
                         let pkt = VideoFramePacket {
                             frame_kind: codec.frame_kind(),
                             flags: (if is_keyframe { FLAG_KEYFRAME } else { 0 }) | FLAG_FULL_FRAME,
                             frame_id: counter.fetch_add(1, Ordering::Relaxed),
                             capture_ts_us: start_epoch.elapsed().as_micros() as u64,
-                            encode_us,
+                            encode_us: 2000,
                             width: w,
                             height: h,
                             rect_x: 0,
@@ -220,8 +228,15 @@ impl MediaPipeline {
             );
         }
 
-        // Callback 2: Stillness detection + Progressive Lossless Text Sharpening (PNG)
-        {
+        // Callback 2: Stillness detection + Progressive Lossless PNG (for TestPattern & PipeWire;
+        // ExternalBgra / Headless handles damage-driven stillness directly in headless.rs!)
+        if has_raw_sink {
+            let raw_sink = pipeline
+                .by_name("raw_sink")
+                .ok_or_else(|| anyhow!("missing raw_sink"))?
+                .downcast::<gst_app::AppSink>()
+                .map_err(|_| anyhow!("raw_sink is not an AppSink"))?;
+
             let tx = frame_tx.clone();
             let counter = frame_counter.clone();
             let still_flag = is_still_refined.clone();
@@ -233,8 +248,6 @@ impl MediaPipeline {
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |sink| {
                         let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-
-                        // Throttle stillness checks to ~15 Hz to keep CPU overhead negligible
                         {
                             let mut last = last_sample_check.lock().unwrap();
                             if last.elapsed() < Duration::from_millis(60) {
@@ -277,11 +290,6 @@ impl MediaPipeline {
                                 match encode_bgra_to_png(map.as_slice(), w, h) {
                                     Ok(png_bytes) => {
                                         let enc_us = t0.elapsed().as_micros() as u32;
-                                        debug!(
-                                            bytes = png_bytes.len(),
-                                            encode_ms = enc_us as f32 / 1000.0,
-                                            "Emitting Progressive Lossless PNG refinement frame"
-                                        );
                                         still_flag.store(true, Ordering::Relaxed);
                                         let pkt = VideoFramePacket {
                                             frame_kind: FRAME_KIND_LOSSLESS_PNG,
@@ -315,45 +323,90 @@ impl MediaPipeline {
 
         let running = Arc::new(AtomicBool::new(true));
 
-        // If running with TestPattern, spawn the 60fps generator feeder thread
-        if let CaptureConfig::TestPattern {
-            width,
-            height,
-            interactive,
-        } = cfg.source
-        {
-            let appsrc = pipeline
-                .by_name("test_src")
-                .ok_or_else(|| anyhow!("missing test_src"))?
-                .downcast::<gst_app::AppSrc>()
-                .map_err(|_| anyhow!("test_src is not an AppSrc"))?;
+        match cfg.source {
+            CaptureConfig::TestPattern {
+                width,
+                height,
+                interactive,
+            } => {
+                let appsrc = pipeline
+                    .by_name("app_src")
+                    .ok_or_else(|| anyhow!("missing app_src"))?
+                    .downcast::<gst_app::AppSrc>()
+                    .map_err(|_| anyhow!("app_src is not an AppSrc"))?;
 
-            let run_flag = running.clone();
-            let fps = cfg.fps.max(1);
-            std::thread::Builder::new()
-                .name("kagami-test-gen".into())
-                .spawn(move || {
-                    let mut gen = TestPatternGenerator::new(width, height, interactive);
-                    let interval = Duration::from_nanos(1_000_000_000 / fps as u64);
-                    let mut next_tick = Instant::now();
-                    while run_flag.load(Ordering::Relaxed) {
-                        let data = gen.next_frame();
-                        let buf = gst::Buffer::from_slice(data);
-                        if appsrc.push_buffer(buf).is_err() {
-                            break;
+                let run_flag = running.clone();
+                let fps = cfg.fps.max(1);
+                std::thread::Builder::new()
+                    .name("kagami-test-gen".into())
+                    .spawn(move || {
+                        let mut gen = TestPatternGenerator::new(width, height, interactive);
+                        let interval = Duration::from_nanos(1_000_000_000 / fps as u64);
+                        let mut next_tick = Instant::now();
+                        while run_flag.load(Ordering::Relaxed) {
+                            let data = gen.next_frame();
+                            let buf = gst::Buffer::from_slice(data);
+                            if appsrc.push_buffer(buf).is_err() {
+                                break;
+                            }
+                            next_tick += interval;
+                            let now = Instant::now();
+                            if next_tick > now {
+                                std::thread::sleep(next_tick - now);
+                            } else {
+                                next_tick = now;
+                            }
                         }
-                        next_tick += interval;
-                        let now = Instant::now();
-                        if next_tick > now {
-                            std::thread::sleep(next_tick - now);
-                        } else {
-                            next_tick = now;
+                    })?;
+            }
+            CaptureConfig::ExternalBgra { rx, .. } => {
+                let appsrc = pipeline
+                    .by_name("app_src")
+                    .ok_or_else(|| anyhow!("missing app_src"))?
+                    .downcast::<gst_app::AppSrc>()
+                    .map_err(|_| anyhow!("app_src is not an AppSrc"))?;
+
+                let run_flag = running.clone();
+                let dims_c = dims.clone();
+                let fps = cfg.fps.max(1);
+                std::thread::Builder::new()
+                    .name("kagami-bgra-feed".into())
+                    .spawn(move || {
+                        let mut cur_w = dims_c.width.load(Ordering::Relaxed);
+                        let mut cur_h = dims_c.height.load(Ordering::Relaxed);
+                        while run_flag.load(Ordering::Relaxed) {
+                            match rx.recv_timeout(Duration::from_millis(200)) {
+                                Ok((bgra, w, h)) => {
+                                    if w != cur_w || h != cur_h {
+                                        cur_w = w;
+                                        cur_h = h;
+                                        dims_c.width.store(w, Ordering::Relaxed);
+                                        dims_c.height.store(h, Ordering::Relaxed);
+                                        if let Ok(caps) = gst::Caps::builder("video/x-raw")
+                                            .field("format", "BGRA")
+                                            .field("width", w as i32)
+                                            .field("height", h as i32)
+                                            .field("framerate", gst::Fraction::new(fps as i32, 1))
+                                            .build()
+                                            .pipe_ok()
+                                        {
+                                            appsrc.set_caps(Some(&caps));
+                                        }
+                                    }
+                                    let buf = gst::Buffer::from_slice(bgra);
+                                    if appsrc.push_buffer(buf).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
                         }
-                    }
-                })?;
+                    })?;
+            }
+            CaptureConfig::PipeWire { .. } => {}
         }
 
-        // Watch GStreamer bus errors in background
         if let Some(bus) = pipeline.bus() {
             let run_flag = running.clone();
             std::thread::Builder::new()
@@ -370,10 +423,7 @@ impl MediaPipeline {
                                         "GStreamer pipeline error"
                                     );
                                 }
-                                gst::MessageView::Eos(_) => {
-                                    info!("GStreamer pipeline reached EOS");
-                                    break;
-                                }
+                                gst::MessageView::Eos(_) => break,
                                 _ => {}
                             }
                         }
@@ -394,7 +444,6 @@ impl MediaPipeline {
         })
     }
 
-    /// Sends an upstream ForceKeyUnit event (PLI) to immediately emit an IDR frame.
     pub fn request_keyframe(&self) {
         let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
             .all_headers(true)
@@ -411,8 +460,20 @@ impl Drop for MediaPipeline {
     }
 }
 
-/// Automatically picks AMD/Intel VA-API hardware encoder, falling back gracefully
-/// to software x264/openh264 on headless VMs or CI runners.
+trait PipeOk: Sized {
+    fn pipe_ok(self) -> Result<Self> {
+        Ok(self)
+    }
+}
+impl PipeOk for gst::Caps {}
+
+pub fn detect_best_encoder_name(codec: VideoCodec) -> String {
+    let _ = gst::init();
+    select_encoder_chain(codec, 12000, 60)
+        .map(|(_, name)| name)
+        .unwrap_or_else(|_| "unknown".into())
+}
+
 fn select_encoder_chain(codec: VideoCodec, bitrate_kbps: u32, fps: u32) -> Result<(String, String)> {
     let key_int = (fps.max(1) * 2).min(240);
     let has = |name: &str| gst::ElementFactory::find(name).is_some();
@@ -439,19 +500,8 @@ fn select_encoder_chain(codec: VideoCodec, bitrate_kbps: u32, fps: u32) -> Resul
                     ),
                     "x264-sw".into(),
                 ))
-            } else if has("openh264enc") {
-                Ok((
-                    format!(
-                        "videoconvert ! video/x-raw,format=I420 \
-                         ! openh264enc bitrate={} gop-size={key_int} complexity=low \
-                         ! h264parse config-interval=-1 \
-                         ! video/x-h264,stream-format=byte-stream,alignment=au",
-                        bitrate_kbps * 1000
-                    ),
-                    "openh264-sw".into(),
-                ))
             } else {
-                Err(anyhow!("No H.264 GStreamer encoder found (install gst-plugin-va or gst-plugins-ugly)"))
+                Err(anyhow!("No H.264 GStreamer encoder found"))
             }
         }
         VideoCodec::Hevc => {
@@ -476,7 +526,7 @@ fn select_encoder_chain(codec: VideoCodec, bitrate_kbps: u32, fps: u32) -> Resul
                     "x265-sw".into(),
                 ))
             } else {
-                Err(anyhow!("No HEVC GStreamer encoder found (install gst-plugin-va)"))
+                Err(anyhow!("No HEVC GStreamer encoder found"))
             }
         }
     }

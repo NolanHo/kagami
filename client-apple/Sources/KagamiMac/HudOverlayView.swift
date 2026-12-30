@@ -15,7 +15,7 @@ struct HudOverlayView: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 9) {
             HStack(spacing: 5) {
                 Circle()
                     .fill(session.isConnected ? modeColor : .orange)
@@ -35,8 +35,15 @@ struct HudOverlayView: View {
             metric(String(format: "RTT %.1fms", session.telemetry.rttMs))
             divider
             metric(String(format: "Dec %.1fms", session.telemetry.clientDecodeMs))
+
+            if session.telemetry.audioEnabled {
+                divider
+                Image(systemName: "speaker.wave.2.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color(red: 0.65, green: 0.85, blue: 1.0))
+            }
+
             divider
-            metric(session.telemetry.resolution)
 
             Button {
                 session.toggleLosslessRefinement()
@@ -55,20 +62,46 @@ struct HudOverlayView: View {
             .help("Toggle Progressive Lossless Text Sharpening (⌘L)")
 
             Button {
-                session.showHud = false
+                session.fpsPointerLock.toggle()
             } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(.secondary)
+                Text(session.fpsPointerLock ? "FPS Lock" : "Free Mouse")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .foregroundStyle(session.fpsPointerLock ? .orange : .secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        (session.fpsPointerLock ? Color.orange : Color.gray).opacity(0.18),
+                        in: Capsule()
+                    )
             }
             .buttonStyle(.plain)
-            .help("Hide HUD (⌘H)")
+            .help("Toggle FPS Relative Pointer Lock for 3D games like L4D2 (⌘G)")
+
+            Button {
+                session.detachToLibrary()
+            } label: {
+                Image(systemName: "square.grid.2x2")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.primary.opacity(0.85))
+            }
+            .buttonStyle(.plain)
+            .help("Return to Library (keeps game running in background)")
+
+            Button {
+                session.stopRemoteApp()
+            } label: {
+                Image(systemName: "stop.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.red.opacity(0.85))
+            }
+            .buttonStyle(.plain)
+            .help("Stop remote game & return to Library")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
         .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 0.7))
-        .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+        .overlay(Capsule().strokeBorder(.white.opacity(0.15), lineWidth: 0.7))
+        .shadow(color: .black.opacity(0.4), radius: 10, y: 4)
     }
 
     private func metric(_ text: String) -> some View {

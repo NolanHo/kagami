@@ -47,7 +47,9 @@ private struct Uniforms {
     var scale: SIMD2<Float>
 }
 
-/// Zero-copy Metal video view with non-capturing absolute mouse, scroll, and keyboard input.
+/// Zero-copy Metal video view supporting BOTH:
+/// - Non-capturing absolute pointer mode (default, ideal for Visual Novels & Strategy games)
+/// - Optional FPS relative pointer lock mode (⌘G, ideal for 3D FPS games like Left 4 Dead 2)
 public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     private var commandQueue: MTLCommandQueue?
     private var pipelineState: MTLRenderPipelineState?
@@ -58,16 +60,25 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     private var videoWidth: CGFloat = 1280
     private var videoHeight: CGFloat = 720
     private var lastModifierFlags: NSEvent.ModifierFlags = []
+    private var cursorHiddenForLock = false
+
+    public var fpsPointerLock: Bool = false {
+        didSet {
+            guard fpsPointerLock != oldValue else { return }
+            applyPointerLock(fpsPointerLock)
+        }
+    }
 
     public var onInput: ((InputPacket) -> Void)?
     public var onToggleHud: (() -> Void)?
     public var onToggleLossless: (() -> Void)?
+    public var onTogglePointerLock: (() -> Void)?
 
     public init() {
         let dev = MTLCreateSystemDefaultDevice()
         super.init(frame: .zero, device: dev)
         self.colorPixelFormat = .bgra8Unorm
-        self.clearColor = MTLClearColor(red: 0.06, green: 0.06, blue: 0.09, alpha: 1.0)
+        self.clearColor = MTLClearColor(red: 0.05, green: 0.05, blue: 0.08, alpha: 1.0)
         self.framebufferOnly = true
         self.isPaused = true
         self.enableSetNeedsDisplay = true
@@ -80,9 +91,32 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
         }
     }
 
+    deinit {
+        if cursorHiddenForLock {
+            CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+            NSCursor.unhide()
+        }
+    }
+
     @available(*, unavailable)
     required init(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    private func applyPointerLock(_ locked: Bool) {
+        if locked {
+            CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+            if !cursorHiddenForLock {
+                NSCursor.hide()
+                cursorHiddenForLock = true
+            }
+        } else {
+            CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+            if cursorHiddenForLock {
+                NSCursor.unhide()
+                cursorHiddenForLock = false
+            }
+        }
     }
 
     private func setupPipeline(device: MTLDevice) {
@@ -170,7 +204,7 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
         cmdBuf.commit()
     }
 
-    // MARK: - Non-capturing Absolute Pointer & Keyboard Input
+    // MARK: - Pointer & Keyboard Input
 
     public override var acceptsFirstResponder: Bool { true }
 
@@ -211,60 +245,44 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
 
         guard contentRect.width > 0, contentRect.height > 0 else { return nil }
         let nx = Float((pt.x - contentRect.minX) / contentRect.width)
-        // Flip Y from macOS bottom-left to stream top-left
         let ny = Float(1.0 - (pt.y - contentRect.minY) / contentRect.height)
         guard nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1 else { return nil }
         return (nx, ny)
     }
 
-    public override func mouseMoved(with event: NSEvent) {
-        if let (x, y) = normalizedPoint(for: event) {
+    private func sendPointerMotion(_ event: NSEvent) {
+        if fpsPointerLock {
+            let dx = Float(event.deltaX)
+            let dy = Float(event.deltaY)
+            if dx != 0 || dy != 0 {
+                onInput?(.mouseMoveRelative(dx: dx, dy: dy))
+            }
+        } else if let (x, y) = normalizedPoint(for: event) {
             onInput?(.mouseMove(xNorm: x, yNorm: y))
         }
     }
 
-    public override func mouseDragged(with event: NSEvent) {
-        if let (x, y) = normalizedPoint(for: event) {
-            onInput?(.mouseMove(xNorm: x, yNorm: y))
+    private func sendButton(_ button: UInt8, pressed: Bool, event: NSEvent) {
+        if fpsPointerLock {
+            onInput?(.mouseButton(button: button, pressed: pressed, xNorm: -1, yNorm: -1))
+        } else if let (x, y) = normalizedPoint(for: event) {
+            onInput?(.mouseButton(button: button, pressed: pressed, xNorm: x, yNorm: y))
         }
     }
+
+    public override func mouseMoved(with event: NSEvent) { sendPointerMotion(event) }
+    public override func mouseDragged(with event: NSEvent) { sendPointerMotion(event) }
+    public override func rightMouseDragged(with event: NSEvent) { sendPointerMotion(event) }
 
     public override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        if let (x, y) = normalizedPoint(for: event) {
-            onInput?(.mouseButton(button: 1, pressed: true, xNorm: x, yNorm: y))
-        }
+        sendButton(1, pressed: true, event: event)
     }
-
-    public override func mouseUp(with event: NSEvent) {
-        if let (x, y) = normalizedPoint(for: event) {
-            onInput?(.mouseButton(button: 1, pressed: false, xNorm: x, yNorm: y))
-        }
-    }
-
-    public override func rightMouseDown(with event: NSEvent) {
-        if let (x, y) = normalizedPoint(for: event) {
-            onInput?(.mouseButton(button: 2, pressed: true, xNorm: x, yNorm: y))
-        }
-    }
-
-    public override func rightMouseUp(with event: NSEvent) {
-        if let (x, y) = normalizedPoint(for: event) {
-            onInput?(.mouseButton(button: 2, pressed: false, xNorm: x, yNorm: y))
-        }
-    }
-
-    public override func otherMouseDown(with event: NSEvent) {
-        if let (x, y) = normalizedPoint(for: event) {
-            onInput?(.mouseButton(button: 3, pressed: true, xNorm: x, yNorm: y))
-        }
-    }
-
-    public override func otherMouseUp(with event: NSEvent) {
-        if let (x, y) = normalizedPoint(for: event) {
-            onInput?(.mouseButton(button: 3, pressed: false, xNorm: x, yNorm: y))
-        }
-    }
+    public override func mouseUp(with event: NSEvent) { sendButton(1, pressed: false, event: event) }
+    public override func rightMouseDown(with event: NSEvent) { sendButton(2, pressed: true, event: event) }
+    public override func rightMouseUp(with event: NSEvent) { sendButton(2, pressed: false, event: event) }
+    public override func otherMouseDown(with event: NSEvent) { sendButton(3, pressed: true, event: event) }
+    public override func otherMouseUp(with event: NSEvent) { sendButton(3, pressed: false, event: event) }
 
     public override func scrollWheel(with event: NSEvent) {
         let dx = Float(-event.scrollingDeltaX)
@@ -280,6 +298,9 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
                 return
             case "l":
                 onToggleLossless?()
+                return
+            case "g":
+                onTogglePointerLock?()
                 return
             default:
                 super.keyDown(with: event)
@@ -329,11 +350,16 @@ public struct MetalVideoRepresentable: NSViewRepresentable {
         view.onToggleLossless = { [weak session] in
             DispatchQueue.main.async { session?.toggleLosslessRefinement() }
         }
+        view.onTogglePointerLock = { [weak session] in
+            DispatchQueue.main.async { session?.fpsPointerLock.toggle() }
+        }
         session.onDecodedPixelBuffer = { [weak view] pb in
             view?.updatePixelBuffer(pb)
         }
         return view
     }
 
-    public func updateNSView(_ nsView: KagamiMetalNSView, context: Context) {}
+    public func updateNSView(_ nsView: KagamiMetalNSView, context: Context) {
+        nsView.fpsPointerLock = session.fpsPointerLock
+    }
 }

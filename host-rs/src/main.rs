@@ -1,36 +1,34 @@
+mod apps;
+mod audio;
 mod cert;
+mod headless;
 mod pipeline;
 mod portal;
 mod protocol;
 mod refiner;
 mod test_source;
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use clap::{Parser, ValueEnum};
 use std::net::{IpAddr, SocketAddr};
-use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
 use tracing::{debug, info, warn};
 
-use crate::pipeline::{CaptureConfig, MediaPipeline, PipelineConfig, VideoCodec};
-use crate::portal::{PortalInput, PortalSession};
+use crate::apps::{discover_apps, AppLaunchKind, AppSpec};
+use crate::audio::AudioSession;
+use crate::headless::{HeadlessInputHandle, HeadlessLaunchSpec, HeadlessRunner};
+use crate::pipeline::{detect_best_encoder_name, CaptureConfig, MediaPipeline, PipelineConfig, VideoCodec};
 use crate::protocol::{
-    read_control_msg, read_input_event, write_control_msg, ControlMessage, InputEvent,
-    VideoFramePacket, ALPN_PROTOCOL, PROTOCOL_VERSION, STREAM_CONTROL, STREAM_INPUT,
+    encode_audio_stream_header, read_control_msg, read_input_event, write_control_msg,
+    ActiveSessionInfo, AudioPacket, ControlMessage, InputEvent, VideoFramePacket, ALPN_PROTOCOL,
+    PROTOCOL_VERSION, STREAM_CONTROL, STREAM_INPUT,
 };
 use crate::test_source::InteractiveTestState;
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum SourceMode {
-    /// Capture a single Wayland window (or monitor) via XDG ScreenCast + RemoteDesktop Portal
-    Portal,
-    /// Built-in animated Visual Novel + Strategy Grid test pattern (no GUI required)
-    Test,
-}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CodecArg {
@@ -39,35 +37,27 @@ enum CodecArg {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "kagami-host", version, about = "Kagami low-latency window streaming host")]
+#[command(
+    name = "kagami-host",
+    version,
+    about = "Kagami headless streaming daemon (on-demand game launcher + Wayland headless + VA-API + Opus + QUIC)"
+)]
 struct Args {
-    /// Video source mode: `portal` (Wayland single-window) or `test` (built-in diagnostic scene)
-    #[arg(long, value_enum, default_value_t = SourceMode::Portal)]
-    source: SourceMode,
-
     /// UDP bind address for QUIC server
     #[arg(long, default_value = "0.0.0.0:48910")]
     bind: SocketAddr,
 
-    /// Video codec (hardware VA-API preferred)
-    #[arg(long, value_enum, default_value_t = CodecArg::H264)]
+    /// Default video codec (client can override per launch)
+    #[arg(long, value_enum, default_value_t = CodecArg::Hevc)]
     codec: CodecArg,
 
-    /// Target video bitrate in kbps
-    #[arg(long, default_value_t = 12000)]
+    /// Default video bitrate in kbps
+    #[arg(long, default_value_t = 14000)]
     bitrate: u32,
 
-    /// Target framerate
+    /// Default target framerate
     #[arg(long, default_value_t = 60)]
     fps: u32,
-
-    /// Test pattern width (used with --source test)
-    #[arg(long, default_value_t = 1280)]
-    width: u32,
-
-    /// Test pattern height (used with --source test)
-    #[arg(long, default_value_t = 720)]
-    height: u32,
 
     /// Stillness delay (ms) before emitting a lossless PNG text-sharpening refinement frame
     #[arg(long, default_value_t = 180)]
@@ -77,22 +67,22 @@ struct Args {
     #[arg(long, default_value_t = false)]
     no_lossless: bool,
 
-    /// Optional extra IP SAN to embed when generating TLS cert (e.g. LAN IP 192.168.5.11)
+    /// Optional extra IP SAN to embed when generating TLS cert
     #[arg(long)]
     san_ip: Vec<IpAddr>,
 }
 
 #[derive(Clone)]
-enum InputSink {
-    Portal(PortalInput),
+enum SessionInputSink {
+    Headless(HeadlessInputHandle),
     Test(Arc<Mutex<InteractiveTestState>>),
 }
 
-impl InputSink {
-    async fn handle(&self, ev: InputEvent, width: u32, height: u32) {
+impl SessionInputSink {
+    fn handle(&self, ev: InputEvent) {
         match self {
-            InputSink::Portal(p) => p.inject(ev, width, height).await,
-            InputSink::Test(state) => {
+            SessionInputSink::Headless(h) => h.send(ev),
+            SessionInputSink::Test(state) => {
                 let mut st = state.lock().unwrap();
                 st.last_interaction = Some(Instant::now());
                 match ev {
@@ -100,14 +90,20 @@ impl InputSink {
                         st.cursor_x = x_norm;
                         st.cursor_y = y_norm;
                     }
+                    InputEvent::MouseMoveRelative { dx, dy } => {
+                        st.cursor_x = (st.cursor_x + dx / 1280.0).clamp(0.0, 1.0);
+                        st.cursor_y = (st.cursor_y + dy / 720.0).clamp(0.0, 1.0);
+                    }
                     InputEvent::MouseButton {
                         pressed,
                         x_norm,
                         y_norm,
                         ..
                     } => {
-                        st.cursor_x = x_norm;
-                        st.cursor_y = y_norm;
+                        if x_norm >= 0.0 && y_norm >= 0.0 {
+                            st.cursor_x = x_norm;
+                            st.cursor_y = y_norm;
+                        }
                         if pressed {
                             st.clicked_count = st.clicked_count.wrapping_add(1);
                         }
@@ -127,6 +123,224 @@ impl InputSink {
     }
 }
 
+struct RunningSession {
+    info: ActiveSessionInfo,
+    media: Arc<MediaPipeline>,
+    _headless: Option<HeadlessRunner>,
+    _audio: Option<AudioSession>,
+    input: SessionInputSink,
+    lossless_enabled: Arc<AtomicBool>,
+    video_bcast: broadcast::Sender<Arc<VideoFramePacket>>,
+    audio_bcast: broadcast::Sender<AudioPacket>,
+    forward_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RunningSession {
+    fn drop(&mut self) {
+        self.forward_task.abort();
+        info!(session_id = %self.info.session_id, app = %self.info.app_id, "Stopped Kagami session");
+    }
+}
+
+struct DaemonState {
+    config_dir: PathBuf,
+    host_name: String,
+    default_bitrate: u32,
+    still_ms: u64,
+    default_lossless: bool,
+    headless_capable: bool,
+    session_seq: AtomicU64,
+    active: AsyncMutex<Option<Arc<RunningSession>>>,
+}
+
+impl DaemonState {
+    fn list_apps(&self) -> Vec<AppSpec> {
+        discover_apps(&self.config_dir)
+    }
+
+    async fn active_info(&self) -> Option<ActiveSessionInfo> {
+        let guard = self.active.lock().await;
+        guard.as_ref().map(|s| s.info.clone())
+    }
+
+    async fn launch_or_attach(
+        &self,
+        app_id: &str,
+        width: u16,
+        height: u16,
+        fps: u32,
+        codec_str: &str,
+        audio_requested: bool,
+    ) -> Result<Arc<RunningSession>> {
+        let mut guard = self.active.lock().await;
+
+        // Re-attach instantly if the exact same app is already running in background!
+        if let Some(existing) = guard.as_ref() {
+            if existing.info.app_id == app_id {
+                info!(app_id, "Re-attaching client to existing background session");
+                existing.media.request_keyframe();
+                return Ok(existing.clone());
+            }
+            // Different app requested -> cleanly tear down previous session first
+            info!(old_app = %existing.info.app_id, new_app = app_id, "Stopping previous session before launching new app");
+            *guard = None;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        let specs = self.list_apps();
+        let spec = specs
+            .into_iter()
+            .find(|s| s.entry.id == app_id)
+            .ok_or_else(|| anyhow!("unknown app_id '{app_id}'"))?;
+
+        let seq = self.session_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let session_id = format!("sess-{seq}");
+        let codec = VideoCodec::from_str_lossy(codec_str);
+        let w = if width >= 320 { width } else { spec.entry.default_width };
+        let h = if height >= 240 { height } else { spec.entry.default_height };
+        let fps = fps.clamp(15, 120);
+
+        let lossless_enabled = Arc::new(AtomicBool::new(self.default_lossless));
+        let frame_counter = Arc::new(AtomicU64::new(1));
+        let (frame_tx, mut frame_rx) = mpsc::channel::<VideoFramePacket>(8);
+        let (video_bcast, _) = broadcast::channel::<Arc<VideoFramePacket>>(16);
+        let (audio_bcast, _) = broadcast::channel::<AudioPacket>(64);
+
+        let (capture_cfg, headless_guard, audio_guard, input_sink, audio_enabled) = match spec.launch {
+            AppLaunchKind::BuiltinTest => {
+                let st = Arc::new(Mutex::new(InteractiveTestState::default()));
+                (
+                    CaptureConfig::TestPattern {
+                        width: w as u32,
+                        height: h as u32,
+                        interactive: st.clone(),
+                    },
+                    None,
+                    None,
+                    SessionInputSink::Test(st),
+                    false,
+                )
+            }
+            AppLaunchKind::HeadlessCommand {
+                command,
+                args,
+                working_dir,
+                env,
+            } => {
+                let (audio_session, pulse_sink) = if audio_requested {
+                    match AudioSession::start(&session_id, audio_bcast.clone()) {
+                        Ok(a) => {
+                            let s = a.sink_name.clone();
+                            (Some(a), Some(s))
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "Failed starting isolated PipeWire Opus audio; continuing video-only");
+                            (None, None)
+                        }
+                    }
+                } else {
+                    (None, None)
+                };
+
+                let (raw_tx, raw_rx) = std_mpsc::sync_channel::<(Vec<u8>, u32, u32)>(2);
+                let runner = HeadlessRunner::start(
+                    HeadlessLaunchSpec {
+                        session_tag: session_id.clone(),
+                        command,
+                        args,
+                        working_dir,
+                        env,
+                        width: w as u32,
+                        height: h as u32,
+                        fps,
+                        pulse_sink,
+                        still_delay_ms: self.still_ms,
+                        lossless_enabled: lossless_enabled.clone(),
+                    },
+                    raw_tx,
+                    frame_tx.clone(),
+                    frame_counter.clone(),
+                )?;
+                let inp = SessionInputSink::Headless(runner.input.clone());
+                let audio_ok = audio_session.is_some();
+                (
+                    CaptureConfig::ExternalBgra {
+                        width: w as u32,
+                        height: h as u32,
+                        rx: raw_rx,
+                    },
+                    Some(runner),
+                    audio_session,
+                    inp,
+                    audio_ok,
+                )
+            }
+        };
+
+        let media = Arc::new(MediaPipeline::start(
+            PipelineConfig {
+                source: capture_cfg,
+                codec,
+                bitrate_kbps: self.default_bitrate,
+                fps,
+                still_delay_ms: self.still_ms,
+                lossless_enabled: lossless_enabled.clone(),
+                frame_counter,
+            },
+            frame_tx,
+        )?);
+
+        let vb = video_bcast.clone();
+        let forward_task = tokio::spawn(async move {
+            while let Some(pkt) = frame_rx.recv().await {
+                let _ = vb.send(Arc::new(pkt));
+            }
+        });
+
+        let info = ActiveSessionInfo {
+            session_id: session_id.clone(),
+            app_id: spec.entry.id,
+            window_title: spec.entry.name,
+            width: w,
+            height: h,
+            codec: codec.as_str().to_string(),
+            fps,
+            audio_enabled,
+            lossless_refinement: self.default_lossless,
+            encoder_name: media.encoder_name.clone(),
+        };
+
+        info!(
+            session_id = %info.session_id,
+            app = %info.app_id,
+            res = format_args!("{}x{}@{}", info.width, info.height, info.fps),
+            encoder = %info.encoder_name,
+            audio = info.audio_enabled,
+            "Started on-demand Kagami session"
+        );
+
+        let running = Arc::new(RunningSession {
+            info,
+            media,
+            _headless: headless_guard,
+            _audio: audio_guard,
+            input: input_sink,
+            lossless_enabled,
+            video_bcast,
+            audio_bcast,
+            forward_task,
+        });
+
+        *guard = Some(running.clone());
+        Ok(running)
+    }
+
+    async fn stop_session(&self) -> bool {
+        let mut guard = self.active.lock().await;
+        guard.take().is_some()
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -137,92 +351,42 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-
-    // 1. Load or generate persistent self-signed ECDSA P-256 TLS identity
     let config_dir = default_config_dir();
     let identity = cert::load_or_generate(&config_dir, &args.san_ip)?;
-    info!(
-        cert = %identity.cert_path.display(),
-        sha256 = %identity.sha256_fingerprint,
-        "Loaded Kagami TLS identity"
-    );
 
-    // 2. Start capture source (Portal single-window or TestPattern)
-    let (_portal_guard, capture_cfg, input_sink, window_title) = match args.source {
-        SourceMode::Portal => {
-            let portal = PortalSession::start_window_capture().await?;
-            let fd = portal.pipewire_fd.as_raw_fd();
-            let node_id = portal.stream_node_id;
-            let w = portal.width;
-            let h = portal.height;
-            let inp = InputSink::Portal(portal.input_handle());
-            (
-                Some(portal),
-                CaptureConfig::PipeWire {
-                    fd,
-                    node_id,
-                    initial_width: w,
-                    initial_height: h,
-                },
-                inp,
-                "Wayland Window".to_string(),
-            )
-        }
-        SourceMode::Test => {
-            let st = Arc::new(Mutex::new(InteractiveTestState::default()));
-            (
-                None,
-                CaptureConfig::TestPattern {
-                    width: args.width,
-                    height: args.height,
-                    interactive: st.clone(),
-                },
-                InputSink::Test(st),
-                "Kagami Interactive Test Scene".to_string(),
-            )
-        }
-    };
-
-    let codec = match args.codec {
+    let default_codec = match args.codec {
         CodecArg::H264 => VideoCodec::H264,
         CodecArg::Hevc => VideoCodec::Hevc,
     };
+    let best_encoder = detect_best_encoder_name(default_codec);
+    let headless_capable = std::process::Command::new("which")
+        .arg("labwc")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let host_name = std::fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "kagami-host".to_string());
 
-    let lossless_enabled = Arc::new(AtomicBool::new(!args.no_lossless));
+    let daemon = Arc::new(DaemonState {
+        config_dir,
+        host_name,
+        default_bitrate: args.bitrate,
+        still_ms: args.still_ms,
+        default_lossless: !args.no_lossless,
+        headless_capable,
+        session_seq: AtomicU64::new(0),
+        active: AsyncMutex::new(None),
+    });
 
-    // 3. Start GStreamer encode + progressive lossless refinement pipeline
-    let (frame_tx, mut frame_rx) = mpsc::channel::<VideoFramePacket>(4);
-    let media = Arc::new(MediaPipeline::start(
-        PipelineConfig {
-            source: capture_cfg,
-            codec,
-            bitrate_kbps: args.bitrate,
-            fps: args.fps,
-            still_delay_ms: args.still_ms,
-            lossless_enabled: lossless_enabled.clone(),
-        },
-        frame_tx,
-    )?);
-
-    // Broadcast fan-out channel for connected QUIC clients
-    let (bcast_tx, _) = broadcast::channel::<Arc<VideoFramePacket>>(8);
-    {
-        let bcast = bcast_tx.clone();
-        tokio::spawn(async move {
-            while let Some(pkt) = frame_rx.recv().await {
-                let _ = bcast.send(Arc::new(pkt));
-            }
-        });
-    }
-
-    // 4. Configure QUIC server (IETF QUIC v1, ALPN = "kagami/1")
-    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_no_client_auth()
-    .with_single_cert(vec![identity.cert_der], identity.key_der)
-    .context("build rustls ServerConfig")?;
+    // Configure QUIC server (IETF QUIC v1, ALPN = "kagami/1")
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![identity.cert_der], identity.key_der)
+        .context("build rustls ServerConfig")?;
     tls_cfg.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
 
     let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg)?;
@@ -230,7 +394,7 @@ async fn main() -> Result<()> {
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
-    transport.max_concurrent_uni_streams(256u32.into());
+    transport.max_concurrent_uni_streams(512u32.into());
     server_cfg.transport_config(Arc::new(transport));
 
     let endpoint = quinn::Endpoint::server(server_cfg, args.bind)
@@ -238,43 +402,26 @@ async fn main() -> Result<()> {
 
     info!(
         listen = %args.bind,
-        encoder = %media.encoder_name,
-        codec = codec.as_str(),
-        lossless_refinement = !args.no_lossless,
-        "kagami-host ready! Connect your Apple client to this address."
+        host = %daemon.host_name,
+        encoder = %best_encoder,
+        headless_capable = daemon.headless_capable,
+        sha256 = %identity.sha256_fingerprint,
+        "kagami-host daemon ready (idle, 0% GPU)"
     );
     println!("KAGAMI_READY addr={} sha256={}", args.bind, identity.sha256_fingerprint);
 
     let host_start = Instant::now();
 
     while let Some(incoming) = endpoint.accept().await {
-        let bcast_rx = bcast_tx.subscribe();
-        let media = media.clone();
-        let input_sink = input_sink.clone();
-        let lossless_enabled = lossless_enabled.clone();
-        let window_title = window_title.clone();
-        let fps = args.fps;
-
+        let daemon = daemon.clone();
+        let best_encoder = best_encoder.clone();
         tokio::spawn(async move {
             match incoming.await {
                 Ok(conn) => {
                     let remote = conn.remote_address();
                     info!(%remote, "Client connected via QUIC");
-                    if let Err(e) = handle_client(
-                        conn,
-                        bcast_rx,
-                        media,
-                        input_sink,
-                        lossless_enabled,
-                        window_title,
-                        codec,
-                        fps,
-                        host_start,
-                    )
-                    .await
-                    {
-                        info!(%remote, reason = %e, "Client session ended");
-                    }
+                    handle_client(conn, daemon, best_encoder, host_start).await;
+                    info!(%remote, "Client disconnected");
                 }
                 Err(e) => warn!(error = %e, "QUIC handshake failed"),
             }
@@ -284,154 +431,266 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_client(
-    conn: quinn::Connection,
-    mut bcast_rx: broadcast::Receiver<Arc<VideoFramePacket>>,
-    media: Arc<MediaPipeline>,
-    input_sink: InputSink,
-    lossless_enabled: Arc<AtomicBool>,
-    window_title: String,
-    codec: VideoCodec,
-    fps: u32,
-    host_start: Instant,
-) -> Result<()> {
-    let video_started = Arc::new(AtomicBool::new(false));
+struct ClientStreams {
+    session: Option<Arc<RunningSession>>,
+    video_task: Option<tokio::task::JoinHandle<()>>,
+    audio_task: Option<tokio::task::JoinHandle<()>>,
+}
 
-    // Task A: Accept client-initiated bidirectional streams (0x01 Control, 0x02 Input)
-    let accept_conn = conn.clone();
-    let accept_media = media.clone();
-    let accept_lossless = lossless_enabled.clone();
-    let accept_started = video_started.clone();
+impl ClientStreams {
+    fn detach(&mut self) {
+        if let Some(t) = self.video_task.take() {
+            t.abort();
+        }
+        if let Some(t) = self.audio_task.take() {
+            t.abort();
+        }
+        self.session = None;
+    }
 
-    let bi_task = tokio::spawn(async move {
-        loop {
-            let (mut send, mut recv) = match accept_conn.accept_bi().await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    info!(error = %e, "accept_bi ended");
+    fn attach(&mut self, conn: quinn::Connection, session: Arc<RunningSession>) {
+        self.detach();
+
+        // Spawn Video fan-out task (one QUIC uni-stream per video / lossless PNG frame)
+        let mut v_rx = session.video_bcast.subscribe();
+        let v_conn = conn.clone();
+        let v_media = session.media.clone();
+        let v_task = tokio::spawn(async move {
+            loop {
+                let pkt = match v_rx.recv().await {
+                    Ok(p) => p,
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        debug!(skipped = n, "Dropped lagged frames to stay low-latency");
+                        v_media.request_keyframe();
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if v_conn.close_reason().is_some() {
                     break;
                 }
-            };
-            let m = accept_media.clone();
-            let l = accept_lossless.clone();
-            let started = accept_started.clone();
-            let title = window_title.clone();
-            let inp = input_sink.clone();
+                let header = pkt.encode_header();
+                let payload = pkt.payload.clone();
+                let c = v_conn.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut uni) = c.open_uni().await {
+                        if uni.write_all(&header).await.is_ok()
+                            && uni.write_all(&payload).await.is_ok()
+                        {
+                            let _ = uni.finish();
+                        }
+                    }
+                });
+            }
+        });
 
-            tokio::spawn(async move {
-                let sid = recv.id();
-                let mut kind = [0u8; 1];
-                if let Err(e) = recv.read_exact(&mut kind).await {
-                    debug!(stream_id = %sid, error = %e, "Stream closed before type byte");
+        // Spawn continuous Opus Audio stream (one dedicated QUIC uni-stream 0x11)
+        let a_task = if session.info.audio_enabled {
+            let mut a_rx = session.audio_bcast.subscribe();
+            let a_conn = conn.clone();
+            Some(tokio::spawn(async move {
+                let mut uni = match a_conn.open_uni().await {
+                    Ok(u) => u,
+                    Err(_) => return,
+                };
+                let hdr = encode_audio_stream_header(48_000, 2, 20);
+                if uni.write_all(&hdr).await.is_err() {
                     return;
                 }
-                info!(stream_id = %sid, stream_type = format_args!("0x{:02x}", kind[0]), "Accepted client stream");
-
-                match kind[0] {
-                    STREAM_CONTROL => loop {
-                        match read_control_msg(&mut recv).await {
-                            Ok(Some(msg)) => match msg {
-                                ControlMessage::Hello { client_name, .. } => {
-                                    info!(client = %client_name, "Received Hello handshake");
-                                    let welcome = ControlMessage::Welcome {
-                                        protocol_version: PROTOCOL_VERSION,
-                                        session_id: "kagami-01".into(),
-                                        window_title: title.clone(),
-                                        width: m.dims.width.load(Ordering::Relaxed) as u16,
-                                        height: m.dims.height.load(Ordering::Relaxed) as u16,
-                                        codec: codec.as_str().into(),
-                                        fps,
-                                        lossless_refinement: l.load(Ordering::Relaxed),
-                                        encoder_name: m.encoder_name.clone(),
-                                    };
-                                    if let Err(e) = write_control_msg(&mut send, &welcome).await {
-                                        warn!(error = %e, "Failed sending Welcome");
-                                        break;
-                                    }
-                                    started.store(true, Ordering::Release);
-                                    m.request_keyframe();
-                                }
-                                ControlMessage::RequestKeyframe { reason } => {
-                                    debug!(%reason, "Client requested keyframe (PLI)");
-                                    m.request_keyframe();
-                                }
-                                ControlMessage::SetLosslessRefinement { enabled } => {
-                                    info!(enabled, "Client toggled Progressive Lossless Sharpening");
-                                    l.store(enabled, Ordering::Relaxed);
-                                    m.request_keyframe();
-                                }
-                                ControlMessage::Ping { client_ts_us } => {
-                                    let pong = ControlMessage::Pong {
-                                        client_ts_us,
-                                        host_ts_us: host_start.elapsed().as_micros() as u64,
-                                    };
-                                    if write_control_msg(&mut send, &pong).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                _ => {}
-                            },
-                            Ok(None) => break,
-                            Err(e) => {
-                                warn!(error = %e, "Control stream read error");
-                                break;
-                            }
-                        }
-                    },
-                    STREAM_INPUT => {
-                        let dims = m.dims.clone();
-                        while let Ok(Some(ev)) = read_input_event(&mut recv).await {
-                            let w = dims.width.load(Ordering::Relaxed);
-                            let h = dims.height.load(Ordering::Relaxed);
-                            inp.handle(ev, w, h).await;
-                        }
+                loop {
+                    let pkt = match a_rx.recv().await {
+                        Ok(p) => p,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
+                    if pkt.opus.len() > u16::MAX as usize {
+                        continue;
                     }
-                    other => {
-                        warn!(stream_type = other, "Ignoring unknown client stream type");
+                    let mut prefix = [0u8; 10];
+                    prefix[0..8].copy_from_slice(&pkt.pts_us.to_be_bytes());
+                    prefix[8..10].copy_from_slice(&(pkt.opus.len() as u16).to_be_bytes());
+                    if uni.write_all(&prefix).await.is_err()
+                        || uni.write_all(&pkt.opus).await.is_err()
+                    {
+                        break;
                     }
                 }
-            });
-        }
-    });
-
-    // Task B: Push each video / lossless refinement frame on its own QUIC uni-stream
-    let send_conn = conn.clone();
-    loop {
-        let pkt = match bcast_rx.recv().await {
-            Ok(p) => p,
-            Err(broadcast::error::RecvError::Lagged(n)) => {
-                debug!(skipped = n, "Dropped lagged frames to preserve low latency");
-                media.request_keyframe();
-                continue;
-            }
-            Err(broadcast::error::RecvError::Closed) => break,
+                let _ = uni.finish();
+            }))
+        } else {
+            None
         };
 
-        if !video_started.load(Ordering::Acquire) {
-            continue;
-        }
+        session.media.request_keyframe();
+        self.session = Some(session);
+        self.video_task = Some(v_task);
+        self.audio_task = a_task;
+    }
+}
 
-        if send_conn.close_reason().is_some() {
-            break;
-        }
+async fn handle_client(
+    conn: quinn::Connection,
+    daemon: Arc<DaemonState>,
+    best_encoder: String,
+    host_start: Instant,
+) {
+    let attached = Arc::new(AsyncMutex::new(ClientStreams {
+        session: None,
+        video_task: None,
+        audio_task: None,
+    }));
 
-        let header = pkt.encode_header();
-        let payload = pkt.payload.clone();
-        let c = send_conn.clone();
+    loop {
+        let (mut send, mut recv) = match conn.accept_bi().await {
+            Ok(pair) => pair,
+            Err(_) => break,
+        };
 
-        // Spawn non-blocking send so one slow uni-stream never head-of-line blocks the next frame
+        let c = conn.clone();
+        let d = daemon.clone();
+        let att = attached.clone();
+        let enc_name = best_encoder.clone();
+
         tokio::spawn(async move {
-            if let Ok(mut uni) = c.open_uni().await {
-                if uni.write_all(&header).await.is_ok() && uni.write_all(&payload).await.is_ok() {
-                    let _ = uni.finish();
+            let mut kind = [0u8; 1];
+            if recv.read_exact(&mut kind).await.is_err() {
+                return;
+            }
+            match kind[0] {
+                STREAM_CONTROL => loop {
+                    match read_control_msg(&mut recv).await {
+                        Ok(Some(msg)) => match msg {
+                            ControlMessage::Hello { client_name, .. } => {
+                                info!(client = %client_name, "Handshake Hello received");
+                                let apps = d.list_apps().into_iter().map(|s| s.entry).collect();
+                                let active_session = d.active_info().await;
+                                let welcome = ControlMessage::Welcome {
+                                    protocol_version: PROTOCOL_VERSION,
+                                    host_name: d.host_name.clone(),
+                                    encoder_name: enc_name.clone(),
+                                    headless_capable: d.headless_capable,
+                                    apps,
+                                    active_session,
+                                };
+                                if write_control_msg(&mut send, &welcome).await.is_err() {
+                                    break;
+                                }
+                            }
+                            ControlMessage::ListApps {} => {
+                                let apps = d.list_apps().into_iter().map(|s| s.entry).collect();
+                                let active_session = d.active_info().await;
+                                let resp = ControlMessage::AppsList {
+                                    apps,
+                                    active_session,
+                                };
+                                if write_control_msg(&mut send, &resp).await.is_err() {
+                                    break;
+                                }
+                            }
+                            ControlMessage::LaunchApp {
+                                app_id,
+                                width,
+                                height,
+                                fps,
+                                codec,
+                                audio,
+                            } => {
+                                info!(%app_id, width, height, fps, %codec, audio, "Client requested LaunchApp");
+                                match d
+                                    .launch_or_attach(&app_id, width, height, fps, &codec, audio)
+                                    .await
+                                {
+                                    Ok(sess) => {
+                                        let i = sess.info.clone();
+                                        att.lock().await.attach(c.clone(), sess);
+                                        let started = ControlMessage::SessionStarted {
+                                            session_id: i.session_id,
+                                            app_id: i.app_id,
+                                            window_title: i.window_title,
+                                            width: i.width,
+                                            height: i.height,
+                                            codec: i.codec,
+                                            fps: i.fps,
+                                            audio_enabled: i.audio_enabled,
+                                            lossless_refinement: i.lossless_refinement,
+                                            encoder_name: i.encoder_name,
+                                        };
+                                        if write_control_msg(&mut send, &started).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        warn!(error = %e, "LaunchApp failed");
+                                        let err_msg = ControlMessage::SessionError {
+                                            message: format!("{e:#}"),
+                                        };
+                                        if write_control_msg(&mut send, &err_msg).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            ControlMessage::DetachSession {} => {
+                                att.lock().await.detach();
+                                let _ = write_control_msg(
+                                    &mut send,
+                                    &ControlMessage::SessionStopped {
+                                        reason: "detached".into(),
+                                    },
+                                )
+                                .await;
+                            }
+                            ControlMessage::StopSession {} => {
+                                att.lock().await.detach();
+                                d.stop_session().await;
+                                let _ = write_control_msg(
+                                    &mut send,
+                                    &ControlMessage::SessionStopped {
+                                        reason: "stopped_by_client".into(),
+                                    },
+                                )
+                                .await;
+                            }
+                            ControlMessage::RequestKeyframe { reason } => {
+                                debug!(%reason, "Client PLI keyframe request");
+                                if let Some(s) = att.lock().await.session.as_ref() {
+                                    s.media.request_keyframe();
+                                }
+                            }
+                            ControlMessage::SetLosslessRefinement { enabled } => {
+                                info!(enabled, "Client toggled Progressive Lossless Sharpening");
+                                if let Some(s) = att.lock().await.session.as_ref() {
+                                    s.lossless_enabled.store(enabled, Ordering::Relaxed);
+                                    s.media.request_keyframe();
+                                }
+                            }
+                            ControlMessage::Ping { client_ts_us } => {
+                                let pong = ControlMessage::Pong {
+                                    client_ts_us,
+                                    host_ts_us: host_start.elapsed().as_micros() as u64,
+                                };
+                                if write_control_msg(&mut send, &pong).await.is_err() {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        },
+                        Ok(None) | Err(_) => break,
+                    }
+                },
+                STREAM_INPUT => {
+                    while let Ok(Some(ev)) = read_input_event(&mut recv).await {
+                        if let Some(s) = att.lock().await.session.as_ref() {
+                            s.input.handle(ev);
+                        }
+                    }
                 }
+                _ => {}
             }
         });
     }
 
-    bi_task.abort();
-    Ok(())
+    attached.lock().await.detach();
 }
 
 fn default_config_dir() -> PathBuf {

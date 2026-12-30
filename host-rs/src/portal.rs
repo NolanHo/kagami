@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
 use std::collections::HashMap;
@@ -233,6 +234,14 @@ impl PortalInput {
                 proxy
                     .call(
                         "NotifyPointerAxis",
+                        &(&self.session_handle, &empty, dx as f64, dy as f64),
+                    )
+                    .await
+            }
+            InputEvent::MouseMoveRelative { dx, dy } => {
+                proxy
+                    .call(
+                        "NotifyPointerMotion",
                         &(&self.session_handle, &empty, dx as f64, dy as f64),
                     )
                     .await

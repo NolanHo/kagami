@@ -1,0 +1,216 @@
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tracing::{info, warn};
+
+use crate::protocol::AppEntry;
+
+#[derive(Debug, Clone)]
+pub enum AppLaunchKind {
+    BuiltinTest,
+    HeadlessCommand {
+        command: String,
+        args: Vec<String>,
+        working_dir: Option<PathBuf>,
+        env: HashMap<String, String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct AppSpec {
+    pub entry: AppEntry,
+    pub launch: AppLaunchKind,
+}
+
+#[derive(Debug, Deserialize)]
+struct AppsTomlFile {
+    #[serde(default)]
+    apps: Vec<TomlAppEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TomlAppEntry {
+    id: String,
+    name: String,
+    #[serde(default = "default_category")]
+    category: String,
+    #[serde(default)]
+    description: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    working_dir: Option<String>,
+    #[serde(default = "default_w")]
+    default_width: u16,
+    #[serde(default = "default_h")]
+    default_height: u16,
+    #[serde(default)]
+    env: HashMap<String, String>,
+}
+
+fn default_category() -> String {
+    "Game".to_string()
+}
+fn default_w() -> u16 {
+    1280
+}
+fn default_h() -> u16 {
+    720
+}
+
+pub fn discover_apps(config_dir: &Path) -> Vec<AppSpec> {
+    let mut specs: Vec<AppSpec> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::<String>::new();
+
+    // 1. User-configured apps in ~/.config/kagami/apps.toml
+    let apps_toml = config_dir.join("apps.toml");
+    ensure_sample_apps_toml(&apps_toml);
+    if let Ok(raw) = fs::read_to_string(&apps_toml) {
+        match toml::from_str::<AppsTomlFile>(&raw) {
+            Ok(parsed) => {
+                for a in parsed.apps {
+                    if seen_ids.insert(a.id.clone()) {
+                        let cmd = expand_tilde(&a.command);
+                        let wd = a.working_dir.as_deref().map(|s| PathBuf::from(expand_tilde(s)));
+                        specs.push(AppSpec {
+                            entry: AppEntry {
+                                id: a.id,
+                                name: a.name,
+                                category: a.category,
+                                description: a.description,
+                                default_width: a.default_width,
+                                default_height: a.default_height,
+                            },
+                            launch: AppLaunchKind::HeadlessCommand {
+                                command: cmd,
+                                args: a.args,
+                                working_dir: wd,
+                                env: a.env,
+                            },
+                        });
+                    }
+                }
+            }
+            Err(e) => warn!(path = %apps_toml.display(), error = %e, "Failed parsing apps.toml"),
+        }
+    }
+
+    // 2. Auto-discover ~/galgame/*/launch.sh visual novels
+    if let Ok(home) = std::env::var("HOME") {
+        let gal_root = PathBuf::from(&home).join("galgame");
+        if let Ok(entries) = fs::read_dir(&gal_root) {
+            let mut dirs: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            for dir in dirs {
+                let folder_name = match dir.file_name().and_then(|n| n.to_str()) {
+                    Some(n) if !n.starts_with('_') && !n.starts_with('.') => n.to_string(),
+                    _ => continue,
+                };
+                let launch = dir.join("launch.sh");
+                if !launch.exists() {
+                    continue;
+                }
+                let id = folder_name.to_lowercase().replace(' ', "-");
+                if !seen_ids.insert(id.clone()) {
+                    continue;
+                }
+                let display_name = if id == "amatsutsumi" {
+                    "Amatsutsumi (天津罪 英文版)".to_string()
+                } else {
+                    folder_name.clone()
+                };
+                specs.push(AppSpec {
+                    entry: AppEntry {
+                        id,
+                        name: display_name,
+                        category: "Galgame".to_string(),
+                        description: "Auto-discovered from ~/galgame (Headless Wine)".to_string(),
+                        default_width: 1280,
+                        default_height: 720,
+                    },
+                    launch: AppLaunchKind::HeadlessCommand {
+                        command: launch.to_string_lossy().to_string(),
+                        args: vec![],
+                        working_dir: Some(dir),
+                        env: HashMap::new(),
+                    },
+                });
+            }
+        }
+    }
+
+    // 3. Auto-add Steam (Big Picture / Windowed) if installed
+    if Path::new("/usr/bin/steam").exists() && seen_ids.insert("steam".to_string()) {
+        specs.push(AppSpec {
+            entry: AppEntry {
+                id: "steam".to_string(),
+                name: "Steam".to_string(),
+                category: "Launcher".to_string(),
+                description: "Launch Steam games (e.g. Left 4 Dead 2, Strategy) in headless display".to_string(),
+                default_width: 1920,
+                default_height: 1080,
+            },
+            launch: AppLaunchKind::HeadlessCommand {
+                command: "/usr/bin/steam".to_string(),
+                args: vec!["-tenfoot".to_string()],
+                working_dir: None,
+                env: HashMap::new(),
+            },
+        });
+    }
+
+    // 4. Built-in diagnostic scene (always available, zero GUI dependencies)
+    if seen_ids.insert("test".to_string()) {
+        specs.push(AppSpec {
+            entry: AppEntry {
+                id: "test".to_string(),
+                name: "Kagami Visual Novel & Strategy Test".to_string(),
+                category: "Diagnostic".to_string(),
+                description: "60fps VA-API + Progressive Lossless PNG text sharpening benchmark".to_string(),
+                default_width: 1280,
+                default_height: 720,
+            },
+            launch: AppLaunchKind::BuiltinTest,
+        });
+    }
+
+    info!(count = specs.len(), "Discovered Kagami app catalog");
+    specs
+}
+
+fn ensure_sample_apps_toml(path: &Path) {
+    if path.exists() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let sample = r#"# Kagami Host Application Catalog (~/.config/kagami/apps.toml)
+# Games under ~/galgame/*/launch.sh are automatically discovered too.
+#
+# Example entry (uncomment to add custom games or Steam AppIDs directly):
+# [[apps]]
+# id = "l4d2"
+# name = "Left 4 Dead 2"
+# category = "FPS"
+# description = "Direct launch via Steam"
+# command = "/usr/bin/steam"
+# args = ["-applaunch", "550"]
+# default_width = 1920
+# default_height = 1080
+"#;
+    let _ = fs::write(path, sample);
+}
+
+fn expand_tilde(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return format!("{home}/{rest}");
+        }
+    }
+    s.to_string()
+}

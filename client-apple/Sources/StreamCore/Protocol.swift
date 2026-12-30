@@ -10,6 +10,7 @@ public enum KagamiProtocol {
     public static let streamAudio: UInt8 = 0x11
 
     public static let videoHeaderLen = 40
+    public static let audioHeaderLen = 8
 }
 
 public enum FrameKind: UInt8, Sendable {
@@ -87,12 +88,51 @@ public struct VideoFrameHeader: Sendable {
     }
 }
 
+public struct AudioStreamHeader: Sendable {
+    public let sampleRate: UInt32
+    public let channels: UInt8
+    public let frameMs: UInt16
+
+    public static func parse(_ data: Data) -> AudioStreamHeader? {
+        guard data.count >= KagamiProtocol.audioHeaderLen else { return nil }
+        let b = [UInt8](data.prefix(KagamiProtocol.audioHeaderLen))
+        guard b[0] == KagamiProtocol.streamAudio else { return nil }
+        let sr = (UInt32(b[1]) << 24) | (UInt32(b[2]) << 16) | (UInt32(b[3]) << 8) | UInt32(b[4])
+        let ch = b[5]
+        let fm = (UInt16(b[6]) << 8) | UInt16(b[7])
+        return AudioStreamHeader(sampleRate: sr, channels: ch, frameMs: fm)
+    }
+}
+
+public struct AppEntry: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let category: String
+    public let description: String
+    public let default_width: UInt16
+    public let default_height: UInt16
+}
+
+public struct ActiveSessionInfo: Codable, Equatable, Sendable {
+    public let session_id: String
+    public let app_id: String
+    public let window_title: String
+    public let width: UInt16
+    public let height: UInt16
+    public let codec: String
+    public let fps: UInt32
+    public let audio_enabled: Bool
+    public let lossless_refinement: Bool
+    public let encoder_name: String
+}
+
 public struct HelloMessage: Codable, Sendable {
     public let type: String
     public let protocol_version: UInt32
     public let client_name: String
     public let supported_codecs: [String]
     public let supports_lossless_patch: Bool
+    public let supports_audio_opus: Bool
     public let preferred_fps: UInt32
 
     public init(clientName: String = "kagami-apple", preferredFps: UInt32 = 60) {
@@ -101,6 +141,7 @@ public struct HelloMessage: Codable, Sendable {
         self.client_name = clientName
         self.supported_codecs = ["h264", "hevc"]
         self.supports_lossless_patch = true
+        self.supports_audio_opus = true
         self.preferred_fps = preferredFps
     }
 }
@@ -108,14 +149,56 @@ public struct HelloMessage: Codable, Sendable {
 public struct WelcomeMessage: Codable, Sendable {
     public let type: String
     public let protocol_version: UInt32
+    public let host_name: String
+    public let encoder_name: String
+    public let headless_capable: Bool
+    public let apps: [AppEntry]
+    public let active_session: ActiveSessionInfo?
+}
+
+public struct AppsListMessage: Codable, Sendable {
+    public let type: String
+    public let apps: [AppEntry]
+    public let active_session: ActiveSessionInfo?
+}
+
+public struct SessionStartedMessage: Codable, Sendable {
+    public let type: String
     public let session_id: String
+    public let app_id: String
     public let window_title: String
     public let width: UInt16
     public let height: UInt16
     public let codec: String
     public let fps: UInt32
+    public let audio_enabled: Bool
     public let lossless_refinement: Bool
     public let encoder_name: String
+
+    public var asActiveInfo: ActiveSessionInfo {
+        ActiveSessionInfo(
+            session_id: session_id,
+            app_id: app_id,
+            window_title: window_title,
+            width: width,
+            height: height,
+            codec: codec,
+            fps: fps,
+            audio_enabled: audio_enabled,
+            lossless_refinement: lossless_refinement,
+            encoder_name: encoder_name
+        )
+    }
+}
+
+public struct SessionStoppedMessage: Codable, Sendable {
+    public let type: String
+    public let reason: String
+}
+
+public struct SessionErrorMessage: Codable, Sendable {
+    public let type: String
+    public let message: String
 }
 
 public struct ControlEnvelope: Codable, Sendable {
@@ -129,6 +212,7 @@ public enum InputPacket {
     case mouseButton(button: UInt8, pressed: Bool, xNorm: Float, yNorm: Float)
     case mouseScroll(dx: Float, dy: Float)
     case keyEvent(evdevCode: UInt16, pressed: Bool)
+    case mouseMoveRelative(dx: Float, dy: Float)
 
     public func encode() -> Data {
         var data = Data()
@@ -152,6 +236,10 @@ public enum InputPacket {
             var be = code.bigEndian
             withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
             data.append(pressed ? 1 : 0)
+        case let .mouseMoveRelative(dx, dy):
+            data.append(0x05)
+            appendFloatBE(&data, dx)
+            appendFloatBE(&data, dy)
         }
         return data
     }

@@ -3,25 +3,42 @@ import CoreVideo
 import Combine
 
 /// High-level observable Kagami streaming session shared across macOS, iOS, and iPadOS.
+/// Manages connection to `kagami-host` daemon, App Library browsing, remote launch/stop,
+/// hardware VideoToolbox decoding, Progressive Lossless refinement, and native Opus audio.
 public final class KagamiSession: ObservableObject {
     @Published public private(set) var statusText: String = "Disconnected"
     @Published public private(set) var isConnected: Bool = false
-    @Published public private(set) var windowTitle: String = "Kagami (鏡)"
+    @Published public private(set) var hostName: String = ""
+    @Published public private(set) var headlessCapable: Bool = false
     @Published public private(set) var peerFingerprint: String = ""
+
+    @Published public private(set) var apps: [AppEntry] = []
+    @Published public private(set) var runningSessionOnHost: ActiveSessionInfo?
+    @Published public private(set) var isStreaming: Bool = false
+    @Published public private(set) var isLaunching: Bool = false
+    @Published public private(set) var errorBanner: String?
+    @Published public private(set) var windowTitle: String = "Kagami (鏡)"
+
     @Published public private(set) var telemetry = TelemetrySnapshot()
+    @Published public private(set) var audioPacketsReceived: UInt64 = 0
     @Published public var losslessRefinementEnabled: Bool = true
     @Published public var showHud: Bool = true
+    @Published public var fpsPointerLock: Bool = false
 
     public var onDecodedPixelBuffer: ((CVPixelBuffer) -> Void)?
 
     private var transport: QuicTransport?
     private let decoder = KagamiVideoDecoder()
+    private let audioPlayer = KagamiAudioPlayer()
     private let tracker = TelemetryTracker()
     private let decodeQueue = DispatchQueue(label: "dev.kagami.decode", qos: .userInteractive)
     private var lastFrameId: UInt64 = 0
     private var lastUiUpdate: CFAbsoluteTime = 0
+    private var enableAudioPlayback: Bool
 
-    public init() {}
+    public init(enableAudioPlayback: Bool = true) {
+        self.enableAudioPlayback = enableAudioPlayback
+    }
 
     public func connect(config: ConnectionConfig) {
         disconnect()
@@ -35,6 +52,10 @@ public final class KagamiSession: ObservableObject {
             DispatchQueue.main.async {
                 self?.statusText = text
                 self?.isConnected = connected
+                if !connected {
+                    self?.isStreaming = false
+                    self?.isLaunching = false
+                }
             }
         }
 
@@ -45,15 +66,62 @@ public final class KagamiSession: ObservableObject {
         }
 
         t.onWelcome = { [weak self] welcome in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.hostName = welcome.host_name
+                self.headlessCapable = welcome.headless_capable
+                self.apps = welcome.apps
+                self.runningSessionOnHost = welcome.active_session
+                self.windowTitle = "Kagami (鏡) — \(welcome.host_name)"
+                self.errorBanner = nil
+            }
+        }
+
+        t.onAppsList = { [weak self] msg in
+            DispatchQueue.main.async {
+                self?.apps = msg.apps
+                self?.runningSessionOnHost = msg.active_session
+            }
+        }
+
+        t.onSessionStarted = { [weak self] started in
             guard let self else { return }
             self.decodeQueue.async {
-                self.tracker.setWelcome(welcome)
+                self.decoder.reset()
+                self.lastFrameId = 0
+                self.tracker.setSession(started)
                 let snap = self.tracker.snapshot
                 DispatchQueue.main.async {
-                    self.windowTitle = "Kagami — \(welcome.window_title)"
-                    self.losslessRefinementEnabled = welcome.lossless_refinement
+                    self.runningSessionOnHost = started.asActiveInfo
+                    self.windowTitle = "Kagami — \(started.window_title)"
+                    self.losslessRefinementEnabled = started.lossless_refinement
+                    self.isLaunching = false
+                    self.isStreaming = true
+                    self.errorBanner = nil
                     self.telemetry = snap
                 }
+            }
+        }
+
+        t.onSessionStopped = { [weak self] msg in
+            guard let self else { return }
+            self.audioPlayer.stop()
+            DispatchQueue.main.async {
+                self.isStreaming = false
+                self.isLaunching = false
+                self.fpsPointerLock = false
+                if msg.reason != "detached" {
+                    self.runningSessionOnHost = nil
+                }
+                self.windowTitle = "Kagami (鏡) — \(self.hostName)"
+                self.transport?.listApps()
+            }
+        }
+
+        t.onSessionError = { [weak self] err in
+            DispatchQueue.main.async {
+                self?.isLaunching = false
+                self?.errorBanner = err.message
             }
         }
 
@@ -68,10 +136,28 @@ public final class KagamiSession: ObservableObject {
             }
         }
 
+        t.onAudioHeader = { [weak self] hdr in
+            guard let self, self.enableAudioPlayback else { return }
+            self.audioPlayer.configure(
+                sampleRate: hdr.sampleRate,
+                channels: hdr.channels,
+                frameMs: hdr.frameMs
+            )
+        }
+
+        t.onAudioPacket = { [weak self] _, opus in
+            guard let self else { return }
+            if self.enableAudioPlayback {
+                self.audioPlayer.enqueueOpusPacket(opus)
+            }
+            DispatchQueue.main.async {
+                self.audioPacketsReceived += 1
+            }
+        }
+
         t.onVideoFrame = { [weak self] header, payload in
             guard let self else { return }
             self.decodeQueue.async {
-                // Drop out-of-order stale frames (preserve latest-frame low latency)
                 if header.frameId < self.lastFrameId && !header.flags.contains(.stillRefinement) {
                     return
                 }
@@ -90,7 +176,6 @@ public final class KagamiSession: ObservableObject {
                         }
                     }
                 } else if header.frameKind != .losslessPNG {
-                    // Missing SPS/PPS or reference frame -> request immediate IDR (PLI)
                     self.transport?.requestKeyframe(reason: "decode_miss")
                 }
             }
@@ -100,12 +185,74 @@ public final class KagamiSession: ObservableObject {
     }
 
     public func disconnect() {
+        audioPlayer.stop()
         transport?.disconnect()
         transport = nil
         DispatchQueue.main.async {
             self.isConnected = false
+            self.isStreaming = false
+            self.isLaunching = false
+            self.fpsPointerLock = false
             self.statusText = "Disconnected"
         }
+    }
+
+    public func refreshApps() {
+        transport?.listApps()
+    }
+
+    public func launchApp(
+        _ app: AppEntry,
+        width: UInt16? = nil,
+        height: UInt16? = nil,
+        codec: String = "hevc",
+        audio: Bool = true
+    ) {
+        DispatchQueue.main.async {
+            self.isLaunching = true
+            self.errorBanner = nil
+        }
+        transport?.launchApp(
+            appId: app.id,
+            width: width ?? app.default_width,
+            height: height ?? app.default_height,
+            fps: 60,
+            codec: codec,
+            audio: audio
+        )
+    }
+
+    public func launchAppById(
+        _ appId: String,
+        width: UInt16 = 1280,
+        height: UInt16 = 720,
+        codec: String = "hevc",
+        audio: Bool = true
+    ) {
+        DispatchQueue.main.async {
+            self.isLaunching = true
+            self.errorBanner = nil
+        }
+        transport?.launchApp(
+            appId: appId,
+            width: width,
+            height: height,
+            fps: 60,
+            codec: codec,
+            audio: audio
+        )
+    }
+
+    public func detachToLibrary() {
+        audioPlayer.stop()
+        fpsPointerLock = false
+        transport?.detachSession()
+    }
+
+    public func stopRemoteApp() {
+        audioPlayer.stop()
+        fpsPointerLock = false
+        transport?.stopSession()
     }
 
     public func toggleLosslessRefinement() {

@@ -1,9 +1,9 @@
 [package]
 name = "kagami-host"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Kagami window-level low-latency streaming host (Linux PipeWire + VA-API + QUIC)"
+description = "Kagami headless window-level low-latency streaming daemon (Linux Wayland + VA-API + Opus + QUIC)"
 
 [dependencies]
 anyhow = "1"
@@ -13,6 +13,8 @@ futures-util = "0.3"
 gstreamer = "0.23"
 gstreamer-app = "0.23"
 gstreamer-video = "0.23"
+libc = "0.2"
+memmap2 = "0.9"
 png = "0.17"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = "0.13"
@@ -22,6 +24,10 @@ serde_json = "1"
 sha2 = "0.10"
 time = "0.3"
 tokio = { version = "1", features = ["full"] }
+toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wayland-client = "0.31"
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }

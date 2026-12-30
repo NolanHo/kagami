@@ -26,7 +26,7 @@ public struct ConnectionConfig: Sendable {
 }
 
 /// Pure-Apple QUIC transport using `Network.framework` (`NWConnectionGroup` + `NWMultiplexGroup`).
-/// Zero C/Rust FFI — runs identically on macOS, iOS, and iPadOS.
+/// Supports Control (`0x01`), Input (`0x02`), Video/Lossless (`0x10`), and Opus Audio (`0x11`).
 public final class QuicTransport {
     private let config: ConnectionConfig
     private let queue = DispatchQueue(label: "dev.kagami.quic", qos: .userInteractive)
@@ -34,13 +34,20 @@ public final class QuicTransport {
     private var group: NWConnectionGroup?
     private var controlConn: NWConnection?
     private var inputConn: NWConnection?
+    private var audioConn: NWConnection?
     private var pingTimer: DispatchSourceTimer?
 
     public var onStateChange: ((String, Bool) -> Void)?
     public var onPeerFingerprint: ((String) -> Void)?
     public var onWelcome: ((WelcomeMessage) -> Void)?
+    public var onAppsList: ((AppsListMessage) -> Void)?
+    public var onSessionStarted: ((SessionStartedMessage) -> Void)?
+    public var onSessionStopped: ((SessionStoppedMessage) -> Void)?
+    public var onSessionError: ((SessionErrorMessage) -> Void)?
     public var onRttSampleMs: ((Double) -> Void)?
     public var onVideoFrame: ((VideoFrameHeader, Data) -> Void)?
+    public var onAudioHeader: ((AudioStreamHeader) -> Void)?
+    public var onAudioPacket: ((UInt64, Data) -> Void)?
 
     public init(config: ConnectionConfig) {
         self.config = config
@@ -107,11 +114,11 @@ public final class QuicTransport {
             }
         }
 
-        // Accept Host-initiated unidirectional video / lossless refinement streams (0x10)
+        // Accept Host-initiated unidirectional streams: 0x10 (Video/Lossless) or 0x11 (Opus Audio)
         grp.newConnectionHandler = { [weak self] incoming in
             guard let self else { return }
             incoming.start(queue: self.queue)
-            self.readVideoUniStream(incoming)
+            self.dispatchIncomingUniStream(incoming)
         }
 
         onStateChange?("Connecting to \(config.host):\(config.port)...", false)
@@ -121,12 +128,49 @@ public final class QuicTransport {
     public func disconnect() {
         pingTimer?.cancel()
         pingTimer = nil
+        audioConn?.cancel()
         controlConn?.cancel()
         inputConn?.cancel()
         group?.cancel()
+        audioConn = nil
         controlConn = nil
         inputConn = nil
         group = nil
+    }
+
+    public func listApps() {
+        struct Msg: Encodable { let type = "list_apps" }
+        sendControl(Msg())
+    }
+
+    public func launchApp(
+        appId: String,
+        width: UInt16,
+        height: UInt16,
+        fps: UInt32 = 60,
+        codec: String = "hevc",
+        audio: Bool = true
+    ) {
+        struct Msg: Encodable {
+            let type = "launch_app"
+            let app_id: String
+            let width: UInt16
+            let height: UInt16
+            let fps: UInt32
+            let codec: String
+            let audio: Bool
+        }
+        sendControl(Msg(app_id: appId, width: width, height: height, fps: fps, codec: codec, audio: audio))
+    }
+
+    public func stopSession() {
+        struct Msg: Encodable { let type = "stop_session" }
+        sendControl(Msg())
+    }
+
+    public func detachSession() {
+        struct Msg: Encodable { let type = "detach_session" }
+        sendControl(Msg())
     }
 
     public func sendInput(_ packet: InputPacket) {
@@ -156,7 +200,6 @@ public final class QuicTransport {
     private func openControlAndInputStreams() {
         guard let grp = group else { return }
 
-        // 1. Control bidirectional stream (0x01)
         let ctrlOpts = NWProtocolQUIC.Options(alpn: [KagamiProtocol.alpn])
         ctrlOpts.direction = .bidirectional
         if let ctrl = NWConnection(from: grp, using: ctrlOpts) {
@@ -171,7 +214,6 @@ public final class QuicTransport {
             startPingLoop()
         }
 
-        // 2. Input bidirectional stream (0x02)
         let inpOpts = NWProtocolQUIC.Options(alpn: [KagamiProtocol.alpn])
         inpOpts.direction = .bidirectional
         if let inp = NWConnection(from: grp, using: inpOpts) {
@@ -184,7 +226,7 @@ public final class QuicTransport {
     private func startPingLoop() {
         pingTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(500), repeating: .seconds(1))
+        timer.schedule(deadline: .now() + .milliseconds(400), repeating: .seconds(1))
         timer.setEventHandler { [weak self] in
             struct Ping: Encodable { let type = "ping"; let client_ts_us: UInt64 }
             let nowUs = UInt64(Date().timeIntervalSince1970 * 1_000_000.0)
@@ -215,6 +257,22 @@ public final class QuicTransport {
             if let w = try? decoder.decode(WelcomeMessage.self, from: body) {
                 onWelcome?(w)
             }
+        case "apps_list":
+            if let list = try? decoder.decode(AppsListMessage.self, from: body) {
+                onAppsList?(list)
+            }
+        case "session_started":
+            if let s = try? decoder.decode(SessionStartedMessage.self, from: body) {
+                onSessionStarted?(s)
+            }
+        case "session_stopped":
+            if let s = try? decoder.decode(SessionStoppedMessage.self, from: body) {
+                onSessionStopped?(s)
+            }
+        case "session_error":
+            if let e = try? decoder.decode(SessionErrorMessage.self, from: body) {
+                onSessionError?(e)
+            }
         case "pong":
             if let sentUs = env.client_ts_us {
                 let nowUs = UInt64(Date().timeIntervalSince1970 * 1_000_000.0)
@@ -227,10 +285,34 @@ public final class QuicTransport {
         }
     }
 
-    private func readVideoUniStream(_ conn: NWConnection) {
-        readExact(on: conn, count: KagamiProtocol.videoHeaderLen) { [weak self] hdrData in
-            guard let self, let hdrData,
-                  let header = VideoFrameHeader.parse(hdrData),
+    private func dispatchIncomingUniStream(_ conn: NWConnection) {
+        readExact(on: conn, count: 1) { [weak self] first in
+            guard let self, let first, let kind = first.first else {
+                conn.cancel()
+                return
+            }
+            switch kind {
+            case KagamiProtocol.streamVideo:
+                self.readVideoUniStream(conn, prefix: first)
+            case KagamiProtocol.streamAudio:
+                self.audioConn?.cancel()
+                self.audioConn = conn
+                self.readAudioUniStream(conn, prefix: first)
+            default:
+                conn.cancel()
+            }
+        }
+    }
+
+    private func readVideoUniStream(_ conn: NWConnection, prefix: Data) {
+        readExact(on: conn, count: KagamiProtocol.videoHeaderLen - 1) { [weak self] restHdr in
+            guard let self, let restHdr else {
+                conn.cancel()
+                return
+            }
+            var fullHdr = prefix
+            fullHdr.append(restHdr)
+            guard let header = VideoFrameHeader.parse(fullHdr),
                   header.payloadLen > 0,
                   header.payloadLen <= 16 * 1024 * 1024 else {
                 conn.cancel()
@@ -240,6 +322,39 @@ public final class QuicTransport {
                 defer { conn.cancel() }
                 guard let self, let payload else { return }
                 self.onVideoFrame?(header, payload)
+            }
+        }
+    }
+
+    private func readAudioUniStream(_ conn: NWConnection, prefix: Data) {
+        readExact(on: conn, count: KagamiProtocol.audioHeaderLen - 1) { [weak self] restHdr in
+            guard let self, let restHdr else {
+                conn.cancel()
+                return
+            }
+            var fullHdr = prefix
+            fullHdr.append(restHdr)
+            guard let hdr = AudioStreamHeader.parse(fullHdr) else {
+                conn.cancel()
+                return
+            }
+            self.onAudioHeader?(hdr)
+            self.readNextAudioPacket(on: conn)
+        }
+    }
+
+    private func readNextAudioPacket(on conn: NWConnection) {
+        readExact(on: conn, count: 10) { [weak self] pktHdr in
+            guard let self, let pktHdr else { return }
+            let b = [UInt8](pktHdr)
+            var pts: UInt64 = 0
+            for i in 0..<8 { pts = (pts << 8) | UInt64(b[i]) }
+            let len = Int((UInt16(b[8]) << 8) | UInt16(b[9]))
+            guard len > 0 && len <= 4096 else { return }
+            self.readExact(on: conn, count: len) { [weak self] opus in
+                guard let self, let opus else { return }
+                self.onAudioPacket?(pts, opus)
+                self.readNextAudioPacket(on: conn)
             }
         }
     }

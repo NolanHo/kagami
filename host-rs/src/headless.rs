@@ -1,0 +1,908 @@
+use anyhow::{anyhow, Context, Result};
+use bytes::Bytes;
+use memmap2::MmapMut;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc as std_mpsc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc as tokio_mpsc;
+use tracing::{debug, info, warn};
+use wayland_client::protocol::{
+    wl_buffer, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+};
+use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
+    zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
+};
+use wayland_protocols_wlr::screencopy::v1::client::{
+    zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
+};
+use wayland_protocols_wlr::virtual_pointer::v1::client::{
+    zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
+};
+
+use crate::protocol::{
+    InputEvent, VideoFramePacket, FLAG_FULL_FRAME, FLAG_KEYFRAME, FLAG_STILL_REFINEMENT,
+    FRAME_KIND_LOSSLESS_PNG,
+};
+use crate::refiner::encode_bgra_to_png;
+
+pub struct HeadlessLaunchSpec {
+    pub session_tag: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub working_dir: Option<PathBuf>,
+    pub env: HashMap<String, String>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub pulse_sink: Option<String>,
+    pub still_delay_ms: u64,
+    pub lossless_enabled: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+pub struct HeadlessInputHandle {
+    tx: std_mpsc::Sender<InputEvent>,
+    wakeup_fd: Arc<OwnedFd>,
+}
+
+impl HeadlessInputHandle {
+    pub fn send(&self, ev: InputEvent) {
+        if self.tx.send(ev).is_ok() {
+            let val: u64 = 1;
+            unsafe {
+                libc::write(
+                    self.wakeup_fd.as_raw_fd(),
+                    &val as *const u64 as *const libc::c_void,
+                    std::mem::size_of::<u64>(),
+                );
+            }
+        }
+    }
+}
+
+pub struct HeadlessRunner {
+    child: Child,
+    temp_dir: PathBuf,
+    running: Arc<AtomicBool>,
+    pub input: HeadlessInputHandle,
+}
+
+impl HeadlessRunner {
+    /// Spawns a completely headless GPU-accelerated `labwc` Wayland compositor + XWayland,
+    /// launches the target app inside it (zero monitor wakeup, zero KDE/GNOME dependency),
+    /// captures frames via `zwlr_screencopy_manager_v1` (`copy_with_damage`), injects absolute &
+    /// relative pointer + keyboard input, and emits Progressive Lossless PNG refinement frames.
+    pub fn start(
+        spec: HeadlessLaunchSpec,
+        raw_frame_tx: std_mpsc::SyncSender<(Vec<u8>, u32, u32)>,
+        refinement_tx: tokio_mpsc::Sender<VideoFramePacket>,
+        frame_counter: Arc<AtomicU64>,
+    ) -> Result<Self> {
+        let xdg_runtime = std::env::var("XDG_RUNTIME_DIR")
+            .unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::getuid() }));
+
+        let temp_dir = PathBuf::from(format!("/tmp/kagami-headless-{}", spec.session_tag));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir)?;
+
+        // Minimal borderless labwc config so the game fills 100% of HEADLESS-1 without a Linux titlebar
+        let rc_xml = r#"<?xml version="1.0"?>
+<labwc_config>
+  <core>
+    <decoration>client</decoration>
+  </core>
+  <placement>
+    <policy>center</policy>
+  </placement>
+  <windowRules>
+    <windowRule identifier="*">
+      <action name="SetDecorations" decorations="none" />
+      <action name="MoveTo" x="0" y="0" />
+    </windowRule>
+  </windowRules>
+</labwc_config>
+"#;
+        fs::write(temp_dir.join("rc.xml"), rc_xml)?;
+
+        let env_file = temp_dir.join("wayland.env");
+        let startup_sh = temp_dir.join("startup.sh");
+        let mut script = String::from("#!/usr/bin/env bash\n");
+        script.push_str(&format!(
+            "printf 'WAYLAND_DISPLAY=%s\\nDISPLAY=%s\\n' \"${{WAYLAND_DISPLAY:-}}\" \"${{DISPLAY:-}}\" > {}\n",
+            shell_quote(&env_file.to_string_lossy())
+        ));
+        script.push_str(&format!(
+            "wlr-randr --output HEADLESS-1 --custom-mode {}x{}@{}Hz >/dev/null 2>&1 || true\n",
+            spec.width, spec.height, spec.fps
+        ));
+        if let Some(sink) = &spec.pulse_sink {
+            script.push_str(&format!("export PULSE_SINK={}\n", shell_quote(sink)));
+        }
+        for (k, v) in &spec.env {
+            script.push_str(&format!("export {}={}\n", k, shell_quote(v)));
+        }
+        if let Some(wd) = &spec.working_dir {
+            script.push_str(&format!("cd {} || true\n", shell_quote(&wd.to_string_lossy())));
+        }
+        let mut cmd_line = shell_quote(&spec.command);
+        for a in &spec.args {
+            cmd_line.push(' ');
+            cmd_line.push_str(&shell_quote(a));
+        }
+        script.push_str(&format!("exec {cmd_line}\n"));
+        fs::write(&startup_sh, script)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&startup_sh, fs::Permissions::from_mode(0o755))?;
+        }
+
+        let log_file = File::create(temp_dir.join("labwc.log"))?;
+        let log_err = log_file.try_clone()?;
+
+        let child = Command::new("labwc")
+            .args([
+                "-C",
+                &temp_dir.to_string_lossy(),
+                "-s",
+                &startup_sh.to_string_lossy(),
+            ])
+            .env("XDG_RUNTIME_DIR", &xdg_runtime)
+            .env("WLR_BACKENDS", "headless")
+            .env("WLR_LIBINPUT_NO_DEVICES", "1")
+            .env("WLR_RENDERER", "gles2")
+            .env("WLR_HEADLESS_OUTPUTS", "1")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err))
+            .process_group(0)
+            .spawn()
+            .context("spawn headless labwc compositor (is `labwc` installed?)")?;
+
+        // Wait up to 5s for startup.sh to report the new WAYLAND_DISPLAY
+        let mut wayland_display = String::new();
+        for _ in 0..100 {
+            if let Ok(txt) = fs::read_to_string(&env_file) {
+                for line in txt.lines() {
+                    if let Some(val) = line.strip_prefix("WAYLAND_DISPLAY=") {
+                        if !val.trim().is_empty() {
+                            wayland_display = val.trim().to_string();
+                        }
+                    }
+                }
+                if !wayland_display.is_empty() {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        if wayland_display.is_empty() {
+            let log_txt = fs::read_to_string(temp_dir.join("labwc.log")).unwrap_or_default();
+            return Err(anyhow!(
+                "headless labwc failed to publish WAYLAND_DISPLAY; log:\n{log_txt}"
+            ));
+        }
+
+        // Brief grace wait so wlr-randr finishes setting the exact requested mode
+        std::thread::sleep(Duration::from_millis(200));
+
+        let sock_path = Path::new(&xdg_runtime).join(&wayland_display);
+        info!(
+            socket = %sock_path.display(),
+            pid = child.id(),
+            res = format_args!("{}x{}@{}", spec.width, spec.height, spec.fps),
+            "Headless Wayland session ready"
+        );
+
+        let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if efd < 0 {
+            return Err(anyhow!("eventfd creation failed"));
+        }
+        let wakeup_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(efd) });
+        let (input_tx, input_rx) = std_mpsc::channel::<InputEvent>();
+        let running = Arc::new(AtomicBool::new(true));
+
+        let run_flag = running.clone();
+        let wake_clone = wakeup_fd.clone();
+        let target_fps = spec.fps.max(1);
+        let still_delay = Duration::from_millis(spec.still_delay_ms);
+        let lossless_enabled = spec.lossless_enabled;
+
+        std::thread::Builder::new()
+            .name(format!("kagami-wl-{}", spec.session_tag))
+            .spawn(move || {
+                if let Err(e) = run_wayland_loop(
+                    sock_path,
+                    run_flag,
+                    input_rx,
+                    wake_clone,
+                    raw_frame_tx,
+                    refinement_tx,
+                    frame_counter,
+                    target_fps,
+                    still_delay,
+                    lossless_enabled,
+                ) {
+                    warn!(error = %e, "Headless Wayland capture/input loop exited");
+                }
+            })?;
+
+        Ok(Self {
+            child,
+            temp_dir,
+            running,
+            input: HeadlessInputHandle {
+                tx: input_tx,
+                wakeup_fd,
+            },
+        })
+    }
+}
+
+impl Drop for HeadlessRunner {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        let val: u64 = 1;
+        unsafe {
+            libc::write(
+                self.input.wakeup_fd.as_raw_fd(),
+                &val as *const u64 as *const libc::c_void,
+                std::mem::size_of::<u64>(),
+            );
+        }
+        let pid = self.child.id() as i32;
+        if pid > 0 {
+            unsafe {
+                libc::kill(-pid, libc::SIGTERM);
+            }
+            for _ in 0..20 {
+                if let Ok(Some(_)) = self.child.try_wait() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            let _ = self.child.wait();
+        }
+        let _ = fs::remove_dir_all(&self.temp_dir);
+        debug!("Cleaned up headless labwc session");
+    }
+}
+
+// =============================================================================
+// Pure-Rust Wayland Capture (zwlr_screencopy_v1) + Virtual Input Loop
+// =============================================================================
+
+struct ShmSlot {
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: wl_shm::Format,
+    _file: File,
+    mmap: MmapMut,
+    pool: wl_shm_pool::WlShmPool,
+    buffer: wl_buffer::WlBuffer,
+}
+
+impl Drop for ShmSlot {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+        self.pool.destroy();
+    }
+}
+
+enum FrameStatus {
+    Idle,
+    Pending,
+    Ready { y_invert: bool },
+    Failed,
+}
+
+struct WlState {
+    shm: Option<wl_shm::WlShm>,
+    output: Option<wl_output::WlOutput>,
+    seat: Option<wl_seat::WlSeat>,
+    screencopy_mgr: Option<zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1>,
+    vptr_mgr: Option<zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
+    vkbd_mgr: Option<zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
+
+    active_frame: Option<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1>,
+    slot: Option<ShmSlot>,
+    pending_buf_info: Option<(wl_shm::Format, u32, u32, u32)>,
+    frame_y_invert: bool,
+    frame_status: FrameStatus,
+    use_damage: bool,
+    mgr_version: u32,
+}
+
+impl WlState {
+    fn ensure_slot(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        format: wl_shm::Format,
+        width: u32,
+        height: u32,
+        stride: u32,
+    ) -> Result<()> {
+        if let Some(s) = &self.slot {
+            if s.width == width && s.height == height && s.stride == stride && s.format == format {
+                return Ok(());
+            }
+        }
+        let shm = self.shm.as_ref().ok_or_else(|| anyhow!("missing wl_shm"))?;
+        let size = (stride as usize) * (height as usize);
+        let fd = create_memfd("kagami-shm", size)?;
+        let file = unsafe { File::from_raw_fd(fd.as_raw_fd()) };
+        std::mem::forget(fd);
+        let mmap = unsafe { MmapMut::map_mut(&file)? };
+        let pool = shm.create_pool(file.as_fd(), size as i32, qh, ());
+        let buffer = pool.create_buffer(0, width as i32, height as i32, stride as i32, format, qh, ());
+        self.slot = Some(ShmSlot {
+            width,
+            height,
+            stride,
+            format,
+            _file: file,
+            mmap,
+            pool,
+            buffer,
+        });
+        Ok(())
+    }
+
+    fn issue_copy(&mut self, frame: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, qh: &QueueHandle<Self>) {
+        if let Some((fmt, w, h, stride)) = self.pending_buf_info.take() {
+            if let Err(e) = self.ensure_slot(qh, fmt, w, h, stride) {
+                warn!(error = %e, "Failed allocating Wayland SHM buffer");
+                self.frame_status = FrameStatus::Failed;
+                return;
+            }
+            if let Some(slot) = &self.slot {
+                if self.use_damage && self.mgr_version >= 2 {
+                    frame.copy_with_damage(&slot.buffer);
+                } else {
+                    frame.copy(&slot.buffer);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_wayland_loop(
+    sock_path: PathBuf,
+    running: Arc<AtomicBool>,
+    input_rx: std_mpsc::Receiver<InputEvent>,
+    wakeup_fd: Arc<OwnedFd>,
+    raw_frame_tx: std_mpsc::SyncSender<(Vec<u8>, u32, u32)>,
+    refinement_tx: tokio_mpsc::Sender<VideoFramePacket>,
+    frame_counter: Arc<AtomicU64>,
+    target_fps: u32,
+    still_delay: Duration,
+    lossless_enabled: Arc<AtomicBool>,
+) -> Result<()> {
+    let stream = UnixStream::connect(&sock_path)
+        .with_context(|| format!("connect to headless Wayland socket {}", sock_path.display()))?;
+    let conn = Connection::from_socket(stream)?;
+    let mut queue = conn.new_event_queue::<WlState>();
+    let qh = queue.handle();
+
+    let mut state = WlState {
+        shm: None,
+        output: None,
+        seat: None,
+        screencopy_mgr: None,
+        vptr_mgr: None,
+        vkbd_mgr: None,
+        active_frame: None,
+        slot: None,
+        pending_buf_info: None,
+        frame_y_invert: false,
+        frame_status: FrameStatus::Idle,
+        use_damage: false, // First frame always full immediate copy!
+        mgr_version: 1,
+    };
+
+    let display = conn.display();
+    let _registry = display.get_registry(&qh, ());
+    queue.roundtrip(&mut state)?;
+    queue.roundtrip(&mut state)?;
+
+    let sc_mgr = state
+        .screencopy_mgr
+        .clone()
+        .ok_or_else(|| anyhow!("compositor lacks zwlr_screencopy_manager_v1"))?;
+    let output = state
+        .output
+        .clone()
+        .ok_or_else(|| anyhow!("compositor lacks wl_output"))?;
+
+    // Set up Virtual Pointer (supports BOTH Absolute & Relative FPS mouse!)
+    let vptr: Option<zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1> =
+        state.vptr_mgr.as_ref().map(|mgr| {
+            mgr.create_virtual_pointer_with_output(state.seat.as_ref(), Some(&output), &qh, ())
+        });
+
+    // Set up Virtual Keyboard with real compiled US XKB keymap
+    let vkbd: Option<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1> =
+        match (&state.vkbd_mgr, &state.seat) {
+            (Some(mgr), Some(seat)) => {
+                let kb = mgr.create_virtual_keyboard(seat, &qh, ());
+                if let Ok(keymap_bytes) = compile_us_xkb_keymap() {
+                    if let Ok(fd) = create_memfd("kagami-keymap", keymap_bytes.len()) {
+                        let mut f = unsafe { File::from_raw_fd(fd.as_raw_fd()) };
+                        std::mem::forget(fd);
+                        let _ = f.write_all(&keymap_bytes);
+                        kb.keymap(
+                            wl_keyboard::KeymapFormat::XkbV1 as u32,
+                            f.as_fd(),
+                            keymap_bytes.len() as u32,
+                        );
+                    }
+                }
+                Some(kb)
+            }
+            _ => None,
+        };
+
+    conn.flush()?;
+
+    let epoch = Instant::now();
+    let min_frame_interval = Duration::from_micros(1_000_000 / target_fps.max(1) as u64);
+    let mut last_frame_sent = Instant::now() - min_frame_interval;
+    let mut last_damage_time = Instant::now();
+    let mut last_bgra: Option<(Vec<u8>, u32, u32)> = None;
+    let mut refined_sent = false;
+    let mut mods_depressed: u32 = 0;
+
+    // Kick off first immediate screencopy
+    state.frame_status = FrameStatus::Pending;
+    state.use_damage = false;
+    state.active_frame = Some(sc_mgr.capture_output(0, &output, &qh, ()));
+    conn.flush()?;
+
+    while running.load(Ordering::Relaxed) {
+        // 1. Drain and inject all pending client input events immediately (< 0.1ms!)
+        let mut drained_input = false;
+        while let Ok(ev) = input_rx.try_recv() {
+            drained_input = true;
+            let ts_ms = epoch.elapsed().as_millis() as u32;
+            inject_wayland_input(&vptr, &vkbd, &mut mods_depressed, ts_ms, ev);
+        }
+        if drained_input {
+            let _ = conn.flush();
+        }
+
+        // 2. Dispatch pending Wayland events without blocking
+        let _ = queue.dispatch_pending(&mut state);
+
+        // 3. Handle completed screencopy frame
+        match state.frame_status {
+            FrameStatus::Ready { y_invert } => {
+                if let Some(f) = state.active_frame.take() {
+                    f.destroy();
+                }
+                state.frame_status = FrameStatus::Idle;
+
+                if let Some(slot) = &state.slot {
+                    let bgra = extract_bgra(slot, y_invert);
+                    let w = slot.width;
+                    let h = slot.height;
+                    last_bgra = Some((bgra.clone(), w, h));
+                    last_damage_time = Instant::now();
+                    refined_sent = false;
+
+                    // Throttle pushing into GStreamer encoder to target FPS
+                    let now = Instant::now();
+                    if now.duration_since(last_frame_sent) >= min_frame_interval {
+                        last_frame_sent = now;
+                        let _ = raw_frame_tx.try_send((bgra, w, h));
+                    }
+                }
+
+                // Request next frame using compositor-driven `copy_with_damage`!
+                // This sleeps at 0% CPU until the game actually draws a new frame.
+                state.frame_status = FrameStatus::Pending;
+                state.use_damage = true;
+                state.active_frame = Some(sc_mgr.capture_output(0, &output, &qh, ()));
+                let _ = conn.flush();
+            }
+            FrameStatus::Failed => {
+                if let Some(f) = state.active_frame.take() {
+                    f.destroy();
+                }
+                state.frame_status = FrameStatus::Pending;
+                state.use_damage = false;
+                state.active_frame = Some(sc_mgr.capture_output(0, &output, &qh, ()));
+                let _ = conn.flush();
+            }
+            FrameStatus::Idle | FrameStatus::Pending => {}
+        }
+
+        // 4. Progressive Lossless Text Sharpening when compositor reports zero damage for `still_delay`
+        if !refined_sent
+            && lossless_enabled.load(Ordering::Relaxed)
+            && last_damage_time.elapsed() >= still_delay
+        {
+            if let Some((bgra, w, h)) = &last_bgra {
+                refined_sent = true;
+                let t0 = Instant::now();
+                match encode_bgra_to_png(bgra, *w, *h) {
+                    Ok(png_bytes) => {
+                        let enc_us = t0.elapsed().as_micros() as u32;
+                        debug!(
+                            bytes = png_bytes.len(),
+                            encode_ms = enc_us as f32 / 1000.0,
+                            "Headless stillness -> emitting Progressive Lossless PNG refinement"
+                        );
+                        let pkt = VideoFramePacket {
+                            frame_kind: FRAME_KIND_LOSSLESS_PNG,
+                            flags: FLAG_KEYFRAME | FLAG_FULL_FRAME | FLAG_STILL_REFINEMENT,
+                            frame_id: frame_counter.fetch_add(1, Ordering::Relaxed),
+                            capture_ts_us: epoch.elapsed().as_micros() as u64,
+                            encode_us: enc_us,
+                            width: *w as u16,
+                            height: *h as u16,
+                            rect_x: 0,
+                            rect_y: 0,
+                            rect_w: *w as u16,
+                            rect_h: *h as u16,
+                            payload: png_bytes,
+                        };
+                        let _ = refinement_tx.try_send(pkt);
+                    }
+                    Err(e) => warn!(error = %e, "lossless PNG encode failed"),
+                }
+            }
+        }
+
+        // 5. Event-driven poll on BOTH Wayland socket FD and Input eventfd (25ms timeout for stillness check)
+        let _ = conn.flush();
+        if let Some(guard) = queue.prepare_read() {
+            let wl_fd = guard.connection_fd().as_raw_fd();
+            let ev_fd = wakeup_fd.as_raw_fd();
+            let mut fds = [
+                libc::pollfd {
+                    fd: wl_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: ev_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, 25) };
+            if rc > 0 && (fds[0].revents & libc::POLLIN) != 0 {
+                let _ = guard.read();
+            } else {
+                drop(guard);
+            }
+            if rc > 0 && (fds[1].revents & libc::POLLIN) != 0 {
+                let mut drain: u64 = 0;
+                unsafe {
+                    libc::read(
+                        ev_fd,
+                        &mut drain as *mut u64 as *mut libc::c_void,
+                        std::mem::size_of::<u64>(),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(v) = vptr {
+        v.destroy();
+    }
+    if let Some(k) = vkbd {
+        k.destroy();
+    }
+    Ok(())
+}
+
+fn inject_wayland_input(
+    vptr: &Option<zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1>,
+    vkbd: &Option<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1>,
+    mods_depressed: &mut u32,
+    ts_ms: u32,
+    ev: InputEvent,
+) {
+    match ev {
+        InputEvent::MouseMove { x_norm, y_norm } => {
+            if let Some(vp) = vptr {
+                let x = (x_norm.clamp(0.0, 1.0) * 10000.0) as u32;
+                let y = (y_norm.clamp(0.0, 1.0) * 10000.0) as u32;
+                vp.motion_absolute(ts_ms, x, y, 10000, 10000);
+                vp.frame();
+            }
+        }
+        InputEvent::MouseMoveRelative { dx, dy } => {
+            if let Some(vp) = vptr {
+                vp.motion(ts_ms, dx as f64, dy as f64);
+                vp.frame();
+            }
+        }
+        InputEvent::MouseButton {
+            button,
+            pressed,
+            x_norm,
+            y_norm,
+        } => {
+            if let Some(vp) = vptr {
+                if x_norm >= 0.0 && y_norm >= 0.0 {
+                    let x = (x_norm.clamp(0.0, 1.0) * 10000.0) as u32;
+                    let y = (y_norm.clamp(0.0, 1.0) * 10000.0) as u32;
+                    vp.motion_absolute(ts_ms, x, y, 10000, 10000);
+                }
+                let btn_code: u32 = match button {
+                    1 => 0x110, // BTN_LEFT
+                    2 => 0x111, // BTN_RIGHT
+                    3 => 0x112, // BTN_MIDDLE
+                    4 => 0x113, // BTN_SIDE
+                    5 => 0x114, // BTN_EXTRA
+                    _ => 0x110,
+                };
+                let state = if pressed {
+                    wl_pointer::ButtonState::Pressed
+                } else {
+                    wl_pointer::ButtonState::Released
+                };
+                vp.button(ts_ms, btn_code, state);
+                vp.frame();
+            }
+        }
+        InputEvent::MouseScroll { dx, dy } => {
+            if let Some(vp) = vptr {
+                if dy.abs() > 0.01 {
+                    vp.axis(ts_ms, wl_pointer::Axis::VerticalScroll, dy as f64);
+                }
+                if dx.abs() > 0.01 {
+                    vp.axis(ts_ms, wl_pointer::Axis::HorizontalScroll, dx as f64);
+                }
+                vp.frame();
+            }
+        }
+        InputEvent::KeyEvent {
+            evdev_code,
+            pressed,
+        } => {
+            if let Some(kb) = vkbd {
+                kb.key(ts_ms, evdev_code as u32, if pressed { 1 } else { 0 });
+                let mod_bit: u32 = match evdev_code {
+                    42 | 54 => 1 << 0,   // Shift
+                    58 => 1 << 1,        // Caps
+                    29 | 97 => 1 << 2,   // Ctrl
+                    56 | 100 => 1 << 3,  // Alt
+                    125 | 126 => 1 << 6, // Super
+                    _ => 0,
+                };
+                if mod_bit != 0 {
+                    if pressed {
+                        *mods_depressed |= mod_bit;
+                    } else {
+                        *mods_depressed &= !mod_bit;
+                    }
+                    kb.modifiers(*mods_depressed, 0, 0, 0);
+                }
+            }
+        }
+    }
+}
+
+fn extract_bgra(slot: &ShmSlot, y_invert: bool) -> Vec<u8> {
+    let w = slot.width as usize;
+    let h = slot.height as usize;
+    let stride = slot.stride as usize;
+    let src = &slot.mmap[..stride * h];
+    let swap_rb = matches!(
+        slot.format,
+        wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888
+    );
+
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let src_y = if y_invert { h - 1 - y } else { y };
+        let src_row = &src[src_y * stride..src_y * stride + w * 4];
+        let dst_row = &mut out[y * w * 4..(y + 1) * w * 4];
+        if !swap_rb {
+            dst_row.copy_from_slice(src_row);
+            for px in dst_row.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        } else {
+            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+        }
+    }
+    out
+}
+
+fn create_memfd(name: &str, size: usize) -> Result<OwnedFd> {
+    let cname = std::ffi::CString::new(name)?;
+    let fd = unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(anyhow!("memfd_create failed"));
+    }
+    if unsafe { libc::ftruncate(fd, size as libc::off_t) } < 0 {
+        unsafe { libc::close(fd) };
+        return Err(anyhow!("ftruncate on memfd failed"));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn compile_us_xkb_keymap() -> Result<Bytes> {
+    let out = Command::new("xkbcli")
+        .args(["compile-keymap", "--layout", "us"])
+        .output()
+        .context("run xkbcli compile-keymap --layout us")?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return Err(anyhow!("xkbcli compile-keymap failed"));
+    }
+    let mut data = out.stdout;
+    data.push(0); // NUL-terminated for Wayland XKB keymap
+    Ok(Bytes::from(data))
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+// =============================================================================
+// wayland-client Dispatch implementations
+// =============================================================================
+
+impl Dispatch<wl_registry::WlRegistry, ()> for WlState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_shm" => {
+                    state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
+                }
+                "wl_output" => {
+                    if state.output.is_none() {
+                        state.output = Some(registry.bind::<wl_output::WlOutput, _, _>(
+                            name,
+                            version.min(4),
+                            qh,
+                            (),
+                        ));
+                    }
+                }
+                "wl_seat" => {
+                    if state.seat.is_none() {
+                        state.seat = Some(registry.bind::<wl_seat::WlSeat, _, _>(
+                            name,
+                            version.min(7),
+                            qh,
+                            (),
+                        ));
+                    }
+                }
+                "zwlr_screencopy_manager_v1" => {
+                    let v = version.min(3);
+                    state.mgr_version = v;
+                    state.screencopy_mgr = Some(
+                        registry.bind::<zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1, _, _>(
+                            name,
+                            v,
+                            qh,
+                            (),
+                        ),
+                    );
+                }
+                "zwlr_virtual_pointer_manager_v1" => {
+                    state.vptr_mgr = Some(
+                        registry
+                            .bind::<zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1, _, _>(
+                                name,
+                                version.min(2),
+                                qh,
+                                (),
+                            ),
+                    );
+                }
+                "zwp_virtual_keyboard_manager_v1" => {
+                    state.vkbd_mgr = Some(
+                        registry
+                            .bind::<zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for WlState {
+    fn event(
+        state: &mut Self,
+        frame: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
+        event: zwlr_screencopy_frame_v1::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_screencopy_frame_v1::Event::Buffer {
+                format,
+                width,
+                height,
+                stride,
+            } => {
+                if let WEnum::Value(fmt) = format {
+                    state.pending_buf_info = Some((fmt, width, height, stride));
+                    if state.mgr_version < 3 {
+                        state.issue_copy(frame, qh);
+                    }
+                }
+            }
+            zwlr_screencopy_frame_v1::Event::BufferDone => {
+                state.issue_copy(frame, qh);
+            }
+            zwlr_screencopy_frame_v1::Event::Flags { flags } => {
+                state.frame_y_invert = matches!(
+                    flags,
+                    WEnum::Value(f) if f.contains(zwlr_screencopy_frame_v1::Flags::YInvert)
+                );
+            }
+            zwlr_screencopy_frame_v1::Event::Ready { .. } => {
+                state.frame_status = FrameStatus::Ready {
+                    y_invert: state.frame_y_invert,
+                };
+            }
+            zwlr_screencopy_frame_v1::Event::Failed => {
+                state.frame_status = FrameStatus::Failed;
+            }
+            _ => {}
+        }
+    }
+}
+
+wayland_client::delegate_noop!(WlState: ignore wl_shm::WlShm);
+wayland_client::delegate_noop!(WlState: ignore wl_shm_pool::WlShmPool);
+wayland_client::delegate_noop!(WlState: ignore wl_buffer::WlBuffer);
+wayland_client::delegate_noop!(WlState: ignore wl_output::WlOutput);
+wayland_client::delegate_noop!(WlState: ignore wl_seat::WlSeat);
+wayland_client::delegate_noop!(WlState: ignore zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1);
+wayland_client::delegate_noop!(WlState: ignore zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1);
+wayland_client::delegate_noop!(WlState: ignore zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1);
+wayland_client::delegate_noop!(WlState: ignore zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);
+wayland_client::delegate_noop!(WlState: ignore zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);

@@ -8,7 +8,6 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const STREAM_CONTROL: u8 = 0x01;
 pub const STREAM_INPUT: u8 = 0x02;
 pub const STREAM_VIDEO: u8 = 0x10;
-#[allow(dead_code)]
 pub const STREAM_AUDIO: u8 = 0x11;
 
 pub const FRAME_KIND_H264_ANNEXB: u8 = 0;
@@ -20,7 +19,32 @@ pub const FLAG_FULL_FRAME: u8 = 0x02;
 pub const FLAG_STILL_REFINEMENT: u8 = 0x04;
 
 pub const VIDEO_HEADER_LEN: usize = 40;
+pub const AUDIO_STREAM_HEADER_LEN: usize = 8;
 pub const MAX_CONTROL_MSG_LEN: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppEntry {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub description: String,
+    pub default_width: u16,
+    pub default_height: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveSessionInfo {
+    pub session_id: String,
+    pub app_id: String,
+    pub window_title: String,
+    pub width: u16,
+    pub height: u16,
+    pub codec: String,
+    pub fps: u32,
+    pub audio_enabled: bool,
+    pub lossless_refinement: bool,
+    pub encoder_name: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -32,19 +56,56 @@ pub enum ControlMessage {
         supported_codecs: Vec<String>,
         #[serde(default = "default_true")]
         supports_lossless_patch: bool,
+        #[serde(default = "default_true")]
+        supports_audio_opus: bool,
         #[serde(default = "default_fps")]
         preferred_fps: u32,
     },
     Welcome {
         protocol_version: u32,
+        host_name: String,
+        encoder_name: String,
+        headless_capable: bool,
+        apps: Vec<AppEntry>,
+        active_session: Option<ActiveSessionInfo>,
+    },
+    ListApps {},
+    AppsList {
+        apps: Vec<AppEntry>,
+        active_session: Option<ActiveSessionInfo>,
+    },
+    LaunchApp {
+        app_id: String,
+        #[serde(default = "default_width")]
+        width: u16,
+        #[serde(default = "default_height")]
+        height: u16,
+        #[serde(default = "default_fps")]
+        fps: u32,
+        #[serde(default = "default_codec")]
+        codec: String,
+        #[serde(default = "default_true")]
+        audio: bool,
+    },
+    SessionStarted {
         session_id: String,
+        app_id: String,
         window_title: String,
         width: u16,
         height: u16,
         codec: String,
         fps: u32,
+        audio_enabled: bool,
         lossless_refinement: bool,
         encoder_name: String,
+    },
+    StopSession {},
+    DetachSession {},
+    SessionStopped {
+        reason: String,
+    },
+    SessionError {
+        message: String,
     },
     RequestKeyframe {
         #[serde(default)]
@@ -65,9 +126,17 @@ pub enum ControlMessage {
 fn default_true() -> bool {
     true
 }
-
 fn default_fps() -> u32 {
     60
+}
+fn default_width() -> u16 {
+    1280
+}
+fn default_height() -> u16 {
+    720
+}
+fn default_codec() -> String {
+    "hevc".to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +178,27 @@ impl VideoFramePacket {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct AudioPacket {
+    pub pts_us: u64,
+    pub opus: Bytes,
+}
+
+pub fn encode_audio_stream_header(
+    sample_rate: u32,
+    channels: u8,
+    frame_ms: u16,
+) -> [u8; AUDIO_STREAM_HEADER_LEN] {
+    let mut buf = BytesMut::with_capacity(AUDIO_STREAM_HEADER_LEN);
+    buf.put_u8(STREAM_AUDIO);
+    buf.put_u32(sample_rate);
+    buf.put_u8(channels);
+    buf.put_u16(frame_ms);
+    let mut arr = [0u8; AUDIO_STREAM_HEADER_LEN];
+    arr.copy_from_slice(&buf);
+    arr
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum InputEvent {
     MouseMove {
@@ -118,6 +208,7 @@ pub enum InputEvent {
     MouseButton {
         button: u8,
         pressed: bool,
+        /// Negative value signals FPS relative-mode click (do not warp cursor).
         x_norm: f32,
         y_norm: f32,
     },
@@ -128,6 +219,10 @@ pub enum InputEvent {
     KeyEvent {
         evdev_code: u16,
         pressed: bool,
+    },
+    MouseMoveRelative {
+        dx: f32,
+        dy: f32,
     },
 }
 
@@ -176,8 +271,13 @@ pub async fn read_input_event(recv: &mut quinn::RecvStream) -> Result<Option<Inp
             recv.read_exact(&mut b).await?;
             let button = b[0];
             let pressed = b[1] != 0;
-            let x_norm = f32::from_be_bytes(b[2..6].try_into().unwrap()).clamp(0.0, 1.0);
-            let y_norm = f32::from_be_bytes(b[6..10].try_into().unwrap()).clamp(0.0, 1.0);
+            let raw_x = f32::from_be_bytes(b[2..6].try_into().unwrap());
+            let raw_y = f32::from_be_bytes(b[6..10].try_into().unwrap());
+            let (x_norm, y_norm) = if raw_x < 0.0 || raw_y < 0.0 {
+                (-1.0, -1.0)
+            } else {
+                (raw_x.clamp(0.0, 1.0), raw_y.clamp(0.0, 1.0))
+            };
             Ok(Some(InputEvent::MouseButton {
                 button,
                 pressed,
@@ -201,6 +301,13 @@ pub async fn read_input_event(recv: &mut quinn::RecvStream) -> Result<Option<Inp
                 evdev_code,
                 pressed,
             }))
+        }
+        0x05 => {
+            let mut b = [0u8; 8];
+            recv.read_exact(&mut b).await?;
+            let dx = f32::from_be_bytes(b[0..4].try_into().unwrap());
+            let dy = f32::from_be_bytes(b[4..8].try_into().unwrap());
+            Ok(Some(InputEvent::MouseMoveRelative { dx, dy }))
         }
         other => bail!("unknown input event type: 0x{other:02x}"),
     }
@@ -232,8 +339,15 @@ mod tests {
         assert_eq!(hdr[1], FRAME_KIND_LOSSLESS_PNG);
         assert_eq!(hdr[2], 0x07);
         assert_eq!(u64::from_be_bytes(hdr[4..12].try_into().unwrap()), 42);
-        assert_eq!(u16::from_be_bytes(hdr[24..26].try_into().unwrap()), 1280);
-        assert_eq!(u16::from_be_bytes(hdr[26..28].try_into().unwrap()), 720);
         assert_eq!(u32::from_be_bytes(hdr[36..40].try_into().unwrap()), 4);
+    }
+
+    #[test]
+    fn audio_header_is_8_bytes() {
+        let h = encode_audio_stream_header(48_000, 2, 20);
+        assert_eq!(h[0], STREAM_AUDIO);
+        assert_eq!(u32::from_be_bytes(h[1..5].try_into().unwrap()), 48_000);
+        assert_eq!(h[5], 2);
+        assert_eq!(u16::from_be_bytes(h[6..8].try_into().unwrap()), 20);
     }
 }

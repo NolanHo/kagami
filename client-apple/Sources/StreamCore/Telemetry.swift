@@ -9,6 +9,7 @@ public struct TelemetrySnapshot: Sendable {
     public var activeMode: String = "—"
     public var resolution: String = "—"
     public var encoderName: String = "—"
+    public var audioEnabled: Bool = false
     public var losslessCount: UInt64 = 0
     public var videoFramesCount: UInt64 = 0
     public var isLosslessActive: Bool = false
@@ -24,9 +25,15 @@ public final class TelemetryTracker {
 
     public init() {}
 
-    public func setWelcome(_ welcome: WelcomeMessage) {
-        snapshot.resolution = "\(welcome.width)×\(welcome.height)"
-        snapshot.encoderName = welcome.encoder_name
+    public func setSession(_ started: SessionStartedMessage) {
+        snapshot.resolution = "\(started.width)×\(started.height)"
+        snapshot.encoderName = started.encoder_name
+        snapshot.audioEnabled = started.audio_enabled
+        snapshot.losslessCount = 0
+        snapshot.videoFramesCount = 0
+        framesInWindow = 0
+        bytesInWindow = 0
+        windowStart = CFAbsoluteTimeGetCurrent()
     }
 
     public func recordRtt(_ rttMs: Double) {
