@@ -124,6 +124,7 @@ struct KagamiMacApp: App {
       GamePlayerWindowView(session: session)
     }
     .defaultSize(width: 1280, height: 748)
+    .windowResizability(.contentMinSize)
     .commands {
       CommandMenu("Stream") {
         Button(session.showHud ? "隐藏指示条" : "显示指示条") {
@@ -142,7 +143,13 @@ struct KagamiMacApp: App {
         .keyboardShortcut("g", modifiers: .command)
 
         Button("切换全屏模式") {
-          NSApp.keyWindow?.toggleFullScreen(nil)
+          guard let win = NSApp.keyWindow else { return }
+          var behavior = win.collectionBehavior
+          behavior.remove(.fullScreenNone)
+          behavior.remove(.fullScreenAuxiliary)
+          behavior.insert(.fullScreenPrimary)
+          win.collectionBehavior = behavior
+          win.toggleFullScreen(nil)
         }
         .keyboardShortcut("f", modifiers: .command)
 

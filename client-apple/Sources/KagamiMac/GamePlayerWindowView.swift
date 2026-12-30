@@ -114,7 +114,7 @@ struct GamePlayerWindowView: View {
         .transition(.opacity)
       }
     }
-    .frame(minWidth: 640, minHeight: 360)
+    .frame(minWidth: 640, maxWidth: .infinity, minHeight: 360, maxHeight: .infinity)
     .navigationTitle(session.windowTitle)
     .preferredColorScheme(.dark)
     .onChange(of: session.fpsPointerLock) { _, locked in

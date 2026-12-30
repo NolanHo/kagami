@@ -226,6 +226,26 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     }
   }
 
+  private func ensureFullScreenCapable(_ win: NSWindow) {
+    win.styleMask.insert(.resizable)
+    win.maxSize = NSSize(
+      width: CGFloat.greatestFiniteMagnitude,
+      height: CGFloat.greatestFiniteMagnitude
+    )
+    var behavior = win.collectionBehavior
+    let needsFix =
+      behavior.contains(.fullScreenNone)
+      || behavior.contains(.fullScreenAuxiliary)
+      || !behavior.contains(.fullScreenPrimary)
+    if needsFix {
+      behavior.remove(.fullScreenNone)
+      behavior.remove(.fullScreenAuxiliary)
+      behavior.insert(.fullScreenPrimary)
+      win.collectionBehavior = behavior
+    }
+    win.standardWindowButton(.zoomButton)?.isEnabled = true
+  }
+
   public override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
     for obs in windowObservers {
@@ -234,7 +254,15 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     windowObservers.removeAll()
 
     if let win = window {
-      win.collectionBehavior.insert(.fullScreenPrimary)
+      ensureFullScreenCapable(win)
+      // Re-apply after SwiftUI's NSHostingWindow finishes its initial scene setup.
+      DispatchQueue.main.async { [weak self, weak win] in
+        guard let self, let win else { return }
+        self.ensureFullScreenCapable(win)
+        KagamiDiagLog.write(
+          "PlayerWindowReady styleMask=\(win.styleMask.rawValue) collectionBehavior=\(win.collectionBehavior.rawValue) zoomEnabled=\(win.standardWindowButton(.zoomButton)?.isEnabled ?? false)"
+        )
+      }
       win.acceptsMouseMovedEvents = true
       win.makeFirstResponder(self)
       let nc = NotificationCenter.default
@@ -245,8 +273,12 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
         NSWindow.didEndLiveResizeNotification,
       ]
       for name in names {
-        let obs = nc.addObserver(forName: name, object: win, queue: .main) { [weak self] _ in
+        let obs = nc.addObserver(forName: name, object: win, queue: .main) {
+          [weak self, weak win] _ in
           guard let self else { return }
+          if let win {
+            self.ensureFullScreenCapable(win)
+          }
           self.forceRedraw()
           self.onWindowResized?(self.bounds.size)
         }
@@ -589,7 +621,15 @@ public struct MetalVideoRepresentable: NSViewRepresentable {
       DispatchQueue.main.async { session?.fpsPointerLock.toggle() }
     }
     view.onToggleFullScreen = { [weak view] in
-      DispatchQueue.main.async { view?.window?.toggleFullScreen(nil) }
+      DispatchQueue.main.async {
+        guard let win = view?.window else { return }
+        var behavior = win.collectionBehavior
+        behavior.remove(.fullScreenNone)
+        behavior.remove(.fullScreenAuxiliary)
+        behavior.insert(.fullScreenPrimary)
+        win.collectionBehavior = behavior
+        win.toggleFullScreen(nil)
+      }
     }
     view.onToggleFillMode = { [weak session] in
       DispatchQueue.main.async { session?.fillScreenMode.toggle() }
@@ -627,6 +667,18 @@ public struct MetalVideoRepresentable: NSViewRepresentable {
   public func updateNSView(_ nsView: KagamiMetalNSView, context: Context) {
     nsView.fpsPointerLock = session.fpsPointerLock
     nsView.fillScreenMode = session.fillScreenMode
+    if let win = nsView.window {
+      var behavior = win.collectionBehavior
+      if behavior.contains(.fullScreenNone)
+        || behavior.contains(.fullScreenAuxiliary)
+        || !behavior.contains(.fullScreenPrimary)
+      {
+        behavior.remove(.fullScreenNone)
+        behavior.remove(.fullScreenAuxiliary)
+        behavior.insert(.fullScreenPrimary)
+        win.collectionBehavior = behavior
+      }
+    }
     // Always ensure active view stays wired even if SwiftUI reuses/reopens the Window scene!
     if KagamiMetalNSView.activeViewForDiag !== nsView {
       KagamiDiagLog.write("MetalVideoRepresentable.rebindView")
