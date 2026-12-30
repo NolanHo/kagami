@@ -220,16 +220,16 @@ impl DaemonState {
 
         let is_fps = spec.entry.category.eq_ignore_ascii_case("fps");
         let effective_bitrate = if is_fps {
-            self.default_bitrate.max(24_000)
+            self.default_bitrate.max(16_000)
         } else {
             self.default_bitrate
         };
         let initial_lossless = if is_fps { false } else { self.default_lossless };
         let lossless_enabled = Arc::new(AtomicBool::new(initial_lossless));
         let frame_counter = Arc::new(AtomicU64::new(1));
-        let (frame_tx, mut frame_rx) = mpsc::channel::<VideoFramePacket>(8);
-        let (video_bcast, _) = broadcast::channel::<Arc<VideoFramePacket>>(16);
-        let (audio_bcast, _) = broadcast::channel::<AudioPacket>(64);
+        let (frame_tx, mut frame_rx) = mpsc::channel::<VideoFramePacket>(2);
+        let (video_bcast, _) = broadcast::channel::<Arc<VideoFramePacket>>(4);
+        let (audio_bcast, _) = broadcast::channel::<AudioPacket>(32);
 
         let (capture_cfg, headless_guard, portal_guard, audio_guard, mut input_sink_opt, audio_enabled, eff_w, eff_h) = match spec.launch {
             AppLaunchKind::BuiltinTest => {
@@ -288,7 +288,7 @@ impl DaemonState {
                     (None, None)
                 };
 
-                let (raw_tx, raw_rx) = std_mpsc::sync_channel::<(Vec<u8>, u32, u32)>(2);
+                let (raw_tx, raw_rx) = std_mpsc::sync_channel::<(Vec<u8>, u32, u32, &'static str)>(1);
                 let runner = HeadlessRunner::start(
                     HeadlessLaunchSpec {
                         session_tag: session_id.clone(),
@@ -354,7 +354,7 @@ impl DaemonState {
                     })
                     .collect();
 
-                let (raw_tx, raw_rx) = std_mpsc::sync_channel::<(Vec<u8>, u32, u32)>(2);
+                let (raw_tx, raw_rx) = std_mpsc::sync_channel::<(Vec<u8>, u32, u32, &'static str)>(1);
                 let runner = HeadlessRunner::start(
                     HeadlessLaunchSpec {
                         session_tag: session_id.clone(),
@@ -523,6 +523,8 @@ async fn main() -> Result<()> {
     transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
     transport.max_concurrent_uni_streams(512u32.into());
+    // Cap send window so video bursts never bloat the QUIC pacing queue ahead of input/control
+    transport.send_window(4 * 1024 * 1024);
     server_cfg.transport_config(Arc::new(transport));
 
     let endpoint = quinn::Endpoint::server(server_cfg, args.bind)
@@ -631,7 +633,10 @@ impl ClientStreams {
                         let _ = old.finish();
                     }
                     match v_conn.open_uni().await {
-                        Ok(uni) => gop_stream = Some(uni),
+                        Ok(uni) => {
+                            let _ = uni.set_priority(0);
+                            gop_stream = Some(uni);
+                        }
                         Err(_) => break,
                     }
                 }
@@ -726,7 +731,9 @@ async fn handle_client(
                 return;
             }
             match kind[0] {
-                STREAM_CONTROL => loop {
+                STREAM_CONTROL => {
+                    let _ = send.set_priority(10);
+                    loop {
                     match read_control_msg(&mut recv).await {
                         Ok(Some(msg)) => match msg {
                             ControlMessage::Hello { client_name, .. } => {
@@ -848,7 +855,8 @@ async fn handle_client(
                         },
                         Ok(None) | Err(_) => break,
                     }
-                },
+                    }
+                }
                 STREAM_INPUT => {
                     while let Ok(Some(ev)) = read_input_event(&mut recv).await {
                         let sess = att.lock().await.session.clone();

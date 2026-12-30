@@ -58,7 +58,7 @@ pub enum CaptureConfig {
     ExternalBgra {
         width: u32,
         height: u32,
-        rx: std_mpsc::Receiver<(Vec<u8>, u32, u32)>,
+        rx: std_mpsc::Receiver<(Vec<u8>, u32, u32, &'static str)>,
     },
     PipeWire {
         fd: RawFd,
@@ -128,9 +128,9 @@ impl MediaPipeline {
             ),
             CaptureConfig::ExternalBgra { width, height, .. } => format!(
                 "appsrc name=app_src is-live=true format=time do-timestamp=true \
-                 caps=video/x-raw,format=BGRA,width={width},height={height},framerate={fps}/1 \
-                 ! queue leaky=downstream max-size-buffers=2 ! {enc_desc} \
-                 ! appsink name=video_sink sync=false drop=true max-buffers=2",
+                 caps=video/x-raw,format=RGBx,width={width},height={height},framerate={fps}/1 \
+                 ! queue leaky=downstream max-size-buffers=1 ! {enc_desc} \
+                 ! appsink name=video_sink sync=false drop=true max-buffers=1",
                 fps = cfg.fps
             ),
             CaptureConfig::PipeWire { fd, node_id, .. } => format!(
@@ -374,16 +374,18 @@ impl MediaPipeline {
                     .spawn(move || {
                         let mut cur_w = dims_c.width.load(Ordering::Relaxed);
                         let mut cur_h = dims_c.height.load(Ordering::Relaxed);
+                        let mut cur_fmt: &'static str = "RGBx";
                         while run_flag.load(Ordering::Relaxed) {
                             match rx.recv_timeout(Duration::from_millis(200)) {
-                                Ok((bgra, w, h)) => {
-                                    if w != cur_w || h != cur_h {
+                                Ok((raw, w, h, fmt)) => {
+                                    if w != cur_w || h != cur_h || fmt != cur_fmt {
                                         cur_w = w;
                                         cur_h = h;
+                                        cur_fmt = fmt;
                                         dims_c.width.store(w, Ordering::Relaxed);
                                         dims_c.height.store(h, Ordering::Relaxed);
                                         if let Ok(caps) = gst::Caps::builder("video/x-raw")
-                                            .field("format", "BGRA")
+                                            .field("format", fmt)
                                             .field("width", w as i32)
                                             .field("height", h as i32)
                                             .field("framerate", gst::Fraction::new(fps as i32, 1))
@@ -393,7 +395,7 @@ impl MediaPipeline {
                                             appsrc.set_caps(Some(&caps));
                                         }
                                     }
-                                    let buf = gst::Buffer::from_slice(bgra);
+                                    let buf = gst::Buffer::from_slice(raw);
                                     if appsrc.push_buffer(buf).is_err() {
                                         break;
                                     }
@@ -484,7 +486,7 @@ fn select_encoder_chain(codec: VideoCodec, bitrate_kbps: u32, fps: u32) -> Resul
                 Ok((
                     format!(
                         "vapostproc ! video/x-raw,format=NV12 \
-                         ! vah264enc bitrate={bitrate_kbps} key-int-max={key_int} b-frames=0 target-usage=7 \
+                         ! vah264enc bitrate={bitrate_kbps} key-int-max={key_int} b-frames=0 ref-frames=1 target-usage=7 \
                          ! h264parse config-interval=-1 \
                          ! video/x-h264,stream-format=byte-stream,alignment=au"
                     ),
@@ -509,7 +511,7 @@ fn select_encoder_chain(codec: VideoCodec, bitrate_kbps: u32, fps: u32) -> Resul
                 Ok((
                     format!(
                         "vapostproc ! video/x-raw,format=NV12 \
-                         ! vah265enc bitrate={bitrate_kbps} key-int-max={key_int} b-frames=0 target-usage=7 \
+                         ! vah265enc bitrate={bitrate_kbps} key-int-max={key_int} b-frames=0 ref-frames=1 target-usage=7 \
                          ! h265parse config-interval=-1 \
                          ! video/x-h265,stream-format=byte-stream,alignment=au"
                     ),

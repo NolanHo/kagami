@@ -102,6 +102,10 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
             CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &textureCache)
             setupPipeline(device: dev)
         }
+        // Double-buffering instead of triple-buffering cuts 1 full frame (~16.6ms) of Mac display lag
+        if let metalLayer = self.layer as? CAMetalLayer {
+            metalLayer.maximumDrawableCount = 2
+        }
         Self.activeViewForDiag = self
     }
 
@@ -119,6 +123,14 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
 
     private func applyPointerLock(_ locked: Bool) {
         if locked {
+            // Center cursor inside window before detaching so NSTrackingArea never drops mouseMoved near edges
+            if let win = self.window, let screen = win.screen ?? NSScreen.main {
+                win.acceptsMouseMovedEvents = true
+                win.makeFirstResponder(self)
+                let centerWin = CGPoint(x: win.frame.midX, y: win.frame.midY)
+                let cgPoint = CGPoint(x: centerWin.x, y: screen.frame.maxY - centerWin.y)
+                CGWarpMouseCursorPosition(cgPoint)
+            }
             CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
             if !cursorHiddenForLock {
                 NSCursor.hide()
@@ -168,7 +180,9 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil {
+        if let win = window {
+            win.acceptsMouseMovedEvents = true
+            win.makeFirstResponder(self)
             needsDisplay = true
         }
     }
@@ -324,7 +338,7 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect, .enabledDuringMouseDrag],
             owner: self,
             userInfo: nil
         )

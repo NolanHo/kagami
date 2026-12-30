@@ -37,6 +37,14 @@ public final class QuicTransport {
     private var audioConn: NWConnection?
     private var pingTimer: DispatchSourceTimer?
 
+    // Zero-initial-latency 250 Hz mouse motion coalescer (prevents 1000Hz move floods from choking QUIC)
+    private var lastMotionSendTime: CFAbsoluteTime = 0
+    private var pendingAbsMove: (Float, Float)?
+    private var pendingRelDx: Float = 0
+    private var pendingRelDy: Float = 0
+    private var hasPendingRel: Bool = false
+    private var motionFlushScheduled: Bool = false
+
     public var onStateChange: ((String, Bool) -> Void)?
     public var onPeerFingerprint: ((String) -> Void)?
     public var onWelcome: ((WelcomeMessage) -> Void)?
@@ -88,6 +96,8 @@ public final class QuicTransport {
         )
 
         let params = NWParameters(quic: quicOptions)
+        // Enable Wi-Fi WMM hardware QoS (AC_VI) to jump ahead of best-effort LAN traffic
+        params.serviceClass = .interactiveVideo
         let endpoint = NWEndpoint.hostPort(
             host: NWEndpoint.Host(config.host),
             port: NWEndpoint.Port(rawValue: config.port) ?? 48910
@@ -174,9 +184,69 @@ public final class QuicTransport {
     }
 
     public func sendInput(_ packet: InputPacket) {
-        let payload = packet.encode()
         queue.async { [weak self] in
-            self?.inputConn?.send(content: payload, completion: .idempotent)
+            guard let self, let conn = self.inputConn else { return }
+            switch packet {
+            case .mouseMove(let xNorm, let yNorm):
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - self.lastMotionSendTime >= 0.004 && !self.motionFlushScheduled {
+                    self.lastMotionSendTime = now
+                    conn.send(content: packet.encode(), completion: .idempotent)
+                } else {
+                    self.pendingAbsMove = (xNorm, yNorm)
+                    self.scheduleMotionFlush()
+                }
+            case .mouseMoveRelative(let dx, let dy):
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - self.lastMotionSendTime >= 0.004 && !self.motionFlushScheduled {
+                    self.lastMotionSendTime = now
+                    conn.send(content: packet.encode(), completion: .idempotent)
+                } else {
+                    self.pendingRelDx += dx
+                    self.pendingRelDy += dy
+                    self.hasPendingRel = true
+                    self.scheduleMotionFlush()
+                }
+            default:
+                // Flush any coalesced pointer move + button/key/scroll atomically in ONE QUIC write (0ms lag!)
+                var batch = self.drainPendingMotionBytes()
+                batch.append(packet.encode())
+                conn.send(content: batch, completion: .idempotent)
+            }
+        }
+    }
+
+    private func drainPendingMotionBytes() -> Data {
+        var out = Data()
+        if let (x, y) = pendingAbsMove {
+            pendingAbsMove = nil
+            out.append(InputPacket.mouseMove(xNorm: x, yNorm: y).encode())
+            lastMotionSendTime = CFAbsoluteTimeGetCurrent()
+        }
+        if hasPendingRel {
+            let dx = pendingRelDx
+            let dy = pendingRelDy
+            pendingRelDx = 0
+            pendingRelDy = 0
+            hasPendingRel = false
+            if dx != 0 || dy != 0 {
+                out.append(InputPacket.mouseMoveRelative(dx: dx, dy: dy).encode())
+                lastMotionSendTime = CFAbsoluteTimeGetCurrent()
+            }
+        }
+        return out
+    }
+
+    private func scheduleMotionFlush() {
+        guard !motionFlushScheduled else { return }
+        motionFlushScheduled = true
+        queue.asyncAfter(deadline: .now() + .milliseconds(4)) { [weak self] in
+            guard let self else { return }
+            self.motionFlushScheduled = false
+            let payload = self.drainPendingMotionBytes()
+            if !payload.isEmpty {
+                self.inputConn?.send(content: payload, completion: .idempotent)
+            }
         }
     }
 
