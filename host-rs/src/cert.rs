@@ -1,3 +1,8 @@
+// Copyright 2026 NolanHo
+// SPDX-License-Identifier: Apache-2.0
+
+//! Persistent ECDSA P-256 TLS identity generation and SHA-256 fingerprint loading.
+
 use anyhow::{Context, Result};
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, SanType};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -11,6 +16,7 @@ pub struct HostIdentity {
     pub cert_der: CertificateDer<'static>,
     pub key_der: PrivateKeyDer<'static>,
     pub sha256_fingerprint: String,
+    #[allow(dead_code)]
     pub cert_path: PathBuf,
 }
 

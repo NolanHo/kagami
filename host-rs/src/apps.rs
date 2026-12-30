@@ -1,3 +1,8 @@
+// Copyright 2026 NolanHo
+// SPDX-License-Identifier: Apache-2.0
+
+//! Application catalog discovery (`~/.config/kagami/apps.toml`, `~/galgame`, Steam).
+
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
@@ -85,7 +90,9 @@ pub fn discover_apps(config_dir: &Path) -> Vec<AppSpec> {
                 id: "live-desktop".to_string(),
                 name: "KDE 实体桌面".to_string(),
                 category: "Desktop".to_string(),
-                description: "实时串流主机当前 KDE Plasma 屏幕（首次需在主机点一次授权，后续免弹窗自动记住）".to_string(),
+                description:
+                    "实时串流主机当前 KDE Plasma 屏幕（首次需在主机点一次授权，后续免弹窗自动记住）"
+                        .to_string(),
                 default_width: 1920,
                 default_height: 1080,
             },
@@ -102,7 +109,10 @@ pub fn discover_apps(config_dir: &Path) -> Vec<AppSpec> {
                 for a in parsed.apps {
                     if seen_ids.insert(a.id.clone()) {
                         let cmd = expand_tilde(&a.command);
-                        let wd = a.working_dir.as_deref().map(|s| PathBuf::from(expand_tilde(s)));
+                        let wd = a
+                            .working_dir
+                            .as_deref()
+                            .map(|s| PathBuf::from(expand_tilde(s)));
                         specs.push(AppSpec {
                             entry: AppEntry {
                                 id: a.id,
@@ -175,11 +185,13 @@ pub fn discover_apps(config_dir: &Path) -> Vec<AppSpec> {
 
     // 2b. Auto-discover Steam Native Left 4 Dead 2 (AppID 550)
     if let Ok(home) = std::env::var("HOME") {
-        let l4d2_dir = PathBuf::from(&home).join(".local/share/Steam/steamapps/common/Left 4 Dead 2");
+        let l4d2_dir =
+            PathBuf::from(&home).join(".local/share/Steam/steamapps/common/Left 4 Dead 2");
         let hl2_sh = l4d2_dir.join("hl2.sh");
         if hl2_sh.exists() && seen_ids.insert("l4d2".to_string()) {
-            let scout_rt = PathBuf::from(&home)
-                .join(".local/share/Steam/steamapps/common/SteamLinuxRuntime/run-in-scout-on-soldier");
+            let scout_rt = PathBuf::from(&home).join(
+                ".local/share/Steam/steamapps/common/SteamLinuxRuntime/run-in-scout-on-soldier",
+            );
             let launch_inner = if scout_rt.exists() {
                 format!(
                     "exec {} -- {} -game left4dead2 -steam -novid -vulkan -windowed -noborder -w {{width}} -h {{height}} +engine_no_focus_sleep 0 +snd_mute_losefocus 0 +snd_surround_speakers 0 +mat_vsync 0 +fps_max 120 +m_rawinput 1",
@@ -273,7 +285,8 @@ pub fn discover_apps(config_dir: &Path) -> Vec<AppSpec> {
                 id: "test".to_string(),
                 name: "Kagami Visual Novel & Strategy Test".to_string(),
                 category: "Diagnostic".to_string(),
-                description: "60fps VA-API + Progressive Lossless PNG text sharpening benchmark".to_string(),
+                description: "60fps VA-API + Progressive Lossless PNG text sharpening benchmark"
+                    .to_string(),
                 default_width: 1280,
                 default_height: 720,
             },

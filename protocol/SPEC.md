@@ -1,6 +1,6 @@
-# Kagami Wire Protocol Specification (`kagami/1`, v0.2)
+# Kagami Wire Protocol Specification (`kagami/1`, v0.3)
 
-`kagami/1` is a language-agnostic, low-latency, window-centric streaming protocol built on **IETF QUIC v1 (RFC 9000)** with **TLS 1.3**.
+`kagami/1` is a language-agnostic, low-latency, window-centric streaming protocol built on **IETF QUIC v1 (RFC 9000)** with **TLS 1.3** and optional **QUIC Datagrams (RFC 9221)**.
 
 It is strictly decoupled from any host or client implementation so that Linux/Windows hosts and macOS/iOS/iPadOS/Android/Web clients can interoperate cleanly.
 
@@ -16,16 +16,17 @@ It is strictly decoupled from any host or client implementation so that Linux/Wi
 
 ---
 
-## 2. Stream Multiplexing Model
+## 2. Stream & Datagram Multiplexing Model
 
-Every QUIC stream starts with a **1-byte `stream_type`** discriminator:
+Every QUIC stream or datagram starts with a **1-byte discriminator**:
 
-| `stream_type` | Direction | QUIC Stream Kind | Purpose |
+| Discriminator | Direction | QUIC Transport | Purpose |
 |---|---|---|---|
-| `0x01` | Client-initiated | Bidirectional | **Control Plane** (handshake, app catalog, remote launch/stop, PLI keyframe, RTT ping/pong, settings) |
-| `0x02` | Client-initiated | Bidirectional | **Input Plane** (reliable ordered absolute pointer, FPS relative pointer, clicks, scroll, keyboard) |
-| `0x10` | Host-initiated | Unidirectional | **Video / Refinement Frame** (one QUIC uni-stream per frame — zero cross-frame HOL blocking) |
-| `0x11` | Host-initiated | Unidirectional | **Audio Stream** (continuous Opus packets for the launched session) |
+| `0x01` | Client-initiated | Bidirectional Stream (Priority 10) | **Control Plane** (handshake, app catalog, remote launch/stop/resize, PLI, RTT ping/pong, mini-GCC feedback, cursor overlay) |
+| `0x02` | Client-initiated | Bidirectional Stream (Priority 10) | **Input Plane** (absolute pointer, FPS relative pointer, clicks, scroll, keyboard) |
+| `0x10` | Host-initiated | Persistent Unidirectional Stream (Priority 0) | **Video & 64×64 Hybrid Refinement Plane** (strictly ordered video frames + inline cropped lossless PNG patches; rotated only on congestion lag) |
+| `0x11` | Host-initiated | Persistent Unidirectional Stream | **Audio Plane** (continuous 48 kHz stereo 20 ms Opus packets) |
+| `0x20` | Host-initiated | QUIC Datagram (RFC 9221, optional) | **Reed-Solomon GF(2^8) FEC Video Shard** (zero-RTT erasure recovery for lossy Wi-Fi) |
 
 ---
 
@@ -66,80 +67,58 @@ Maximum control message size: `1 MiB`.
   "headless_capable": true,
   "apps": [
     {
-      "id": "amatsutsumi",
-      "name": "Amatsutsumi (天津罪 英文版)",
-      "category": "Galgame",
-      "description": "Visual Novel (Wine / CMVS)",
-      "default_width": 1280,
-      "default_height": 720
+      "id": "l4d2",
+      "name": "Left 4 Dead 2",
+      "category": "FPS",
+      "description": "...",
+      "default_width": 1600,
+      "default_height": 900
     }
   ],
   "active_session": null
 }
 ```
 
-### 3.2 Remote Session Lifecycle (Daemon Mode)
+### 3.2 Remote Session Lifecycle
 
-- **Query Apps / Running Session (Client → Host)**:
-  ```json
-  {"type": "list_apps"}
-  ```
+- **Query Apps / Running Session (Client → Host)**: `{"type": "list_apps"}`
 - **Launch or Attach App (Client → Host)**:
   ```json
-  {
-    "type": "launch_app",
-    "app_id": "amatsutsumi",
-    "width": 1280,
-    "height": 720,
-    "fps": 60,
-    "codec": "hevc",
-    "audio": true
-  }
+  {"type": "launch_app", "app_id": "l4d2", "width": 1600, "height": 900, "fps": 60, "codec": "hevc", "audio": true}
   ```
-- **Host Confirmation (`SessionStarted`)**:
+- **Live Dynamic Resize (Client → Host, v0.3)**:
   ```json
-  {
-    "type": "session_started",
-    "session_id": "sess-1",
-    "app_id": "amatsutsumi",
-    "window_title": "Amatsutsumi (天津罪 英文版)",
-    "width": 1280,
-    "height": 720,
-    "codec": "hevc",
-    "fps": 60,
-    "audio_enabled": true,
-    "lossless_refinement": true,
-    "encoder_name": "vaapi-hevc"
-  }
+  {"type": "resize_session", "width": 1920, "height": 1080}
   ```
-- **Stop Remote App (`StopSession`, Client → Host)** / **Detach Keeping Background App Alive (`DetachSession`, Client → Host)**:
-  ```json
-  {"type": "stop_session"}
-  ```
-  ```json
-  {"type": "detach_session"}
-  ```
-- **Host Session Notifications**:
-  ```json
-  {"type": "session_stopped", "reason": "stopped_by_client"}
-  ```
-  ```json
-  {"type": "session_error", "message": "..."}
-  ```
+- **Stop / Detach (Client → Host)**: `{"type": "stop_session"}` / `{"type": "detach_session"}`
+- **Host Notifications**: `session_started`, `session_stopped`, `session_error`
 
-### 3.3 Streaming Control & Telemetry
+### 3.3 Streaming Control, mini-GCC & Cursor Overlay (v0.3)
 
 - **Keyframe / PLI Request**: `{"type": "request_keyframe", "reason": "decode_miss"}`
-- **Toggle Progressive Lossless Sharpening**: `{"type": "set_lossless_refinement", "enabled": true}`
+- **Toggle 64×64 Hybrid Lossless Sharpening**: `{"type": "set_lossless_refinement", "enabled": true}`
+- **Toggle Host Software Cursor Overlay (for FPS lock menus)**: `{"type": "set_cursor_overlay", "visible": true}`
+- **Toggle Optional QUIC Datagram + RS-FEC Mode**:
+  ```json
+  {"type": "set_transport_mode", "use_datagram_fec": true, "fec_overhead_pct": 15}
+  ```
+- **Client Network Feedback (Client → Host, ~500 ms)**:
+  ```json
+  {"type": "network_feedback", "rtt_ms": 4.5, "delay_gradient_ms": 0.3, "packet_loss_pct": 0.0, "recv_fps": 60.0}
+  ```
+- **Host mini-GCC Rate Update (Host → Client)**:
+  ```json
+  {"type": "rate_update", "target_bitrate_kbps": 16800, "congestion_state": "normal", "fec_overhead_pct": 0}
+  ```
 - **RTT Ping / Pong**:
   - `{"type": "ping", "client_ts_us": 1735530000123456}`
   - `{"type": "pong", "client_ts_us": 1735530000123456, "host_ts_us": 987654321}`
 
 ---
 
-## 4. Video & Lossless Refinement Plane (`stream_type = 0x10`)
+## 4. Video & 64×64 Hybrid Lossless Plane (`stream_type = 0x10`)
 
-Each video frame or progressive lossless sharpening frame is sent on its own Host-initiated unidirectional QUIC stream with a **40-byte big-endian binary header**:
+Frames are streamed sequentially on a persistent Host-initiated unidirectional QUIC stream with a **40-byte big-endian binary header**:
 
 ```text
 Offset  Size  Type     Field
@@ -148,10 +127,10 @@ Offset  Size  Type     Field
 1       1     u8       frame_kind:
                          0 = H264_ANNEXB (Annex-B NAL units; SPS+PPS on IDR)
                          1 = HEVC_ANNEXB (Annex-B NAL units; VPS+SPS+PPS on IDR)
-                         2 = LOSSLESS_PNG (pixel-perfect lossless PNG refinement)
+                         2 = LOSSLESS_PNG (full-frame or cropped 64×64 hybrid tile patch)
 2       1     u8       flags:
                          bit 0 (0x01) = KEYFRAME (IDR / independent frame)
-                         bit 1 (0x02) = FULL_FRAME
+                         bit 1 (0x02) = FULL_FRAME (clear for cropped partial tile patch)
                          bit 2 (0x04) = STILL_REFINEMENT
 3       1     u8       reserved = 0
 4       8     u64_be   frame_id (monotonic counter)
@@ -167,43 +146,50 @@ Offset  Size  Type     Field
 40      N     bytes    payload
 ```
 
-The Host finishes (`FIN`) the unidirectional stream immediately after writing `payload_len` bytes.
+When `frame_kind == 2` and `FLAG_FULL_FRAME` is clear, clients composite the decoded lossless PNG at `(rect_x, rect_y, rect_w, rect_h)` over the current video framebuffer.
 
 ---
 
-## 5. Audio Plane (`stream_type = 0x11`)
+## 5. Optional QUIC Datagram FEC Shard (`0x20`, v0.3)
 
-Host opens one unidirectional QUIC stream per active audio session:
+When `use_datagram_fec` is enabled, each serialized `[40-byte video header || payload]` frame is split into `data_shards` (`k`) systematic shards plus `parity_shards` (`m`) Cauchy Reed-Solomon parity shards over `GF(2^8)` (`0x11d`):
+
+```text
+Offset  Size  Type     Field
+------  ----  -------  -----------------------------------------------------
+0       1     u8       datagram_type = 0x20
+1       8     u64_be   frame_id
+9       2     u16_be   shard_idx (0..k-1 data, k..k+m-1 parity)
+11      2     u16_be   data_shards (k, 1..200)
+13      2     u16_be   parity_shards (m, k+m <= 255)
+15      4     u32_be   frame_len (original unpadded byte length)
+19      M     bytes    shard payload bytes
+```
+
+Any `k` received shards reconstruct the exact original frame bytes with zero retransmission RTT.
+
+---
+
+## 6. Audio Plane (`stream_type = 0x11`)
+
+Host opens one persistent unidirectional QUIC stream per active audio session:
 
 **Stream Header (8 bytes, big-endian)**:
-```text
-Offset  Size  Type     Field
-------  ----  -------  -----------------------------------------------------
-0       1     u8       stream_type = 0x11
-1       4     u32_be   sample_rate (default 48000)
-5       1     u8       channels (default 2)
-6       2     u16_be   frame_duration_ms (default 20)
-```
+`[u8 0x11][u32_be sample_rate][u8 channels][u16_be frame_duration_ms]`
 
 **Repeating Opus Packets**:
-```text
-Offset  Size  Type     Field
-------  ----  -------  -----------------------------------------------------
-0       8     u64_be   pts_us (host monotonic timestamp)
-8       2     u16_be   opus_len (N bytes)
-10      N     bytes    raw Opus packet
-```
+`[u64_be pts_us][u16_be opus_len][raw Opus bytes]`
 
 ---
 
-## 6. Input Plane (`stream_type = 0x02`)
+## 7. Input Plane (`stream_type = 0x02`)
 
 After sending the 1-byte `0x02` header on a client-initiated bidirectional stream, the client writes compact binary input events sequentially:
 
 | `event_type` | Total Bytes | Payload Layout (big-endian) |
 |---|---|---|
-| `0x01` MouseMove (Absolute) | 9 | `[u8 0x01][f32 x_norm][f32 y_norm]` (`0.0..=1.0`, non-capturing pointer for VN/SLG/desktop) |
-| `0x02` MouseButton | 11 | `[u8 0x02][u8 button][u8 pressed][f32 x_norm][f32 y_norm]` (`button`: 1=Left, 2=Right, 3=Middle, 4=Back, 5=Forward; negative `x_norm` skips cursor warp for FPS relative clicks) |
+| `0x01` MouseMove (Absolute) | 9 | `[u8 0x01][f32 x_norm][f32 y_norm]` (`0.0..=1.0`, non-capturing pointer) |
+| `0x02` MouseButton | 11 | `[u8 0x02][u8 button][u8 pressed][f32 x_norm][f32 y_norm]` (`x_norm < 0` skips warp for FPS clicks) |
 | `0x03` MouseScroll | 9 | `[u8 0x03][f32 dx][f32 dy]` |
-| `0x04` KeyEvent | 4 | `[u8 0x04][u16 linux_evdev_code][u8 pressed]` (standard Linux `input-event-codes.h`) |
-| `0x05` MouseMoveRelative (FPS) | 9 | `[u8 0x05][f32 dx][f32 dy]` (relative pointer delta for 3D / FPS games such as Left 4 Dead 2) |
+| `0x04` KeyEvent | 4 | `[u8 0x04][u16 linux_evdev_code][u8 pressed]` (`linux/input-event-codes.h`) |
+| `0x05` MouseMoveRelative (FPS) | 9 | `[u8 0x05][f32 dx][f32 dy]` (relative pointer delta for 3D / FPS games) |

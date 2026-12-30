@@ -1,3 +1,8 @@
+// Copyright 2026 NolanHo
+// SPDX-License-Identifier: Apache-2.0
+
+//! Hardware-accelerated GStreamer VA-API / software fallback video encoding pipeline.
+
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use gstreamer as gst;
@@ -86,16 +91,14 @@ pub struct StreamDimensions {
 pub struct MediaPipeline {
     pipeline: gst::Pipeline,
     video_sink_pad: gst::Pad,
+    encoder_element: Option<gst::Element>,
     pub encoder_name: String,
     pub dims: Arc<StreamDimensions>,
     running: Arc<AtomicBool>,
 }
 
 impl MediaPipeline {
-    pub fn start(
-        cfg: PipelineConfig,
-        frame_tx: mpsc::Sender<VideoFramePacket>,
-    ) -> Result<Self> {
+    pub fn start(cfg: PipelineConfig, frame_tx: mpsc::Sender<VideoFramePacket>) -> Result<Self> {
         gst::init().context("initialize GStreamer")?;
 
         let (init_w, init_h) = match &cfg.source {
@@ -180,7 +183,9 @@ impl MediaPipeline {
 
                         if let Some(caps) = sample.caps() {
                             if let Some(s) = caps.structure(0) {
-                                if let (Ok(w), Ok(h)) = (s.get::<i32>("width"), s.get::<i32>("height")) {
+                                if let (Ok(w), Ok(h)) =
+                                    (s.get::<i32>("width"), s.get::<i32>("height"))
+                                {
                                     if w > 0 && h > 0 {
                                         dims.width.store(w as u32, Ordering::Relaxed);
                                         dims.height.store(h as u32, Ordering::Relaxed);
@@ -276,10 +281,11 @@ impl MediaPipeline {
                         let w = info.width();
                         let h = info.height();
                         let enabled = lossless_enabled.load(Ordering::Relaxed);
-                        let decision = refiner
-                            .lock()
-                            .unwrap()
-                            .observe(map.as_slice(), w, h, enabled);
+                        let decision =
+                            refiner
+                                .lock()
+                                .unwrap()
+                                .observe(map.as_slice(), w, h, enabled);
 
                         match decision {
                             StillnessDecision::Moving => {
@@ -309,10 +315,13 @@ impl MediaPipeline {
                                         };
                                         let _ = tx.try_send(pkt);
                                     }
-                                    Err(e) => warn!(error = %e, "lossless PNG refinement encode failed"),
+                                    Err(e) => {
+                                        warn!(error = %e, "lossless PNG refinement encode failed")
+                                    }
                                 }
                             }
-                            StillnessDecision::StillPending | StillnessDecision::StillAlreadyRefined => {}
+                            StillnessDecision::StillPending
+                            | StillnessDecision::StillAlreadyRefined => {}
                         }
 
                         Ok(gst::FlowSuccess::Ok)
@@ -437,13 +446,28 @@ impl MediaPipeline {
             .set_state(gst::State::Playing)
             .context("set GStreamer pipeline to Playing")?;
 
+        let encoder_element = pipeline.by_name("vid_enc");
+
         Ok(Self {
             pipeline,
             video_sink_pad,
+            encoder_element,
             encoder_name,
             dims,
             running,
         })
+    }
+
+    /// Dynamically adjusts the hardware encoder's target bitrate in PLAYING state
+    /// without restarting the pipeline or dropping frames (used by mini-GCC).
+    pub fn set_bitrate_kbps(&self, bitrate_kbps: u32) -> bool {
+        let Some(enc) = &self.encoder_element else {
+            return false;
+        };
+        let clamped = bitrate_kbps.clamp(1_000, 100_000);
+        enc.set_property("bitrate", clamped);
+        debug!(bitrate_kbps = clamped, encoder = %self.encoder_name, "Live-updated encoder bitrate (mini-GCC)");
+        true
     }
 
     pub fn request_keyframe(&self) {
@@ -476,7 +500,11 @@ pub fn detect_best_encoder_name(codec: VideoCodec) -> String {
         .unwrap_or_else(|_| "unknown".into())
 }
 
-fn select_encoder_chain(codec: VideoCodec, bitrate_kbps: u32, fps: u32) -> Result<(String, String)> {
+fn select_encoder_chain(
+    codec: VideoCodec,
+    bitrate_kbps: u32,
+    fps: u32,
+) -> Result<(String, String)> {
     let key_int = (fps.max(1) * 2).min(240);
     let has = |name: &str| gst::ElementFactory::find(name).is_some();
 
@@ -486,7 +514,7 @@ fn select_encoder_chain(codec: VideoCodec, bitrate_kbps: u32, fps: u32) -> Resul
                 Ok((
                     format!(
                         "vapostproc ! video/x-raw,format=NV12 \
-                         ! vah264enc bitrate={bitrate_kbps} key-int-max={key_int} b-frames=0 ref-frames=1 target-usage=7 \
+                         ! vah264enc name=vid_enc bitrate={bitrate_kbps} key-int-max={key_int} b-frames=0 ref-frames=1 target-usage=7 \
                          ! h264parse config-interval=-1 \
                          ! video/x-h264,stream-format=byte-stream,alignment=au"
                     ),
@@ -496,7 +524,7 @@ fn select_encoder_chain(codec: VideoCodec, bitrate_kbps: u32, fps: u32) -> Resul
                 Ok((
                     format!(
                         "videoconvert ! video/x-raw,format=I420 \
-                         ! x264enc bitrate={bitrate_kbps} key-int-max={key_int} bframes=0 tune=zerolatency speed-preset=ultrafast \
+                         ! x264enc name=vid_enc bitrate={bitrate_kbps} key-int-max={key_int} bframes=0 tune=zerolatency speed-preset=ultrafast \
                          ! h264parse config-interval=-1 \
                          ! video/x-h264,stream-format=byte-stream,alignment=au"
                     ),
@@ -511,7 +539,7 @@ fn select_encoder_chain(codec: VideoCodec, bitrate_kbps: u32, fps: u32) -> Resul
                 Ok((
                     format!(
                         "vapostproc ! video/x-raw,format=NV12 \
-                         ! vah265enc bitrate={bitrate_kbps} key-int-max={key_int} b-frames=0 ref-frames=1 target-usage=7 \
+                         ! vah265enc name=vid_enc bitrate={bitrate_kbps} key-int-max={key_int} b-frames=0 ref-frames=1 target-usage=7 \
                          ! h265parse config-interval=-1 \
                          ! video/x-h265,stream-format=byte-stream,alignment=au"
                     ),
@@ -521,7 +549,7 @@ fn select_encoder_chain(codec: VideoCodec, bitrate_kbps: u32, fps: u32) -> Resul
                 Ok((
                     format!(
                         "videoconvert ! video/x-raw,format=I420 \
-                         ! x265enc bitrate={bitrate_kbps} key-int-max={key_int} tune=zerolatency speed-preset=ultrafast \
+                         ! x265enc name=vid_enc bitrate={bitrate_kbps} key-int-max={key_int} tune=zerolatency speed-preset=ultrafast \
                          ! h265parse config-interval=-1 \
                          ! video/x-h265,stream-format=byte-stream,alignment=au"
                     ),

@@ -1,3 +1,14 @@
+// Copyright 2026 NolanHo
+// SPDX-License-Identifier: Apache-2.0
+
+//! Kagami v0.3 headless streaming daemon (`kagami-host`).
+//!
+//! Orchestrates IETF QUIC v1 sessions, headless Wayland compositing, GStreamer
+//! VA-API encoding, 64×64 dirty-tile hybrid refinement, mini-GCC adaptive rate
+//! control, optional RFC 9221 QUIC Datagram + RS-FEC transport, and isolated
+//! PipeWire Opus audio.
+
+mod algo;
 mod apps;
 mod audio;
 mod cert;
@@ -13,17 +24,21 @@ use clap::{Parser, ValueEnum};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
 use tracing::{debug, info, warn};
 
+use crate::algo::fec::{encode_frame_fec, run_fec_benchmark, DEFAULT_MAX_SHARD_BYTES};
+use crate::algo::gcc::{MiniGccController, NetworkFeedbackSample};
 use crate::apps::{discover_apps, AppLaunchKind, AppSpec};
 use crate::audio::AudioSession;
 use crate::headless::{HeadlessInputHandle, HeadlessLaunchSpec, HeadlessRunner};
-use crate::pipeline::{detect_best_encoder_name, CaptureConfig, MediaPipeline, PipelineConfig, VideoCodec};
+use crate::pipeline::{
+    detect_best_encoder_name, CaptureConfig, MediaPipeline, PipelineConfig, VideoCodec,
+};
 use crate::portal::{PortalInput, PortalSession};
 use crate::protocol::{
     encode_audio_stream_header, read_control_msg, read_input_event, write_control_msg,
@@ -72,6 +87,10 @@ struct Args {
     /// Optional extra IP SAN to embed when generating TLS cert
     #[arg(long)]
     san_ip: Vec<IpAddr>,
+
+    /// Run built-in Reed-Solomon GF(2^8) FEC vs NACK Wi-Fi loss benchmark and exit
+    #[arg(long, default_value_t = false)]
+    bench_fec: bool,
 }
 
 #[derive(Clone)]
@@ -140,6 +159,9 @@ struct RunningSession {
     input: SessionInputSink,
     lossless_enabled: Arc<AtomicBool>,
     cursor_overlay: Arc<AtomicBool>,
+    use_datagram_fec: Arc<AtomicBool>,
+    fec_overhead_pct: Arc<AtomicU8>,
+    gcc: Mutex<MiniGccController>,
     video_bcast: broadcast::Sender<Arc<VideoFramePacket>>,
     audio_bcast: broadcast::Sender<AudioPacket>,
     forward_task: tokio::task::JoinHandle<()>,
@@ -215,8 +237,16 @@ impl DaemonState {
         let seq = self.session_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let session_id = format!("sess-{seq}");
         let codec = VideoCodec::from_str_lossy(codec_str);
-        let w = if width >= 320 { width } else { spec.entry.default_width };
-        let h = if height >= 240 { height } else { spec.entry.default_height };
+        let w = if width >= 320 {
+            width
+        } else {
+            spec.entry.default_width
+        };
+        let h = if height >= 240 {
+            height
+        } else {
+            spec.entry.default_height
+        };
         let fps = fps.clamp(15, 120);
 
         let is_fps = spec.entry.category.eq_ignore_ascii_case("fps");
@@ -228,12 +258,31 @@ impl DaemonState {
         let initial_lossless = if is_fps { false } else { self.default_lossless };
         let lossless_enabled = Arc::new(AtomicBool::new(initial_lossless));
         let cursor_overlay = Arc::new(AtomicBool::new(false));
+        let use_datagram_fec = Arc::new(AtomicBool::new(false));
+        let fec_overhead_pct = Arc::new(AtomicU8::new(15));
+        let min_bitrate = if is_fps { 4_000 } else { 3_000 };
+        let max_bitrate = if is_fps { 24_000 } else { 18_000 };
+        let gcc = Mutex::new(MiniGccController::new(
+            effective_bitrate,
+            min_bitrate,
+            max_bitrate,
+            Instant::now(),
+        ));
         let frame_counter = Arc::new(AtomicU64::new(1));
         let (frame_tx, mut frame_rx) = mpsc::channel::<VideoFramePacket>(2);
         let (video_bcast, _) = broadcast::channel::<Arc<VideoFramePacket>>(4);
         let (audio_bcast, _) = broadcast::channel::<AudioPacket>(32);
 
-        let (capture_cfg, headless_guard, portal_guard, audio_guard, mut input_sink_opt, audio_enabled, eff_w, eff_h) = match spec.launch {
+        let (
+            capture_cfg,
+            headless_guard,
+            portal_guard,
+            audio_guard,
+            mut input_sink_opt,
+            audio_enabled,
+            eff_w,
+            eff_h,
+        ) = match spec.launch {
             AppLaunchKind::BuiltinTest => {
                 let st = Arc::new(Mutex::new(InteractiveTestState::default()));
                 (
@@ -290,7 +339,8 @@ impl DaemonState {
                     (None, None)
                 };
 
-                let (raw_tx, raw_rx) = std_mpsc::sync_channel::<(Vec<u8>, u32, u32, &'static str)>(1);
+                let (raw_tx, raw_rx) =
+                    std_mpsc::sync_channel::<(Vec<u8>, u32, u32, &'static str)>(1);
                 let runner = HeadlessRunner::start(
                     HeadlessLaunchSpec {
                         session_tag: session_id.clone(),
@@ -357,7 +407,8 @@ impl DaemonState {
                     })
                     .collect();
 
-                let (raw_tx, raw_rx) = std_mpsc::sync_channel::<(Vec<u8>, u32, u32, &'static str)>(1);
+                let (raw_tx, raw_rx) =
+                    std_mpsc::sync_channel::<(Vec<u8>, u32, u32, &'static str)>(1);
                 let runner = HeadlessRunner::start(
                     HeadlessLaunchSpec {
                         session_tag: session_id.clone(),
@@ -459,6 +510,9 @@ impl DaemonState {
             input: input_sink,
             lossless_enabled,
             cursor_overlay,
+            use_datagram_fec,
+            fec_overhead_pct,
+            gcc,
             video_bcast,
             audio_bcast,
             forward_task,
@@ -484,6 +538,9 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    if args.bench_fec {
+        return run_fec_benchmark();
+    }
     let config_dir = default_config_dir();
     let identity = cert::load_or_generate(&config_dir, &args.san_ip)?;
 
@@ -530,6 +587,9 @@ async fn main() -> Result<()> {
     transport.max_concurrent_uni_streams(512u32.into());
     // Cap send window so video bursts never bloat the QUIC pacing queue ahead of input/control
     transport.send_window(4 * 1024 * 1024);
+    // Enable RFC 9221 QUIC Datagrams for optional Reed-Solomon FEC transport mode
+    transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+    transport.datagram_send_buffer_size(2 * 1024 * 1024);
     server_cfg.transport_config(Arc::new(transport));
 
     let endpoint = quinn::Endpoint::server(server_cfg, args.bind)
@@ -543,7 +603,10 @@ async fn main() -> Result<()> {
         sha256 = %identity.sha256_fingerprint,
         "kagami-host daemon ready (idle, 0% GPU)"
     );
-    println!("KAGAMI_READY addr={} sha256={}", args.bind, identity.sha256_fingerprint);
+    println!(
+        "KAGAMI_READY addr={} sha256={}",
+        args.bind, identity.sha256_fingerprint
+    );
 
     let host_start = Instant::now();
 
@@ -599,7 +662,10 @@ impl ClientStreams {
                 let pkt = match v_rx.recv().await {
                     Ok(p) => p,
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        debug!(skipped = n, "Dropped lagged frames -> rotating video uni-stream and requesting IDR");
+                        debug!(
+                            skipped = n,
+                            "Dropped lagged frames -> rotating video uni-stream and requesting IDR"
+                        );
                         if let Some(mut old) = video_stream.take() {
                             let _ = old.reset(0u32.into());
                         }
@@ -616,6 +682,27 @@ impl ClientStreams {
                 let payload = pkt.payload.clone();
                 let is_lossless = pkt.frame_kind == FRAME_KIND_LOSSLESS_PNG;
                 let is_keyframe = (pkt.flags & FLAG_KEYFRAME) != 0;
+
+                // Optional RFC 9221 QUIC Datagram + Reed-Solomon GF(2^8) FEC mode for lossy Wi-Fi
+                if !is_lossless && v_sess.use_datagram_fec.load(Ordering::Relaxed) {
+                    if let Some(mtu) = v_conn.max_datagram_size() {
+                        if mtu > 128 {
+                            let mut combined = Vec::with_capacity(header.len() + payload.len());
+                            combined.extend_from_slice(&header);
+                            combined.extend_from_slice(&payload);
+                            let max_shard = (mtu - 24).min(DEFAULT_MAX_SHARD_BYTES);
+                            let fec_pct = v_sess.fec_overhead_pct.load(Ordering::Relaxed);
+                            if let Ok(shards) =
+                                encode_frame_fec(pkt.frame_id, &combined, max_shard, fec_pct)
+                            {
+                                for shard in shards {
+                                    let _ = v_conn.send_datagram(shard.encode_datagram());
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
 
                 if video_stream.is_none() {
                     if !is_keyframe && !is_lossless {
@@ -725,9 +812,8 @@ async fn handle_client(
             match kind[0] {
                 STREAM_CONTROL => {
                     let _ = send.set_priority(10);
-                    loop {
-                    match read_control_msg(&mut recv).await {
-                        Ok(Some(msg)) => match msg {
+                    while let Ok(Some(msg)) = read_control_msg(&mut recv).await {
+                        match msg {
                             ControlMessage::Hello { client_name, .. } => {
                                 info!(client = %client_name, "Handshake Hello received");
                                 let apps = d.list_apps().into_iter().map(|s| s.entry).collect();
@@ -841,6 +927,74 @@ async fn handle_client(
                                     s.request_keyframe_and_refresh();
                                 }
                             }
+                            ControlMessage::NetworkFeedback {
+                                rtt_ms,
+                                delay_gradient_ms,
+                                packet_loss_pct,
+                                recv_fps: _,
+                            } => {
+                                let decision = {
+                                    let guard = att.lock().await;
+                                    guard.session.as_ref().map(|s| {
+                                        let dec = s.gcc.lock().unwrap().on_feedback(
+                                            NetworkFeedbackSample {
+                                                rtt_ms,
+                                                delay_gradient_ms,
+                                                packet_loss_pct,
+                                                now: Instant::now(),
+                                            },
+                                        );
+                                        if dec.bitrate_changed {
+                                            s.media.set_bitrate_kbps(dec.target_bitrate_kbps);
+                                        }
+                                        if dec.recommended_fec_pct > 0 {
+                                            s.fec_overhead_pct
+                                                .store(dec.recommended_fec_pct, Ordering::Relaxed);
+                                        }
+                                        dec
+                                    })
+                                };
+                                if let Some(dec) = decision {
+                                    let upd = ControlMessage::RateUpdate {
+                                        target_bitrate_kbps: dec.target_bitrate_kbps,
+                                        congestion_state: dec.state.as_str().to_string(),
+                                        fec_overhead_pct: dec.recommended_fec_pct,
+                                    };
+                                    if write_control_msg(&mut send, &upd).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            ControlMessage::ResizeSession { width, height } => {
+                                info!(width, height, "Client requested live ResizeSession");
+                                if let Some(s) = att.lock().await.session.as_ref() {
+                                    if let Some(h) = &s.headless {
+                                        if let Err(e) =
+                                            h.resize(u32::from(width), u32::from(height))
+                                        {
+                                            warn!(error = %e, "Dynamic resize failed");
+                                        }
+                                    }
+                                }
+                            }
+                            ControlMessage::SetTransportMode {
+                                use_datagram_fec,
+                                fec_overhead_pct,
+                            } => {
+                                info!(
+                                    use_datagram_fec,
+                                    fec_overhead_pct, "Client updated transport mode"
+                                );
+                                if let Some(s) = att.lock().await.session.as_ref() {
+                                    s.use_datagram_fec
+                                        .store(use_datagram_fec, Ordering::Relaxed);
+                                    if fec_overhead_pct > 0 {
+                                        s.fec_overhead_pct
+                                            .store(fec_overhead_pct.min(50), Ordering::Relaxed);
+                                    }
+                                    s.request_keyframe_and_refresh();
+                                }
+                            }
                             ControlMessage::Ping { client_ts_us } => {
                                 let pong = ControlMessage::Pong {
                                     client_ts_us,
@@ -851,9 +1005,7 @@ async fn handle_client(
                                 }
                             }
                             _ => {}
-                        },
-                        Ok(None) | Err(_) => break,
-                    }
+                        }
                     }
                 }
                 STREAM_INPUT => {

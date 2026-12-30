@@ -1,3 +1,8 @@
+// Copyright 2026 NolanHo
+// SPDX-License-Identifier: Apache-2.0
+
+//! Frame stillness detector and fast lossless PNG encoding helpers.
+
 use anyhow::Result;
 use bytes::Bytes;
 use std::time::{Duration, Instant};
@@ -40,7 +45,13 @@ impl StillnessRefiner {
         self.refined_sent = false;
     }
 
-    pub fn observe(&mut self, bgra: &[u8], width: u32, height: u32, enabled: bool) -> StillnessDecision {
+    pub fn observe(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        enabled: bool,
+    ) -> StillnessDecision {
         let h = fast_frame_hash(bgra, width, height);
         if h != self.last_hash {
             self.last_hash = h;
@@ -97,7 +108,7 @@ pub fn fast_frame_hash(bgra: &[u8], width: u32, height: u32) -> u64 {
 pub fn encode_bgra_to_png(bgra: &[u8], width: u32, height: u32) -> Result<Bytes> {
     let pixel_count = (width as usize) * (height as usize);
     let mut rgb = Vec::with_capacity(pixel_count * 3);
-    for px in bgra[..pixel_count * 4].chunks_exact(4) {
+    for px in bgra[..pixel_count * 4].as_chunks::<4>().0 {
         rgb.push(px[2]); // R
         rgb.push(px[1]); // G
         rgb.push(px[0]); // B

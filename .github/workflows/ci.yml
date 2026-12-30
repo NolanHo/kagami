@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  host-rs:
+    name: Rust Host (fmt + clippy + test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: host-rs
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GStreamer development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+      - name: Lint (clippy -D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test
+
+  client-apple:
+    name: Apple Client (swift format + build + test)
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: client-apple
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Swift formatting (Google Swift Style)
+        run: swift format lint --strict --configuration .swift-format --recursive Sources Tests Package.swift
+      - name: Build release
+        run: swift build -c release
+      - name: Unit tests
+        run: swift test

@@ -1,3 +1,12 @@
+// Copyright 2026 NolanHo
+// SPDX-License-Identifier: Apache-2.0
+
+//! Headless Wayland compositor backend (`labwc` + `zwlr_screencopy` damage + virtual input).
+//!
+//! Integrates compositor `Event::Damage` rectangles directly with the v0.3
+//! [`TileHybridTracker`] (64×64 dirty-tile hybrid coding) and supports live
+//! dynamic output resizing via `wlr-randr`.
+
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use memmap2::MmapMut;
@@ -29,11 +38,11 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
 };
 
+use crate::algo::tile_hybrid::{encode_tile_patch_png, TileHybridTracker, TileRect};
 use crate::protocol::{
     InputEvent, VideoFramePacket, FLAG_FULL_FRAME, FLAG_KEYFRAME, FLAG_STILL_REFINEMENT,
     FRAME_KIND_LOSSLESS_PNG,
 };
-use crate::refiner::encode_bgra_to_png;
 
 pub struct HeadlessLaunchSpec {
     pub session_tag: String,
@@ -65,6 +74,9 @@ impl HeadlessInputHandle {
 pub struct HeadlessRunner {
     child: Child,
     temp_dir: PathBuf,
+    xdg_runtime: String,
+    wayland_display: String,
+    target_fps: u32,
     running: Arc<AtomicBool>,
     force_refresh: Arc<AtomicBool>,
     refresh_wakeup_fd: Arc<OwnedFd>,
@@ -84,6 +96,30 @@ impl HeadlessRunner {
                 std::mem::size_of::<u64>(),
             );
         }
+    }
+
+    /// Dynamically resizes the headless Wayland output (`HEADLESS-1`) without
+    /// restarting the running game or session.
+    pub fn resize(&self, width: u32, height: u32) -> Result<()> {
+        let w = width.clamp(320, 3840) & !1;
+        let h = height.clamp(240, 2160) & !1;
+        let mode = format!("{w}x{h}@{}Hz", self.target_fps);
+        let status = Command::new("wlr-randr")
+            .args(["--output", "HEADLESS-1", "--custom-mode", &mode])
+            .env("XDG_RUNTIME_DIR", &self.xdg_runtime)
+            .env("WAYLAND_DISPLAY", &self.wayland_display)
+            .status()
+            .context("spawn wlr-randr for dynamic resize")?;
+        if !status.success() {
+            return Err(anyhow!("wlr-randr dynamic resize to {mode} failed"));
+        }
+        info!(
+            width = w,
+            height = h,
+            "Dynamically resized headless Wayland output"
+        );
+        self.trigger_refresh();
+        Ok(())
     }
 
     /// Spawns a completely headless GPU-accelerated `labwc` Wayland compositor + XWayland,
@@ -221,7 +257,10 @@ fi
             );
         }
         if let Some(wd) = &spec.working_dir {
-            script.push_str(&format!("cd {} || true\n", shell_quote(&wd.to_string_lossy())));
+            script.push_str(&format!(
+                "cd {} || true\n",
+                shell_quote(&wd.to_string_lossy())
+            ));
         }
         let mut cmd_line = shell_quote(&spec.command);
         for a in &spec.args {
@@ -348,6 +387,9 @@ fi
         Ok(Self {
             child,
             temp_dir,
+            xdg_runtime,
+            wayland_display,
+            target_fps,
             running,
             force_refresh,
             refresh_wakeup_fd: wakeup_fd,
@@ -428,6 +470,7 @@ struct WlState {
     active_frame: Option<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1>,
     slot: Option<ShmSlot>,
     pending_buf_info: Option<(wl_shm::Format, u32, u32, u32)>,
+    frame_damage: Vec<TileRect>,
     frame_y_invert: bool,
     frame_status: FrameStatus,
     use_damage: bool,
@@ -455,7 +498,15 @@ impl WlState {
         std::mem::forget(fd);
         let mmap = unsafe { MmapMut::map_mut(&file)? };
         let pool = shm.create_pool(file.as_fd(), size as i32, qh, ());
-        let buffer = pool.create_buffer(0, width as i32, height as i32, stride as i32, format, qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            stride as i32,
+            format,
+            qh,
+            (),
+        );
         self.slot = Some(ShmSlot {
             width,
             height,
@@ -469,7 +520,11 @@ impl WlState {
         Ok(())
     }
 
-    fn issue_copy(&mut self, frame: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, qh: &QueueHandle<Self>) {
+    fn issue_copy(
+        &mut self,
+        frame: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
+        qh: &QueueHandle<Self>,
+    ) {
         if let Some((fmt, w, h, stride)) = self.pending_buf_info.take() {
             if let Err(e) = self.ensure_slot(qh, fmt, w, h, stride) {
                 warn!(error = %e, "Failed allocating Wayland SHM buffer");
@@ -511,6 +566,7 @@ fn run_wayland_input_loop(
         active_frame: None,
         slot: None,
         pending_buf_info: None,
+        frame_damage: Vec::new(),
         frame_y_invert: false,
         frame_status: FrameStatus::Idle,
         use_damage: false,
@@ -605,7 +661,9 @@ fn run_wayland_input_loop(
                         // Flush hover position slightly ahead of ButtonPress if cursor jumped so VGUI menus arm hover
                         if *x_norm >= 0.0 && *y_norm >= 0.0 {
                             let moved = match last_abs_pos {
-                                Some((lx, ly)) => (lx - *x_norm).abs() > 0.002 || (ly - *y_norm).abs() > 0.002,
+                                Some((lx, ly)) => {
+                                    (lx - *x_norm).abs() > 0.002 || (ly - *y_norm).abs() > 0.002
+                                }
                                 None => true,
                             };
                             last_abs_pos = Some((*x_norm, *y_norm));
@@ -654,7 +712,10 @@ fn run_wayland_input_loop(
                         let _ = conn.flush();
                     }
                 }
-                InputEvent::KeyEvent { evdev_code, pressed } => {
+                InputEvent::KeyEvent {
+                    evdev_code,
+                    pressed,
+                } => {
                     if *pressed {
                         let ts_ms = epoch.elapsed().as_millis() as u32;
                         inject_wayland_input(&vptr, &vkbd, &mut mods_depressed, ts_ms, ev);
@@ -724,6 +785,7 @@ fn run_wayland_capture_loop(
         active_frame: None,
         slot: None,
         pending_buf_info: None,
+        frame_damage: Vec::new(),
         frame_y_invert: false,
         frame_status: FrameStatus::Idle,
         use_damage: false, // First frame always full immediate copy!
@@ -751,16 +813,17 @@ fn run_wayland_capture_loop(
     let min_frame_interval = Duration::from_micros(850_000 / target_fps.max(1) as u64);
     let mut last_frame_sent = Instant::now() - min_frame_interval;
     let mut last_cache_update = Instant::now() - Duration::from_secs(1);
-    let mut last_damage_time = Instant::now();
     let mut last_frame: Option<(Vec<u8>, u32, u32, &'static str)> = None;
-    let mut refined_sent = false;
+    let mut tile_tracker = TileHybridTracker::new(still_delay.as_millis() as u64);
     let mut logged_shm_format = false;
 
     // Kick off first immediate screencopy
     let overlay_flag = |c: &AtomicBool| if c.load(Ordering::Relaxed) { 1 } else { 0 };
     state.frame_status = FrameStatus::Pending;
     state.use_damage = false;
-    state.active_frame = Some(sc_mgr.capture_output(overlay_flag(&cursor_overlay), &output, &qh, ()));
+    state.frame_damage.clear();
+    state.active_frame =
+        Some(sc_mgr.capture_output(overlay_flag(&cursor_overlay), &output, &qh, ()));
     conn.flush()?;
 
     while running.load(Ordering::Relaxed) {
@@ -769,8 +832,7 @@ fn run_wayland_capture_loop(
         if force_refresh.swap(false, Ordering::AcqRel) {
             if let Some((data, w, h, fmt)) = &last_frame {
                 let _ = raw_frame_tx.try_send((data.clone(), *w, *h, *fmt));
-                refined_sent = false;
-                last_damage_time = Instant::now();
+                tile_tracker.invalidate_all(Instant::now());
             }
         }
 
@@ -784,6 +846,7 @@ fn run_wayland_capture_loop(
                     f.destroy();
                 }
                 state.frame_status = FrameStatus::Idle;
+                let damage_rects = std::mem::take(&mut state.frame_damage);
 
                 if let Some(slot) = &state.slot {
                     let (raw, gst_fmt) = extract_frame_zero_swap(slot, y_invert);
@@ -796,17 +859,31 @@ fn run_wayland_capture_loop(
                             height = slot.height,
                             stride = slot.stride,
                             y_invert,
-                            "Headless screencopy buffer active (zero-CPU-swap fast path)"
+                            "Headless screencopy buffer active (zero-CPU-swap + 64x64 hybrid tiles)"
                         );
                     }
                     let w = slot.width;
                     let h = slot.height;
-                    last_damage_time = Instant::now();
-                    refined_sent = false;
-
-                    // Keep a fresh cached frame for PLI/attach refresh without cloning 6MB 60x/sec during FPS motion
                     let now = Instant::now();
                     let lossless_on = lossless_enabled.load(Ordering::Relaxed);
+
+                    // 64x64 Dirty-Tile Hybrid Coding driven by compositor Event::Damage rects!
+                    if lossless_on {
+                        let ready_patches =
+                            tile_tracker.observe_frame(&raw, w, h, &damage_rects, now);
+                        emit_tile_patches(
+                            &ready_patches,
+                            &raw,
+                            w,
+                            h,
+                            gst_fmt,
+                            epoch,
+                            &frame_counter,
+                            &refinement_tx,
+                        );
+                    }
+
+                    // Keep a fresh cached frame for PLI/attach refresh & stillness polling
                     let cache_due = last_frame.is_none()
                         || now.duration_since(last_cache_update)
                             >= Duration::from_millis(if lossless_on { 120 } else { 500 });
@@ -830,6 +907,7 @@ fn run_wayland_capture_loop(
                 // This sleeps at 0% CPU until the game actually draws a new frame.
                 state.frame_status = FrameStatus::Pending;
                 state.use_damage = true;
+                state.frame_damage.clear();
                 state.active_frame =
                     Some(sc_mgr.capture_output(overlay_flag(&cursor_overlay), &output, &qh, ()));
                 let _ = conn.flush();
@@ -840,6 +918,7 @@ fn run_wayland_capture_loop(
                 }
                 state.frame_status = FrameStatus::Pending;
                 state.use_damage = false;
+                state.frame_damage.clear();
                 state.active_frame =
                     Some(sc_mgr.capture_output(overlay_flag(&cursor_overlay), &output, &qh, ()));
                 let _ = conn.flush();
@@ -847,45 +926,21 @@ fn run_wayland_capture_loop(
             FrameStatus::Idle | FrameStatus::Pending => {}
         }
 
-        // 4. Progressive Lossless Text Sharpening when compositor reports zero damage for `still_delay`
-        if !refined_sent
-            && lossless_enabled.load(Ordering::Relaxed)
-            && last_damage_time.elapsed() >= still_delay
-        {
-            if let Some((data, w, h, fmt)) = &last_frame {
-                refined_sent = true;
-                let t0 = Instant::now();
-                let bgra_owned: Option<Vec<u8>> = if *fmt == "RGBx" {
-                    Some(rgbx_to_bgra(data))
-                } else {
-                    None
-                };
-                let bgra_slice = bgra_owned.as_deref().unwrap_or(data.as_slice());
-                match encode_bgra_to_png(bgra_slice, *w, *h) {
-                    Ok(png_bytes) => {
-                        let enc_us = t0.elapsed().as_micros() as u32;
-                        debug!(
-                            bytes = png_bytes.len(),
-                            encode_ms = enc_us as f32 / 1000.0,
-                            "Headless stillness -> emitting Progressive Lossless PNG refinement"
-                        );
-                        let pkt = VideoFramePacket {
-                            frame_kind: FRAME_KIND_LOSSLESS_PNG,
-                            flags: FLAG_KEYFRAME | FLAG_FULL_FRAME | FLAG_STILL_REFINEMENT,
-                            frame_id: frame_counter.fetch_add(1, Ordering::Relaxed),
-                            capture_ts_us: epoch.elapsed().as_micros() as u64,
-                            encode_us: enc_us,
-                            width: *w as u16,
-                            height: *h as u16,
-                            rect_x: 0,
-                            rect_y: 0,
-                            rect_w: *w as u16,
-                            rect_h: *h as u16,
-                            payload: png_bytes,
-                        };
-                        let _ = refinement_tx.try_send(pkt);
-                    }
-                    Err(e) => warn!(error = %e, "lossless PNG encode failed"),
+        // 4. Stillness timer poll for 64x64 hybrid lossless patches when compositor stops emitting damage
+        if lossless_enabled.load(Ordering::Relaxed) {
+            let ready_patches = tile_tracker.poll_ready_rects(Instant::now());
+            if !ready_patches.is_empty() {
+                if let Some((data, w, h, fmt)) = &last_frame {
+                    emit_tile_patches(
+                        &ready_patches,
+                        data,
+                        *w,
+                        *h,
+                        fmt,
+                        epoch,
+                        &frame_counter,
+                        &refinement_tx,
+                    );
                 }
             }
         }
@@ -957,7 +1012,10 @@ fn inject_wayland_input(
             x_norm,
             y_norm,
         } => {
-            debug!(button, pressed, x_norm, y_norm, "Injecting headless virtual pointer button");
+            debug!(
+                button,
+                pressed, x_norm, y_norm, "Injecting headless virtual pointer button"
+            );
             if let Some(vp) = vptr {
                 if x_norm >= 0.0 && y_norm >= 0.0 {
                     let x = (x_norm.clamp(0.0, 1.0) * 10000.0) as u32;
@@ -1022,6 +1080,53 @@ fn inject_wayland_input(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_tile_patches(
+    rects: &[TileRect],
+    frame: &[u8],
+    width: u32,
+    height: u32,
+    gst_fmt: &str,
+    epoch: Instant,
+    frame_counter: &Arc<AtomicU64>,
+    refinement_tx: &tokio_mpsc::Sender<VideoFramePacket>,
+) {
+    for &rect in rects {
+        let t0 = Instant::now();
+        match encode_tile_patch_png(frame, width, height, gst_fmt, rect) {
+            Ok(png_bytes) => {
+                let enc_us = t0.elapsed().as_micros() as u32;
+                let mut flags = FLAG_KEYFRAME | FLAG_STILL_REFINEMENT;
+                if rect.is_full_frame(width, height) {
+                    flags |= FLAG_FULL_FRAME;
+                }
+                debug!(
+                    rect = ?rect,
+                    bytes = png_bytes.len(),
+                    encode_ms = enc_us as f32 / 1000.0,
+                    "64x64 hybrid tile settled -> emitting lossless PNG patch"
+                );
+                let pkt = VideoFramePacket {
+                    frame_kind: FRAME_KIND_LOSSLESS_PNG,
+                    flags,
+                    frame_id: frame_counter.fetch_add(1, Ordering::Relaxed),
+                    capture_ts_us: epoch.elapsed().as_micros() as u64,
+                    encode_us: enc_us,
+                    width: width as u16,
+                    height: height as u16,
+                    rect_x: rect.x as u16,
+                    rect_y: rect.y as u16,
+                    rect_w: rect.w as u16,
+                    rect_h: rect.h as u16,
+                    payload: png_bytes,
+                };
+                let _ = refinement_tx.try_send(pkt);
+            }
+            Err(e) => warn!(error = %e, rect = ?rect, "64x64 lossless tile PNG encode failed"),
+        }
+    }
+}
+
 /// Copies the Wayland SHM framebuffer using a single SIMD memcpy (zero CPU pixel swap!).
 /// Returns `(pixels, gst_format)` where `gst_format` is `"RGBx"` for Xbgr8888/Abgr8888
 /// (handled natively in GPU hardware by `vapostproc`) or `"BGRA"` for Xrgb8888/Argb8888.
@@ -1047,17 +1152,6 @@ fn extract_frame_zero_swap(slot: &ShmSlot, y_invert: bool) -> (Vec<u8>, &'static
         dst_row.copy_from_slice(src_row);
     }
     (out, gst_fmt)
-}
-
-fn rgbx_to_bgra(src: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; src.len()];
-    for (s, d) in src.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-        d[0] = s[2];
-        d[1] = s[1];
-        d[2] = s[0];
-        d[3] = 255;
-    }
-    out
 }
 
 fn create_memfd(name: &str, size: usize) -> Result<OwnedFd> {
@@ -1111,7 +1205,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlState {
         {
             match interface.as_str() {
                 "wl_shm" => {
-                    state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
+                    state.shm =
+                        Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
                 }
                 "wl_output" => {
                     if state.output.is_none() {
@@ -1184,20 +1279,33 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for WlState {
     ) {
         match event {
             zwlr_screencopy_frame_v1::Event::Buffer {
-                format,
+                format: WEnum::Value(fmt),
                 width,
                 height,
                 stride,
             } => {
-                if let WEnum::Value(fmt) = format {
-                    state.pending_buf_info = Some((fmt, width, height, stride));
-                    if state.mgr_version < 3 {
-                        state.issue_copy(frame, qh);
-                    }
+                state.pending_buf_info = Some((fmt, width, height, stride));
+                if state.mgr_version < 3 {
+                    state.issue_copy(frame, qh);
                 }
             }
             zwlr_screencopy_frame_v1::Event::BufferDone => {
                 state.issue_copy(frame, qh);
+            }
+            zwlr_screencopy_frame_v1::Event::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if width > 0 && height > 0 {
+                    state.frame_damage.push(TileRect {
+                        x,
+                        y,
+                        w: width,
+                        h: height,
+                    });
+                }
             }
             zwlr_screencopy_frame_v1::Event::Flags { flags } => {
                 state.frame_y_invert = matches!(

@@ -1,3 +1,8 @@
+// Copyright 2026 NolanHo
+// SPDX-License-Identifier: Apache-2.0
+
+//! Wire framing and control message definitions for `kagami/1` (v0.3).
+
 use anyhow::{bail, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
@@ -116,6 +121,32 @@ pub enum ControlMessage {
     },
     SetCursorOverlay {
         visible: bool,
+    },
+    /// Periodic client-side network feedback driving host mini-GCC adaptive bitrate control.
+    NetworkFeedback {
+        rtt_ms: f64,
+        delay_gradient_ms: f64,
+        #[serde(default)]
+        packet_loss_pct: f64,
+        #[serde(default)]
+        recv_fps: f64,
+    },
+    /// Host-side mini-GCC rate control state broadcast for HUD display.
+    RateUpdate {
+        target_bitrate_kbps: u32,
+        congestion_state: String,
+        fec_overhead_pct: u8,
+    },
+    /// Live dynamic output resize request (triggers headless `wlr-randr` + live caps change).
+    ResizeSession {
+        width: u16,
+        height: u16,
+    },
+    /// Optional RFC 9221 QUIC Datagram + Reed-Solomon FEC transport mode toggle.
+    SetTransportMode {
+        use_datagram_fec: bool,
+        #[serde(default)]
+        fec_overhead_pct: u8,
     },
     Ping {
         client_ts_us: u64,

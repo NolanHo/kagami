@@ -1,3 +1,8 @@
+// Copyright 2026 NolanHo
+// SPDX-License-Identifier: Apache-2.0
+
+//! XDG Desktop Portal ScreenCast + RemoteDesktop backend for live KDE Plasma streaming.
+
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
 use std::collections::HashMap;
@@ -112,7 +117,10 @@ impl PortalSession {
         .context("ScreenCast.SelectSources failed")?;
 
         // 4. Start (uses restore_token silently if previously approved; otherwise asks once on host)
-        info!(has_token = saved_token.is_some(), "Starting XDG Portal Live Desktop session");
+        info!(
+            has_token = saved_token.is_some(),
+            "Starting XDG Portal Live Desktop session"
+        );
         let req_tok = next_token("start");
         let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
         start_opts.insert("handle_token", Value::from(req_tok.as_str()));
@@ -124,7 +132,9 @@ impl PortalSession {
             Ok(())
         })
         .await
-        .context("Live Desktop portal Start cancelled or timed out (approve once on host screen)")?;
+        .context(
+            "Live Desktop portal Start cancelled or timed out (approve once on host screen)",
+        )?;
 
         // Persist restore_token so future connects skip the prompt
         if let Some(tok_val) = start_resp.get("restore_token") {
@@ -163,7 +173,10 @@ impl PortalSession {
                 }
             }
         }
-        info!(node_id = stream_node_id, width, height, "Live Desktop portal stream granted");
+        info!(
+            node_id = stream_node_id,
+            width, height, "Live Desktop portal stream granted"
+        );
 
         let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
         let zfd: zbus::zvariant::OwnedFd = sc_proxy
@@ -201,13 +214,14 @@ pub struct PortalInput {
 
 impl PortalInput {
     pub async fn inject(&self, ev: InputEvent, width: u32, height: u32) {
-        let proxy = match Proxy::new(&self.conn, PORTAL_DEST, PORTAL_PATH, IFACE_REMOTE_DESKTOP).await {
-            Ok(p) => p,
-            Err(e) => {
-                warn!(error = %e, "failed to get RemoteDesktop proxy");
-                return;
-            }
-        };
+        let proxy =
+            match Proxy::new(&self.conn, PORTAL_DEST, PORTAL_PATH, IFACE_REMOTE_DESKTOP).await {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!(error = %e, "failed to get RemoteDesktop proxy");
+                    return;
+                }
+            };
         let empty: HashMap<&str, Value<'_>> = HashMap::new();
 
         let res: zbus::Result<()> = match ev {
@@ -314,7 +328,7 @@ where
     let mut stream = MessageStream::for_match_rule(rule, conn, Some(4)).await?;
     invoke.await?;
 
-    while let Some(msg) = stream.next().await {
+    if let Some(msg) = stream.next().await {
         let msg = msg?;
         let (code, results): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize()?;
         if code != 0 {

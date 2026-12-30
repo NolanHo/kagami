@@ -1,3 +1,8 @@
+// Copyright 2026 NolanHo
+// SPDX-License-Identifier: Apache-2.0
+
+//! Isolated per-session PipeWire virtual null-sink and 48 kHz Opus audio capture.
+
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use gstreamer as gst;
@@ -23,10 +28,7 @@ pub struct AudioSession {
 }
 
 impl AudioSession {
-    pub fn start(
-        session_tag: &str,
-        audio_tx: broadcast::Sender<AudioPacket>,
-    ) -> Result<Self> {
+    pub fn start(session_tag: &str, audio_tx: broadcast::Sender<AudioPacket>) -> Result<Self> {
         gst::init().context("initialize GStreamer for audio")?;
 
         let sink_name = format!("kagami_sink_{session_tag}");
@@ -122,9 +124,7 @@ impl Drop for AudioSession {
         self.running.store(false, Ordering::Relaxed);
         let _ = self.pipeline.set_state(gst::State::Null);
         if let Some(mid) = self.module_id.take() {
-            let _ = Command::new("pactl")
-                .args(["unload-module", &mid])
-                .output();
+            let _ = Command::new("pactl").args(["unload-module", &mid]).output();
             debug!(sink = %self.sink_name, module_id = %mid, "Unloaded virtual PipeWire audio sink");
         }
     }

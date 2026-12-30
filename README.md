@@ -1,24 +1,24 @@
 # Kagami (鏡)
 
-> A **headless, window-level, low-latency streaming engine** built for **visual novels, strategy games, and FPS/desktop apps** — featuring a **Rust** background daemon, a **native Swift** Apple client (macOS / iOS-ready), isolated **Opus** audio, and **Progressive Lossless Text Sharpening** over **IETF QUIC v1**.
+> A **headless, window-level, low-latency streaming engine** built for **visual novels, strategy games, FPS, and Linux desktop apps** — featuring a **Rust** background daemon (`host-rs`), a **native Swift** Apple client (`client-apple`, macOS / iOS-ready), isolated **Opus** audio, **64×64 Dirty-Tile Hybrid Lossless Coding**, **mini-GCC Adaptive Bitrate Control**, and **Reed-Solomon GF(2^8) FEC** over **IETF QUIC v1**.
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 ## Why Kagami?
 
 Existing streaming tools optimize for the wrong extremes:
-- **Remote desktop tools (RustDesk / VNC)** prioritize broad compatibility over frame pacing, causing stutter on Wi-Fi.
+- **Remote desktop tools (RustDesk / VNC)** prioritize compatibility over frame pacing, causing stutter on Wi-Fi.
 - **Game streaming suites (Sunshine / Moonlight)** hijack physical monitors, require logging into a desktop session, trap the cursor, and stream exclusively in **YUV 4:2:0**, leaving small UI text in strategy games (4X / SLG) and visual novels noticeably soft.
 
 **Kagami** flips the model:
-1. **Truly Headless Background Daemon (`kagami-host`)**: Runs silently in the background (`systemd --user` + linger) with **0% GPU usage when idle**. When you click a game in the client, Kagami spins up an isolated headless Wayland compositor (`labwc` + XWayland on your GPU render node) — **no desktop environment required, no physical monitor wakeup, no portal approval popups, no sound leaking from host speakers**.
-2. **Client-Driven Game Library**: Open `Kagami.app` on macOS, browse your auto-discovered games, pick resolution/codec (`HEVC` / `H.264`), and click **Launch** — or **Detach** to keep a game running in the background and resume seamlessly later.
-3. **Hardware Video + Progressive Lossless Text Sharpening**: During motion, encode on AMD/Intel **VA-API** (H.264 / HEVC) driven by compositor-level `zwlr_screencopy` damage notifications and decode natively in **Apple VideoToolbox + Metal**. When a frame settles (~180 ms), Kagami automatically sends a **pixel-perfect lossless PNG refinement frame** — eliminating 4:2:0 chroma blur on fine text while dropping idle bandwidth near zero.
-4. **Isolated Per-Session Opus Audio (`0x11`)**: Routes only the launched game into a private PipeWire virtual sink, encodes 48 kHz stereo 20 ms Opus (`inband-fec`), and decodes natively via Apple **AudioToolbox (`kAudioFormatOpus`)** with zero third-party C libraries.
-5. **Dual Input Modes (Visual Novel / Strategy + FPS)**:
-   - **Free Mouse (default)**: Non-capturing normalized absolute pointer — smoothly slide your cursor in and out of the macOS window to look up vocabulary or reply to messages.
-   - **FPS Pointer Lock (`⌘G`)**: Relative mouse delta forwarding (`0x05`) for 3D / FPS games (e.g., Left 4 Dead 2).
-6. **Decoupled C/S over IETF QUIC v1**: A single language-agnostic wire spec ([`protocol/SPEC.md`](protocol/SPEC.md)) connects `quinn` (Rust) and `Network.framework` (Apple Swift) with zero FFI glue — ready for **iOS / iPadOS / Android** clients.
+1. **Truly Headless Background Daemon (`kagami-host`)**: Runs silently via `systemd --user` + linger with **0% GPU usage when idle**. Launching a game spins up an isolated headless Wayland compositor (`labwc` + XWayland) on your GPU render node with **live dynamic output resize (`wlr-randr`)** and a **dedicated zero-contention Wayland input thread** — no physical monitor wakeup, no desktop session required, no host speaker leakage.
+2. **64×64 Dirty-Tile Hybrid Coding (v0.3)**: Consumes compositor `zwlr_screencopy` `Event::Damage` rectangles directly, hashes only dirty 64×64 tiles, and streams tight cropped lossless PNG patches (`rect_x, rect_y, rect_w, rect_h`) strictly for settled static UI/text regions while moving areas continue at 60 fps hardware VA-API video.
+3. **Delay-Gradient Adaptive Bitrate Control (`mini-GCC`, v0.3)**: Client estimates inter-arrival one-way delay gradient + frame gaps and sends periodic `NetworkFeedback`; host runs a WebRTC-style AIMD overuse detector and live-updates VA-API hardware encoder bitrate in `PLAYING` state without restarting the pipeline.
+4. **Systematic Reed-Solomon GF(2^8) FEC + RFC 9221 QUIC Datagrams (v0.3)**: Zero-dependency Cauchy-matrix `RS(k, m)` codec implemented identically in Rust (`host-rs/src/algo/fec.rs`) and Swift (`StreamCore/FecDecoder.swift`), complete with `0x20` datagram framing and a built-in Wi-Fi packet-loss benchmark (`kagami-host --bench-fec`).
+5. **Isolated Per-Session Opus Audio (`0x11`)**: Routes only the launched app into a private PipeWire null-sink, encodes 48 kHz stereo 20 ms Opus (`inband-fec`), and decodes natively via Apple **AudioToolbox (`kAudioFormatOpus`)**.
+6. **Dual Input Modes + Multi-Monitor Safe FPS Lock**:
+   - **Free Mouse (default)**: Non-capturing normalized absolute pointer with 250 Hz zero-initial-latency motion coalescing and reliable >=22 ms click hold timing for VGUI/Wine menus.
+   - **FPS Pointer Lock (`⌘G`)**: Relative mouse delta forwarding (`0x05`) with automatic host software cursor overlay (`SetCursorOverlay`) so in-game `Esc` pause menus still display a cursor seamlessly, plus native macOS **Full-Screen (`⌘F`)**.
 
 ---
 
@@ -26,69 +26,82 @@ Existing streaming tools optimize for the wrong extremes:
 
 ```text
 kagami/
+├── .editorconfig                  # Google Rust (4sp/100col) & Swift (2sp/100col) rules
+├── .github/workflows/ci.yml       # Automated Rust & Swift lint, format, build, and unit tests
+├── CONTRIBUTING.md                # Google style guide & Metal GPU visual testing workflow
 ├── protocol/
-│   └── SPEC.md              # Language-agnostic kagami/1 QUIC wire specification
-├── host-rs/                 # Rust headless streaming daemon (Linux)
+│   └── SPEC.md                    # Language-agnostic kagami/1 (v0.3) QUIC wire specification
+├── host-rs/                       # Rust headless streaming daemon (Linux, v0.3.0)
+│   ├── rustfmt.toml               # Google Rust formatting configuration
+│   ├── clippy.toml                # Strict clippy complexity thresholds
 │   └── src/
-│       ├── main.rs          # QUIC daemon, session manager, control/input/video/audio router
-│       ├── apps.rs          # App catalog (~/.config/kagami/apps.toml + ~/galgame auto-discovery)
-│       ├── headless.rs      # Headless labwc + pure-Rust zwlr_screencopy + virtual pointer/keyboard
-│       ├── pipeline.rs      # GStreamer VA-API H.264/HEVC encoder + PLI ForceKeyUnit
-│       ├── audio.rs         # Isolated PipeWire virtual sink + 48kHz Opus encoder
-│       ├── refiner.rs       # Stillness detector + fast Progressive Lossless PNG refiner
-│       ├── protocol.rs      # kagami/1 wire framing (control, input, video, audio)
-│       ├── cert.rs          # Persistent ECDSA P-256 TLS identity + SHA-256 fingerprint
-│       └── test_source.rs   # Built-in animated Visual Novel & Strategy Grid diagnostic scene
-└── client-apple/            # Pure SwiftPM Apple client (zero external dependencies)
-    ├── Sources/StreamCore/  # Platform-agnostic QUIC + VideoToolbox + AudioToolbox Opus core (macOS & iOS)
-    ├── Sources/KagamiMac/   # Native macOS SwiftUI Game Library + Metal player + FPS Pointer Lock
+│       ├── algo/
+│       │   ├── tile_hybrid.rs     # 64×64 dirty-tile hybrid lossless patch coder
+│       │   ├── gcc.rs             # Delay-gradient adaptive bitrate controller (mini-GCC)
+│       │   └── fec.rs             # Systematic GF(2^8) Cauchy Reed-Solomon FEC + benchmark
+│       ├── main.rs                # QUIC daemon, persistent video stream, RFC 9221 datagrams
+│       ├── apps.rs                # Auto-discovery (~/galgame, Steam Big Picture, L4D2, Desktop)
+│       ├── headless.rs            # Headless labwc + Event::Damage + dedicated Wayland input thread
+│       ├── pipeline.rs            # Zero-CPU-swap RGBx -> GStreamer VA-API live-bitrate pipeline
+│       ├── audio.rs               # Isolated PipeWire virtual sink + 48 kHz Opus encoder
+│       ├── portal.rs              # Live KDE Plasma XDG Portal backend (restore_token)
+│       ├── protocol.rs            # kagami/1 wire framing (control, input, video, audio)
+│       ├── cert.rs                # Persistent ECDSA P-256 TLS identity + SHA-256 fingerprint
+│       └── test_source.rs         # Built-in Visual Novel & Strategy Grid diagnostic generator
+└── client-apple/                  # Pure SwiftPM Apple client (zero external dependencies)
+    ├── .swift-format              # Google Swift Style Guide (2-space indent, 100 columns)
+    ├── Sources/StreamCore/        # Platform-agnostic QUIC + VideoToolbox + AudioToolbox + RS-FEC
+    ├── Sources/KagamiMac/         # Modular macOS SwiftUI console, Metal player & SmokeVerifier
+    ├── Tests/StreamCoreTests/     # XCTest unit suite (wire headers, keycodes, GF(2^8) RS-FEC)
     └── scripts/bundle-mac-app.sh  # Builds & installs /Applications/Kagami.app with custom icon
 ```
 
 ---
 
-## Quick Start (v0.2)
+## Quick Start (v0.3)
 
-### 1. Build & Run Host Daemon (`host-rs` on Linux)
+### 1. Build, Test & Run Host Daemon (`host-rs` on Linux)
 
 Requirements: Rust toolchain, `labwc`, `wlr-randr`, `xkbcli`, `pipewire-pulse` (`pactl`), GStreamer (`gst-plugins-base`, `gst-plugins-good`, `gst-plugins-bad`, `gst-plugin-va`).
 
 ```bash
 cd host-rs
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 cargo build --release
+./target/release/kagami-host --bench-fec
 ./target/release/kagami-host --bind 0.0.0.0:48910 --codec hevc
 ```
 
-Add custom games in `~/.config/kagami/apps.toml` (games under `~/galgame/*/launch.sh` are discovered automatically).
-
-### 2. Build & Install Native macOS App (`client-apple` on macOS)
+### 2. Build, Test & Install Native macOS App (`client-apple` on macOS)
 
 Requirements: macOS 14+ with Swift 6+ Command Line Tools (no full Xcode required).
 
 ```bash
 cd client-apple
+swift test
 ./scripts/bundle-mac-app.sh /Applications/Kagami.app
 open /Applications/Kagami.app
 ```
 
-Shortcuts inside the streaming window:
-- **`⌘H`** — Toggle live algorithm telemetry HUD
-- **`⌘L`** — Toggle Progressive Lossless Text Sharpening live
-- **`⌘G`** — Toggle FPS Relative Pointer Lock (for 3D / FPS games)
-- **`⌘B`** — Detach back to Game Library (keeps remote game running in background)
-- **`⇧⌘D`** — Stop remote game and return to Library
+Shortcuts inside the game window:
+- **`⌘I`** — Toggle live telemetry HUD (FPS, Mbps, mini-GCC target, RTT, Decode ms)
+- **`⌘F`** — Toggle native macOS Full-Screen mode
+- **`⌘G`** — Toggle FPS Relative Pointer Lock (auto-enables host cursor overlay for `Esc` menus)
+- **`⌘L`** — Toggle 64×64 Hybrid Lossless Text Sharpening live
+- **`⇧⌘D`** — Stop remote session cleanly
 
 ---
 
 ## Algorithm Research Roadmap
 
 - [x] **v0.1 (MVP)**: Decoupled `kagami/1` QUIC protocol, AMD VA-API H.264/HEVC hardware encode, Progressive Lossless PNG refinement, native Swift `StreamCore` (`NWProtocolQUIC` + `VideoToolbox` + `Metal`), live telemetry HUD.
-- [x] **v0.2 (Headless Daemon & Audio)**: Background daemon with remote App Library launch/stop/detach, zero-monitor headless Wayland (`labwc` + pure-Rust `zwlr_screencopy` damage capture + `zwlr_virtual_pointer` / `zwp_virtual_keyboard`), isolated PipeWire → 48 kHz Opus audio (`0x11`) with native Apple `AudioToolbox` decoding, FPS Relative Mouse (`0x05` / `⌘G`), `/Applications/Kagami.app` installer.
-- [ ] **v0.3 (Embedded Compositor & Streaming Algorithms)**:
-  - Embedded Rust `smithay` headless Wayland compositor (direct `wl_surface.damage_buffer` + dynamic resize)
-  - Optional QUIC Datagram transport with **Reed-Solomon FEC** + NACK benchmark mode for lossy Wi-Fi
-  - Delay-gradient adaptive bitrate controller (**mini-GCC**)
-  - 64×64 dirty-tile hybrid coding (lossy video for motion + lossless patch for static UI)
+- [x] **v0.2 (Headless Daemon & Audio)**: Background daemon with remote App Library launch/stop/detach, zero-monitor headless Wayland (`labwc` + `zwlr_screencopy` + virtual pointer/keyboard), isolated PipeWire → 48 kHz Opus audio (`0x11`) with native Apple `AudioToolbox` decoding, FPS Relative Mouse (`0x05` / `⌘G`), `/Applications/Kagami.app` installer.
+- [x] **v0.3 (Compositor Damage, Dynamic Resize & Streaming Algorithms)**:
+  - Direct compositor `zwlr_screencopy` `Event::Damage` ingestion, dedicated zero-contention Wayland input thread, zero-CPU-swap `RGBx → vapostproc`, and live `ResizeSession` via `wlr-randr` (keeping `labwc` as the rock-solid XWayland/Vulkan production compositor backend)
+  - Optional RFC 9221 QUIC Datagram transport with systematic **Cauchy Reed-Solomon GF(2^8) FEC** (`0x20`) + `--bench-fec` Wi-Fi packet-loss benchmark (both Rust & Swift)
+  - Live delay-gradient adaptive bitrate controller (**mini-GCC**) updating VA-API encoder bitrate in `PLAYING` state
+  - **64×64 dirty-tile hybrid coding** (live hardware video for motion + cropped lossless PNG patch compositing for static UI/text)
+  - Full Google Rust & Swift style compliance (`rustfmt`, `clippy -D warnings`, `swift format`, CI, unit tests, and `--verify-gui` Metal GPU pixel readback verifier)
 - [ ] **v0.4 (Mobile)**: iOS / iPadOS app wrapping `StreamCore` with touch & controller input.
 
 ---

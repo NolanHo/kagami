@@ -1,549 +1,569 @@
+// Copyright 2026 NolanHo
+// SPDX-License-Identifier: Apache-2.0
+
 import AppKit
+import CoreVideo
 import Metal
 import MetalKit
-import CoreVideo
-import SwiftUI
 import StreamCore
+import SwiftUI
 
 private let metalShaderSource = """
-#include <metal_stdlib>
-using namespace metal;
+  #include <metal_stdlib>
+  using namespace metal;
 
-struct VertexOut {
-    float4 position [[position]];
-    float2 texCoord;
-};
+  struct VertexOut {
+      float4 position [[position]];
+      float2 texCoord;
+  };
 
-struct Uniforms {
-    float2 scale;
-};
+  struct Uniforms {
+      float2 scale;
+  };
 
-vertex VertexOut kagamiVertex(uint vid [[vertex_id]], constant Uniforms &u [[buffer(0)]]) {
-    const float2 pos[4] = {
-        float2(-1.0, -1.0),
-        float2( 1.0, -1.0),
-        float2(-1.0,  1.0),
-        float2( 1.0,  1.0),
-    };
-    const float2 uv[4] = {
-        float2(0.0, 1.0),
-        float2(1.0, 1.0),
-        float2(0.0, 0.0),
-        float2(1.0, 0.0),
-    };
-    VertexOut out;
-    out.position = float4(pos[vid] * u.scale, 0.0, 1.0);
-    out.texCoord = uv[vid];
-    return out;
-}
+  vertex VertexOut kagamiVertex(uint vid [[vertex_id]], constant Uniforms &u [[buffer(0)]]) {
+      const float2 pos[4] = {
+          float2(-1.0, -1.0),
+          float2( 1.0, -1.0),
+          float2(-1.0,  1.0),
+          float2( 1.0,  1.0),
+      };
+      const float2 uv[4] = {
+          float2(0.0, 1.0),
+          float2(1.0, 1.0),
+          float2(0.0, 0.0),
+          float2(1.0, 0.0),
+      };
+      VertexOut out;
+      out.position = float4(pos[vid] * u.scale, 0.0, 1.0);
+      out.texCoord = uv[vid];
+      return out;
+  }
 
-fragment float4 kagamiFragment(VertexOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
-    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    return float4(tex.sample(s, in.texCoord).rgb, 1.0);
-}
-"""
+  fragment float4 kagamiFragment(VertexOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
+      constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+      return float4(tex.sample(s, in.texCoord).rgb, 1.0);
+  }
+  """
 
 private struct Uniforms {
-    var scale: SIMD2<Float>
+  var scale: SIMD2<Float>
 }
 
 /// Zero-copy Metal video view supporting BOTH:
 /// - Non-capturing absolute pointer mode (default, ideal for Visual Novels & Strategy games)
 /// - Optional FPS relative pointer lock mode (⌘G, ideal for 3D FPS games like Left 4 Dead 2)
 public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
-    private var commandQueue: MTLCommandQueue?
-    private var pipelineState: MTLRenderPipelineState?
-    private var textureCache: CVMetalTextureCache?
+  private var commandQueue: MTLCommandQueue?
+  private var pipelineState: MTLRenderPipelineState?
+  private var textureCache: CVMetalTextureCache?
 
-    private let frameLock = NSLock()
-    private var latestPixelBuffer: CVPixelBuffer?
-    private var videoWidth: CGFloat = 1280
-    private var videoHeight: CGFloat = 720
-    private var lastModifierFlags: NSEvent.ModifierFlags = []
-    private var cursorHiddenForLock = false
+  private let frameLock = NSLock()
+  private var latestPixelBuffer: CVPixelBuffer?
+  private var videoWidth: CGFloat = 1280
+  private var videoHeight: CGFloat = 720
+  private var lastModifierFlags: NSEvent.ModifierFlags = []
+  private var cursorHiddenForLock = false
 
-    public private(set) var diagUpdateCount: Int = 0
-    public private(set) var diagDrawCount: Int = 0
-    public private(set) var diagDrawableNilCount: Int = 0
-    public private(set) var diagTexOkCount: Int = 0
-    public private(set) var diagLastTexStatus: CVReturn = 0
-    public var diagReadbackEnabled: Bool = false {
-        didSet { self.framebufferOnly = !diagReadbackEnabled }
+  public private(set) var diagUpdateCount: Int = 0
+  public private(set) var diagDrawCount: Int = 0
+  public private(set) var diagDrawableNilCount: Int = 0
+  public private(set) var diagTexOkCount: Int = 0
+  public private(set) var diagLastTexStatus: CVReturn = 0
+  public var diagReadbackEnabled: Bool = false {
+    didSet { self.framebufferOnly = !diagReadbackEnabled }
+  }
+  public private(set) var diagLastRenderedNonBlackPct: Double = 0
+  public private(set) var diagLastRenderedLuma: Double = 0
+  public var diagDumpRenderedPngPath: String?
+  public static weak var activeViewForDiag: KagamiMetalNSView?
+
+  public var fpsPointerLock: Bool = false {
+    didSet {
+      guard fpsPointerLock != oldValue else { return }
+      applyPointerLock(fpsPointerLock)
     }
-    public private(set) var diagLastRenderedNonBlackPct: Double = 0
-    public private(set) var diagLastRenderedLuma: Double = 0
-    public var diagDumpRenderedPngPath: String?
-    public static weak var activeViewForDiag: KagamiMetalNSView?
+  }
 
-    public var fpsPointerLock: Bool = false {
-        didSet {
-            guard fpsPointerLock != oldValue else { return }
-            applyPointerLock(fpsPointerLock)
-        }
+  public var onInput: ((InputPacket) -> Void)?
+  public var onToggleHud: (() -> Void)?
+  public var onToggleLossless: (() -> Void)?
+  public var onTogglePointerLock: (() -> Void)?
+  public var onToggleFullScreen: (() -> Void)?
+
+  public init() {
+    let dev = MTLCreateSystemDefaultDevice()
+    super.init(frame: .zero, device: dev)
+    self.colorPixelFormat = .bgra8Unorm
+    self.clearColor = MTLClearColor(red: 0.05, green: 0.05, blue: 0.08, alpha: 1.0)
+    self.framebufferOnly = true
+    self.isPaused = true
+    self.enableSetNeedsDisplay = true
+    self.delegate = self
+
+    if let dev {
+      self.commandQueue = dev.makeCommandQueue()
+      CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &textureCache)
+      setupPipeline(device: dev)
     }
-
-    public var onInput: ((InputPacket) -> Void)?
-    public var onToggleHud: (() -> Void)?
-    public var onToggleLossless: (() -> Void)?
-    public var onTogglePointerLock: (() -> Void)?
-    public var onToggleFullScreen: (() -> Void)?
-
-    public init() {
-        let dev = MTLCreateSystemDefaultDevice()
-        super.init(frame: .zero, device: dev)
-        self.colorPixelFormat = .bgra8Unorm
-        self.clearColor = MTLClearColor(red: 0.05, green: 0.05, blue: 0.08, alpha: 1.0)
-        self.framebufferOnly = true
-        self.isPaused = true
-        self.enableSetNeedsDisplay = true
-        self.delegate = self
-
-        if let dev {
-            self.commandQueue = dev.makeCommandQueue()
-            CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &textureCache)
-            setupPipeline(device: dev)
-        }
-        // Double-buffering instead of triple-buffering cuts 1 full frame (~16.6ms) of Mac display lag
-        if let metalLayer = self.layer as? CAMetalLayer {
-            metalLayer.maximumDrawableCount = 2
-        }
-        Self.activeViewForDiag = self
+    // Double-buffering instead of triple-buffering cuts 1 full frame (~16.6ms) of Mac display lag
+    if let metalLayer = self.layer as? CAMetalLayer {
+      metalLayer.maximumDrawableCount = 2
     }
+    Self.activeViewForDiag = self
+  }
 
-    deinit {
-        if cursorHiddenForLock {
-            CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
-            NSCursor.unhide()
-        }
+  deinit {
+    if cursorHiddenForLock {
+      CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+      NSCursor.unhide()
     }
+  }
 
-    @available(*, unavailable)
-    required init(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
+  @available(*, unavailable)
+  required init(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  private func applyPointerLock(_ locked: Bool) {
+    if locked {
+      // Center cursor inside THIS window using Primary Screen height for Cocoa -> Quartz Y flip!
+      // (Using `win.screen.frame.maxY` on a secondary/external monitor warps to the wrong display
+      // so the next click hits another app and immediately kicks the user out of the game!)
+      if let win = self.window, let primaryH = NSScreen.screens.first?.frame.height {
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+        win.acceptsMouseMovedEvents = true
+        win.makeFirstResponder(self)
+        let winRect = win.convertToScreen(self.convert(self.bounds, to: nil))
+        let centerCocoa = CGPoint(x: winRect.midX, y: winRect.midY)
+        let cgPoint = CGPoint(x: centerCocoa.x, y: primaryH - centerCocoa.y)
+        CGWarpMouseCursorPosition(cgPoint)
+      }
+      CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+      if !cursorHiddenForLock {
+        NSCursor.hide()
+        cursorHiddenForLock = true
+      }
+    } else {
+      CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+      if cursorHiddenForLock {
+        NSCursor.unhide()
+        cursorHiddenForLock = false
+      }
     }
+  }
 
-    private func applyPointerLock(_ locked: Bool) {
-        if locked {
-            // Center cursor inside THIS window using Primary Screen height for Cocoa -> Quartz Y flip!
-            // (Using `win.screen.frame.maxY` on a secondary/external monitor warps to the wrong display
-            // so the next click hits another app and immediately kicks the user out of the game!)
-            if let win = self.window, let primaryH = NSScreen.screens.first?.frame.height {
-                NSApp.activate(ignoringOtherApps: true)
-                win.makeKeyAndOrderFront(nil)
-                win.acceptsMouseMovedEvents = true
-                win.makeFirstResponder(self)
-                let winRect = win.convertToScreen(self.convert(self.bounds, to: nil))
-                let centerCocoa = CGPoint(x: winRect.midX, y: winRect.midY)
-                let cgPoint = CGPoint(x: centerCocoa.x, y: primaryH - centerCocoa.y)
-                CGWarpMouseCursorPosition(cgPoint)
-            }
-            CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
-            if !cursorHiddenForLock {
-                NSCursor.hide()
-                cursorHiddenForLock = true
-            }
-        } else {
-            CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
-            if cursorHiddenForLock {
-                NSCursor.unhide()
-                cursorHiddenForLock = false
-            }
-        }
+  private func setupPipeline(device: MTLDevice) {
+    do {
+      let library = try device.makeLibrary(source: metalShaderSource, options: nil)
+      let desc = MTLRenderPipelineDescriptor()
+      desc.vertexFunction = library.makeFunction(name: "kagamiVertex")
+      desc.fragmentFunction = library.makeFunction(name: "kagamiFragment")
+      desc.colorAttachments[0].pixelFormat = self.colorPixelFormat
+      self.pipelineState = try device.makeRenderPipelineState(descriptor: desc)
+    } catch {
+      NSLog("Kagami Metal pipeline setup failed: \(error)")
     }
+  }
 
-    private func setupPipeline(device: MTLDevice) {
-        do {
-            let library = try device.makeLibrary(source: metalShaderSource, options: nil)
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = library.makeFunction(name: "kagamiVertex")
-            desc.fragmentFunction = library.makeFunction(name: "kagamiFragment")
-            desc.colorAttachments[0].pixelFormat = self.colorPixelFormat
-            self.pipelineState = try device.makeRenderPipelineState(descriptor: desc)
-        } catch {
-            NSLog("Kagami Metal pipeline setup failed: \(error)")
-        }
+  public var hasPixelBuffer: Bool {
+    frameLock.lock()
+    defer { frameLock.unlock() }
+    return latestPixelBuffer != nil
+  }
+
+  public func clearPixelBuffer() {
+    frameLock.lock()
+    latestPixelBuffer = nil
+    frameLock.unlock()
+
+    DispatchQueue.main.async { [weak self] in
+      self?.needsDisplay = true
     }
+  }
 
-    public var hasPixelBuffer: Bool {
-        frameLock.lock()
-        defer { frameLock.unlock() }
-        return latestPixelBuffer != nil
+  public func forceRedraw() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.needsDisplay = true
+      if self.bounds.width > 0 && self.bounds.height > 0 {
+        self.draw()
+      }
     }
+  }
 
-    public func clearPixelBuffer() {
-        frameLock.lock()
-        latestPixelBuffer = nil
-        frameLock.unlock()
+  public func updatePixelBuffer(_ pb: CVPixelBuffer) {
+    frameLock.lock()
+    latestPixelBuffer = pb
+    videoWidth = CGFloat(CVPixelBufferGetWidth(pb))
+    videoHeight = CGFloat(CVPixelBufferGetHeight(pb))
+    diagUpdateCount += 1
+    frameLock.unlock()
 
-        DispatchQueue.main.async { [weak self] in
-            self?.needsDisplay = true
-        }
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.needsDisplay = true
     }
+  }
 
-    public func forceRedraw() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.needsDisplay = true
-            if self.bounds.width > 0 && self.bounds.height > 0 {
-                self.draw()
-            }
-        }
+  public override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if let win = window {
+      win.collectionBehavior.insert(.fullScreenPrimary)
+      win.acceptsMouseMovedEvents = true
+      win.makeFirstResponder(self)
+      needsDisplay = true
     }
+  }
 
-    public func updatePixelBuffer(_ pb: CVPixelBuffer) {
-        frameLock.lock()
-        latestPixelBuffer = pb
-        videoWidth = CGFloat(CVPixelBufferGetWidth(pb))
-        videoHeight = CGFloat(CVPixelBufferGetHeight(pb))
-        diagUpdateCount += 1
-        frameLock.unlock()
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.needsDisplay = true
-        }
+  public override func layout() {
+    super.layout()
+    if hasPixelBuffer {
+      needsDisplay = true
     }
+  }
 
-    public override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if let win = window {
-            win.collectionBehavior.insert(.fullScreenPrimary)
-            win.acceptsMouseMovedEvents = true
-            win.makeFirstResponder(self)
-            needsDisplay = true
-        }
+  // MARK: - MTKViewDelegate
+
+  public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+    if hasPixelBuffer {
+      needsDisplay = true
     }
+  }
 
-    public override func layout() {
-        super.layout()
-        if hasPixelBuffer {
-            needsDisplay = true
-        }
-    }
-
-    // MARK: - MTKViewDelegate
-
-    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-        if hasPixelBuffer {
-            needsDisplay = true
-        }
-    }
-
-    public func draw(in view: MTKView) {
-        diagDrawCount += 1
-        guard let drawable = view.currentDrawable,
-              let rpd = view.currentRenderPassDescriptor,
-              let cmdBuf = commandQueue?.makeCommandBuffer(),
-              let pipelineState else {
-            diagDrawableNilCount += 1
-            return
-        }
-
-        frameLock.lock()
-        let pb = latestPixelBuffer
-        let vw = videoWidth
-        let vh = videoHeight
-        frameLock.unlock()
-
-        guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else { return }
-
-        if let pb, let cache = textureCache {
-            let width = CVPixelBufferGetWidth(pb)
-            let height = CVPixelBufferGetHeight(pb)
-            var cvTex: CVMetalTexture?
-            let st = CVMetalTextureCacheCreateTextureFromImage(
-                kCFAllocatorDefault,
-                cache,
-                pb,
-                nil,
-                .bgra8Unorm,
-                width,
-                height,
-                0,
-                &cvTex
-            )
-            diagLastTexStatus = st
-            if st == kCVReturnSuccess, let cvTex, let metalTex = CVMetalTextureGetTexture(cvTex) {
-                diagTexOkCount += 1
-                let viewW = max(Float(view.drawableSize.width), 1)
-                let viewH = max(Float(view.drawableSize.height), 1)
-                let videoAspect = Float(vw / max(vh, 1))
-                let viewAspect = viewW / viewH
-                var scale = SIMD2<Float>(1, 1)
-                if viewAspect > videoAspect {
-                    scale.x = videoAspect / viewAspect
-                } else {
-                    scale.y = viewAspect / videoAspect
-                }
-                var uniforms = Uniforms(scale: scale)
-
-                encoder.setRenderPipelineState(pipelineState)
-                encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
-                encoder.setFragmentTexture(metalTex, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            }
-        }
-
-        encoder.endEncoding()
-        cmdBuf.present(drawable)
-        cmdBuf.commit()
-
-        if diagDrawCount == 1 {
-            KagamiDiagLog.write("FirstMetalDraw texOk=\(diagTexOkCount) texSt=\(diagLastTexStatus) bounds=\(Int(bounds.width))x\(Int(bounds.height)) drw=\(Int(drawableSize.width))x\(Int(drawableSize.height))")
-        }
-
-        if diagReadbackEnabled && diagTexOkCount > 0 && (diagDrawCount <= 3 || diagDrawCount % 15 == 0) {
-            cmdBuf.waitUntilCompleted()
-            let tex = drawable.texture
-            let tw = tex.width
-            let th = tex.height
-            if tw > 0 && th > 0 {
-                let bpr = tw * 4
-                var buf = [UInt8](repeating: 0, count: bpr * th)
-                tex.getBytes(&buf, bytesPerRow: bpr, from: MTLRegionMake2D(0, 0, tw, th), mipmapLevel: 0)
-                var sampled = 0
-                var nonBlack = 0
-                var lumaSum: Double = 0
-                var y = 0
-                while y < th {
-                    let rowOff = y * bpr
-                    var x = 0
-                    while x < tw {
-                        let off = rowOff + x * 4
-                        let b = buf[off], g = buf[off + 1], r = buf[off + 2]
-                        if max(r, max(g, b)) > 14 { nonBlack += 1 }
-                        lumaSum += 0.299 * Double(r) + 0.587 * Double(g) + 0.114 * Double(b)
-                        sampled += 1
-                        x += 16
-                    }
-                    y += 16
-                }
-                if sampled > 0 {
-                    diagLastRenderedNonBlackPct = Double(nonBlack) * 100.0 / Double(sampled)
-                    diagLastRenderedLuma = lumaSum / Double(sampled)
-                }
-                if let dumpPath = diagDumpRenderedPngPath, diagLastRenderedNonBlackPct >= 1.0 {
-                    let data = Data(buf)
-                    if let prov = CGDataProvider(data: data as CFData),
-                       let cg = CGImage(
-                           width: tw,
-                           height: th,
-                           bitsPerComponent: 8,
-                           bitsPerPixel: 32,
-                           bytesPerRow: bpr,
-                           space: CGColorSpaceCreateDeviceRGB(),
-                           bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue),
-                           provider: prov,
-                           decode: nil,
-                           shouldInterpolate: false,
-                           intent: .defaultIntent
-                       ) {
-                        let rep = NSBitmapImageRep(cgImage: cg)
-                        if let png = rep.representation(using: .png, properties: [:]) {
-                            try? png.write(to: URL(fileURLWithPath: dumpPath))
-                        }
-                    }
-                }
-            }
-        }
-
-        if let cache = textureCache {
-            CVMetalTextureCacheFlush(cache, 0)
-        }
+  public func draw(in view: MTKView) {
+    diagDrawCount += 1
+    guard let drawable = view.currentDrawable,
+      let rpd = view.currentRenderPassDescriptor,
+      let cmdBuf = commandQueue?.makeCommandBuffer(),
+      let pipelineState
+    else {
+      diagDrawableNilCount += 1
+      return
     }
 
-    // MARK: - Pointer & Keyboard Input
+    frameLock.lock()
+    let pb = latestPixelBuffer
+    let vw = videoWidth
+    let vh = videoHeight
+    frameLock.unlock()
 
-    public override var acceptsFirstResponder: Bool { true }
-    public override var mouseDownCanMoveWindow: Bool { false }
-    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else { return }
 
-    public override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        for area in trackingAreas {
-            removeTrackingArea(area)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect, .enabledDuringMouseDrag],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-    }
-
-    private func normalizedPoint(for event: NSEvent) -> (Float, Float)? {
-        let pt = convert(event.locationInWindow, from: nil)
-        let bw = max(bounds.width, 1)
-        let bh = max(bounds.height, 1)
-
-        frameLock.lock()
-        let vw = max(videoWidth, 1)
-        let vh = max(videoHeight, 1)
-        frameLock.unlock()
-
-        let videoAspect = vw / vh
-        let viewAspect = bw / bh
-        let contentRect: CGRect
+    if let pb, let cache = textureCache {
+      let width = CVPixelBufferGetWidth(pb)
+      let height = CVPixelBufferGetHeight(pb)
+      var cvTex: CVMetalTexture?
+      let st = CVMetalTextureCacheCreateTextureFromImage(
+        kCFAllocatorDefault,
+        cache,
+        pb,
+        nil,
+        .bgra8Unorm,
+        width,
+        height,
+        0,
+        &cvTex
+      )
+      diagLastTexStatus = st
+      if st == kCVReturnSuccess, let cvTex, let metalTex = CVMetalTextureGetTexture(cvTex) {
+        diagTexOkCount += 1
+        let viewW = max(Float(view.drawableSize.width), 1)
+        let viewH = max(Float(view.drawableSize.height), 1)
+        let videoAspect = Float(vw / max(vh, 1))
+        let viewAspect = viewW / viewH
+        var scale = SIMD2<Float>(1, 1)
         if viewAspect > videoAspect {
-            let drawW = bh * videoAspect
-            contentRect = CGRect(x: (bw - drawW) * 0.5, y: 0, width: drawW, height: bh)
+          scale.x = videoAspect / viewAspect
         } else {
-            let drawH = bw / videoAspect
-            contentRect = CGRect(x: 0, y: (bh - drawH) * 0.5, width: bw, height: drawH)
+          scale.y = viewAspect / videoAspect
         }
+        var uniforms = Uniforms(scale: scale)
 
-        guard contentRect.width > 0, contentRect.height > 0 else { return nil }
-        let nx = Float((pt.x - contentRect.minX) / contentRect.width)
-        let ny = Float(1.0 - (pt.y - contentRect.minY) / contentRect.height)
-        guard nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1 else { return nil }
-        return (nx, ny)
+        encoder.setRenderPipelineState(pipelineState)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
+        encoder.setFragmentTexture(metalTex, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+      }
     }
 
-    private func sendPointerMotion(_ event: NSEvent) {
-        if fpsPointerLock {
-            let dx = Float(event.deltaX)
-            let dy = Float(event.deltaY)
-            if dx != 0 || dy != 0 {
-                onInput?(.mouseMoveRelative(dx: dx, dy: dy))
+    encoder.endEncoding()
+    cmdBuf.present(drawable)
+    cmdBuf.commit()
+
+    if diagDrawCount == 1 {
+      KagamiDiagLog.write(
+        "FirstMetalDraw texOk=\(diagTexOkCount) texSt=\(diagLastTexStatus) bounds=\(Int(bounds.width))x\(Int(bounds.height)) drw=\(Int(drawableSize.width))x\(Int(drawableSize.height))"
+      )
+    }
+
+    if diagReadbackEnabled && diagTexOkCount > 0 && (diagDrawCount <= 3 || diagDrawCount % 15 == 0)
+    {
+      cmdBuf.waitUntilCompleted()
+      let tex = drawable.texture
+      let tw = tex.width
+      let th = tex.height
+      if tw > 0 && th > 0 {
+        let bpr = tw * 4
+        var buf = [UInt8](repeating: 0, count: bpr * th)
+        tex.getBytes(&buf, bytesPerRow: bpr, from: MTLRegionMake2D(0, 0, tw, th), mipmapLevel: 0)
+        var sampled = 0
+        var nonBlack = 0
+        var lumaSum: Double = 0
+        var y = 0
+        while y < th {
+          let rowOff = y * bpr
+          var x = 0
+          while x < tw {
+            let off = rowOff + x * 4
+            let b = buf[off]
+            let g = buf[off + 1]
+            let r = buf[off + 2]
+            if max(r, max(g, b)) > 14 { nonBlack += 1 }
+            lumaSum += 0.299 * Double(r) + 0.587 * Double(g) + 0.114 * Double(b)
+            sampled += 1
+            x += 16
+          }
+          y += 16
+        }
+        if sampled > 0 {
+          diagLastRenderedNonBlackPct = Double(nonBlack) * 100.0 / Double(sampled)
+          diagLastRenderedLuma = lumaSum / Double(sampled)
+        }
+        if let dumpPath = diagDumpRenderedPngPath, diagLastRenderedNonBlackPct >= 1.0 {
+          let data = Data(buf)
+          if let prov = CGDataProvider(data: data as CFData),
+            let cg = CGImage(
+              width: tw,
+              height: th,
+              bitsPerComponent: 8,
+              bitsPerPixel: 32,
+              bytesPerRow: bpr,
+              space: CGColorSpaceCreateDeviceRGB(),
+              bitmapInfo: CGBitmapInfo(
+                rawValue: CGBitmapInfo.byteOrder32Little.rawValue
+                  | CGImageAlphaInfo.noneSkipFirst.rawValue),
+              provider: prov,
+              decode: nil,
+              shouldInterpolate: false,
+              intent: .defaultIntent
+            )
+          {
+            let rep = NSBitmapImageRep(cgImage: cg)
+            if let png = rep.representation(using: .png, properties: [:]) {
+              try? png.write(to: URL(fileURLWithPath: dumpPath))
             }
-        } else if let (x, y) = normalizedPoint(for: event) {
-            onInput?(.mouseMove(xNorm: x, yNorm: y))
+          }
         }
+      }
     }
 
-    private func sendButton(_ button: UInt8, pressed: Bool, event: NSEvent) {
-        if fpsPointerLock {
-            onInput?(.mouseButton(button: button, pressed: pressed, xNorm: -1, yNorm: -1))
-        } else if let (x, y) = normalizedPoint(for: event) {
-            onInput?(.mouseButton(button: button, pressed: pressed, xNorm: x, yNorm: y))
-        } else if !pressed {
-            // Never drop mouseUp if the user released slightly outside the letterboxed rect
-            onInput?(.mouseButton(button: button, pressed: false, xNorm: -1, yNorm: -1))
-        }
+    if let cache = textureCache {
+      CVMetalTextureCacheFlush(cache, 0)
+    }
+  }
+
+  // MARK: - Pointer & Keyboard Input
+
+  public override var acceptsFirstResponder: Bool { true }
+  public override var mouseDownCanMoveWindow: Bool { false }
+  public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+  public override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    for area in trackingAreas {
+      removeTrackingArea(area)
+    }
+    let area = NSTrackingArea(
+      rect: bounds,
+      options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect, .enabledDuringMouseDrag],
+      owner: self,
+      userInfo: nil
+    )
+    addTrackingArea(area)
+  }
+
+  private func normalizedPoint(for event: NSEvent) -> (Float, Float)? {
+    let pt = convert(event.locationInWindow, from: nil)
+    let bw = max(bounds.width, 1)
+    let bh = max(bounds.height, 1)
+
+    frameLock.lock()
+    let vw = max(videoWidth, 1)
+    let vh = max(videoHeight, 1)
+    frameLock.unlock()
+
+    let videoAspect = vw / vh
+    let viewAspect = bw / bh
+    let contentRect: CGRect
+    if viewAspect > videoAspect {
+      let drawW = bh * videoAspect
+      contentRect = CGRect(x: (bw - drawW) * 0.5, y: 0, width: drawW, height: bh)
+    } else {
+      let drawH = bw / videoAspect
+      contentRect = CGRect(x: 0, y: (bh - drawH) * 0.5, width: bw, height: drawH)
     }
 
-    public override func mouseMoved(with event: NSEvent) { sendPointerMotion(event) }
-    public override func mouseDragged(with event: NSEvent) { sendPointerMotion(event) }
-    public override func rightMouseDragged(with event: NSEvent) { sendPointerMotion(event) }
-    public override func otherMouseDragged(with event: NSEvent) { sendPointerMotion(event) }
+    guard contentRect.width > 0, contentRect.height > 0 else { return nil }
+    let nx = Float((pt.x - contentRect.minX) / contentRect.width)
+    let ny = Float(1.0 - (pt.y - contentRect.minY) / contentRect.height)
+    guard nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1 else { return nil }
+    return (nx, ny)
+  }
 
-    public override func mouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
-        sendButton(1, pressed: true, event: event)
+  private func sendPointerMotion(_ event: NSEvent) {
+    if fpsPointerLock {
+      let dx = Float(event.deltaX)
+      let dy = Float(event.deltaY)
+      if dx != 0 || dy != 0 {
+        onInput?(.mouseMoveRelative(dx: dx, dy: dy))
+      }
+    } else if let (x, y) = normalizedPoint(for: event) {
+      onInput?(.mouseMove(xNorm: x, yNorm: y))
     }
-    public override func mouseUp(with event: NSEvent) { sendButton(1, pressed: false, event: event) }
-    public override func rightMouseDown(with event: NSEvent) { sendButton(2, pressed: true, event: event) }
-    public override func rightMouseUp(with event: NSEvent) { sendButton(2, pressed: false, event: event) }
-    public override func otherMouseDown(with event: NSEvent) { sendButton(3, pressed: true, event: event) }
-    public override func otherMouseUp(with event: NSEvent) { sendButton(3, pressed: false, event: event) }
+  }
 
-    public override func scrollWheel(with event: NSEvent) {
-        let dx = Float(-event.scrollingDeltaX)
-        let dy = Float(-event.scrollingDeltaY)
-        onInput?(.mouseScroll(dx: dx, dy: dy))
+  private func sendButton(_ button: UInt8, pressed: Bool, event: NSEvent) {
+    if fpsPointerLock {
+      onInput?(.mouseButton(button: button, pressed: pressed, xNorm: -1, yNorm: -1))
+    } else if let (x, y) = normalizedPoint(for: event) {
+      onInput?(.mouseButton(button: button, pressed: pressed, xNorm: x, yNorm: y))
+    } else if !pressed {
+      // Never drop mouseUp if the user released slightly outside the letterboxed rect
+      onInput?(.mouseButton(button: button, pressed: false, xNorm: -1, yNorm: -1))
     }
+  }
 
-    public override func keyDown(with event: NSEvent) {
-        if event.modifierFlags.contains(.command) {
-            switch event.charactersIgnoringModifiers?.lowercased() {
-            case "i":
-                onToggleHud?()
-                return
-            case "l":
-                onToggleLossless?()
-                return
-            case "g":
-                onTogglePointerLock?()
-                return
-            case "f":
-                onToggleFullScreen?()
-                return
-            default:
-                super.keyDown(with: event)
-                return
-            }
-        }
-        // Ignore macOS auto-repeat ticks so holding WASD in FPS games never stutters
-        if event.isARepeat { return }
-        if let code = KeycodeMap.macToEvdev(event.keyCode) {
-            onInput?(.keyEvent(evdevCode: code, pressed: true))
-        }
-    }
+  public override func mouseMoved(with event: NSEvent) { sendPointerMotion(event) }
+  public override func mouseDragged(with event: NSEvent) { sendPointerMotion(event) }
+  public override func rightMouseDragged(with event: NSEvent) { sendPointerMotion(event) }
+  public override func otherMouseDragged(with event: NSEvent) { sendPointerMotion(event) }
 
-    public override func keyUp(with event: NSEvent) {
-        if event.modifierFlags.contains(.command) { return }
-        if let code = KeycodeMap.macToEvdev(event.keyCode) {
-            onInput?(.keyEvent(evdevCode: code, pressed: false))
-        }
-    }
+  public override func mouseDown(with event: NSEvent) {
+    window?.makeFirstResponder(self)
+    sendButton(1, pressed: true, event: event)
+  }
+  public override func mouseUp(with event: NSEvent) { sendButton(1, pressed: false, event: event) }
+  public override func rightMouseDown(with event: NSEvent) {
+    sendButton(2, pressed: true, event: event)
+  }
+  public override func rightMouseUp(with event: NSEvent) {
+    sendButton(2, pressed: false, event: event)
+  }
+  public override func otherMouseDown(with event: NSEvent) {
+    sendButton(3, pressed: true, event: event)
+  }
+  public override func otherMouseUp(with event: NSEvent) {
+    sendButton(3, pressed: false, event: event)
+  }
 
-    public override func flagsChanged(with event: NSEvent) {
-        let mods: [(NSEvent.ModifierFlags, UInt16)] = [
-            (.shift, 42),
-            (.control, 29),
-            (.option, 56),
-        ]
-        for (flag, evdev) in mods {
-            let wasOn = lastModifierFlags.contains(flag)
-            let isOn = event.modifierFlags.contains(flag)
-            if wasOn != isOn {
-                onInput?(.keyEvent(evdevCode: evdev, pressed: isOn))
-            }
-        }
-        lastModifierFlags = event.modifierFlags
+  public override func scrollWheel(with event: NSEvent) {
+    let dx = Float(-event.scrollingDeltaX)
+    let dy = Float(-event.scrollingDeltaY)
+    onInput?(.mouseScroll(dx: dx, dy: dy))
+  }
+
+  public override func keyDown(with event: NSEvent) {
+    if event.modifierFlags.contains(.command) {
+      switch event.charactersIgnoringModifiers?.lowercased() {
+      case "i":
+        onToggleHud?()
+        return
+      case "l":
+        onToggleLossless?()
+        return
+      case "g":
+        onTogglePointerLock?()
+        return
+      case "f":
+        onToggleFullScreen?()
+        return
+      default:
+        super.keyDown(with: event)
+        return
+      }
     }
+    // Ignore macOS auto-repeat ticks so holding WASD in FPS games never stutters
+    if event.isARepeat { return }
+    if let code = KeycodeMap.macToEvdev(event.keyCode) {
+      onInput?(.keyEvent(evdevCode: code, pressed: true))
+    }
+  }
+
+  public override func keyUp(with event: NSEvent) {
+    if event.modifierFlags.contains(.command) { return }
+    if let code = KeycodeMap.macToEvdev(event.keyCode) {
+      onInput?(.keyEvent(evdevCode: code, pressed: false))
+    }
+  }
+
+  public override func flagsChanged(with event: NSEvent) {
+    let mods: [(NSEvent.ModifierFlags, UInt16)] = [
+      (.shift, 42),
+      (.control, 29),
+      (.option, 56),
+    ]
+    for (flag, evdev) in mods {
+      let wasOn = lastModifierFlags.contains(flag)
+      let isOn = event.modifierFlags.contains(flag)
+      if wasOn != isOn {
+        onInput?(.keyEvent(evdevCode: evdev, pressed: isOn))
+      }
+    }
+    lastModifierFlags = event.modifierFlags
+  }
 }
 
 public struct MetalVideoRepresentable: NSViewRepresentable {
-    @ObservedObject var session: KagamiSession
+  @ObservedObject var session: KagamiSession
 
-    private func bindView(_ view: KagamiMetalNSView) {
-        KagamiMetalNSView.activeViewForDiag = view
-        view.onInput = { [weak session] pkt in
-            session?.sendInput(pkt)
-        }
-        view.onToggleHud = { [weak session] in
-            DispatchQueue.main.async { session?.showHud.toggle() }
-        }
-        view.onToggleLossless = { [weak session] in
-            DispatchQueue.main.async { session?.toggleLosslessRefinement() }
-        }
-        view.onTogglePointerLock = { [weak session] in
-            DispatchQueue.main.async { session?.fpsPointerLock.toggle() }
-        }
-        view.onToggleFullScreen = { [weak view] in
-            DispatchQueue.main.async { view?.window?.toggleFullScreen(nil) }
-        }
-        session.onDecodedPixelBuffer = { [weak view] pb in
-            view?.updatePixelBuffer(pb)
-        }
-        if let existing = session.latestPixelBuffer {
-            view.updatePixelBuffer(existing)
-        }
+  private func bindView(_ view: KagamiMetalNSView) {
+    KagamiMetalNSView.activeViewForDiag = view
+    view.onInput = { [weak session] pkt in
+      session?.sendInput(pkt)
     }
+    view.onToggleHud = { [weak session] in
+      DispatchQueue.main.async { session?.showHud.toggle() }
+    }
+    view.onToggleLossless = { [weak session] in
+      DispatchQueue.main.async { session?.toggleLosslessRefinement() }
+    }
+    view.onTogglePointerLock = { [weak session] in
+      DispatchQueue.main.async { session?.fpsPointerLock.toggle() }
+    }
+    view.onToggleFullScreen = { [weak view] in
+      DispatchQueue.main.async { view?.window?.toggleFullScreen(nil) }
+    }
+    session.onDecodedPixelBuffer = { [weak view] pb in
+      view?.updatePixelBuffer(pb)
+    }
+    if let existing = session.latestPixelBuffer {
+      view.updatePixelBuffer(existing)
+    }
+  }
 
-    public func makeNSView(context: Context) -> KagamiMetalNSView {
-        let view = KagamiMetalNSView()
-        KagamiDiagLog.write("MetalVideoRepresentable.makeNSView")
-        bindView(view)
-        return view
-    }
+  public func makeNSView(context: Context) -> KagamiMetalNSView {
+    let view = KagamiMetalNSView()
+    KagamiDiagLog.write("MetalVideoRepresentable.makeNSView")
+    bindView(view)
+    return view
+  }
 
-    public func updateNSView(_ nsView: KagamiMetalNSView, context: Context) {
-        nsView.fpsPointerLock = session.fpsPointerLock
-        // Always ensure active view stays wired even if SwiftUI reuses/reopens the Window scene!
-        if KagamiMetalNSView.activeViewForDiag !== nsView {
-            KagamiDiagLog.write("MetalVideoRepresentable.rebindView")
-            bindView(nsView)
-        }
-        if let existing = session.latestPixelBuffer {
-            if !nsView.hasPixelBuffer {
-                nsView.updatePixelBuffer(existing)
-            }
-        } else if nsView.hasPixelBuffer {
-            // Clear stale frame from previous game so it never ghosts behind the next app's loading screen!
-            nsView.clearPixelBuffer()
-        }
+  public func updateNSView(_ nsView: KagamiMetalNSView, context: Context) {
+    nsView.fpsPointerLock = session.fpsPointerLock
+    // Always ensure active view stays wired even if SwiftUI reuses/reopens the Window scene!
+    if KagamiMetalNSView.activeViewForDiag !== nsView {
+      KagamiDiagLog.write("MetalVideoRepresentable.rebindView")
+      bindView(nsView)
     }
+    if let existing = session.latestPixelBuffer {
+      if !nsView.hasPixelBuffer {
+        nsView.updatePixelBuffer(existing)
+      }
+    } else if nsView.hasPixelBuffer {
+      // Clear stale frame from previous game so it never ghosts behind the next app's loading screen!
+      nsView.clearPixelBuffer()
+    }
+  }
 }
