@@ -22,10 +22,18 @@ public final class KagamiSession: ObservableObject {
     @Published public private(set) var telemetry = TelemetrySnapshot()
     @Published public private(set) var audioPacketsReceived: UInt64 = 0
     @Published public var losslessRefinementEnabled: Bool = true
-    @Published public var showHud: Bool = true
+    @Published public var showHud: Bool = false
     @Published public var fpsPointerLock: Bool = false
 
     public var onDecodedPixelBuffer: ((CVPixelBuffer) -> Void)?
+
+    private let bufferLock = NSLock()
+    private var _latestPixelBuffer: CVPixelBuffer?
+    public var latestPixelBuffer: CVPixelBuffer? {
+        bufferLock.lock()
+        defer { bufferLock.unlock() }
+        return _latestPixelBuffer
+    }
 
     private var transport: QuicTransport?
     private let decoder = KagamiVideoDecoder()
@@ -33,6 +41,8 @@ public final class KagamiSession: ObservableObject {
     private let tracker = TelemetryTracker()
     private let decodeQueue = DispatchQueue(label: "dev.kagami.decode", qos: .userInteractive)
     private var lastFrameId: UInt64 = 0
+    private var waitingForKeyframe: Bool = true
+    private var lastPliTime: CFAbsoluteTime = 0
     private var lastUiUpdate: CFAbsoluteTime = 0
     private var enableAudioPlayback: Bool
 
@@ -89,11 +99,15 @@ public final class KagamiSession: ObservableObject {
             self.decodeQueue.async {
                 self.decoder.reset()
                 self.lastFrameId = 0
+                self.waitingForKeyframe = true
+                self.bufferLock.lock()
+                self._latestPixelBuffer = nil
+                self.bufferLock.unlock()
                 self.tracker.setSession(started)
                 let snap = self.tracker.snapshot
                 DispatchQueue.main.async {
                     self.runningSessionOnHost = started.asActiveInfo
-                    self.windowTitle = "Kagami — \(started.window_title)"
+                    self.windowTitle = started.window_title
                     self.losslessRefinementEnabled = started.lossless_refinement
                     self.isLaunching = false
                     self.isStreaming = true
@@ -158,25 +172,52 @@ public final class KagamiSession: ObservableObject {
         t.onVideoFrame = { [weak self] header, payload in
             guard let self else { return }
             self.decodeQueue.async {
-                if header.frameId < self.lastFrameId && !header.flags.contains(.stillRefinement) {
+                let isKeyframe = header.flags.contains(.keyframe)
+                let isLossless = (header.frameKind == .losslessPNG)
+
+                // Drop frames from an older GOP once a newer GOP keyframe has arrived
+                if header.frameId < self.lastFrameId && !isLossless {
                     return
                 }
+
+                // Never feed an orphaned P-frame before an IDR keyframe initializes VideoToolbox
+                if !isLossless && self.waitingForKeyframe && !isKeyframe {
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - self.lastPliTime >= 0.25 {
+                        self.lastPliTime = now
+                        self.transport?.requestKeyframe(reason: "awaiting_idr")
+                    }
+                    return
+                }
+
                 self.lastFrameId = max(self.lastFrameId, header.frameId)
 
                 if let (pixelBuffer, decodeMs) = self.decoder.decode(header: header, payload: payload) {
+                    if isKeyframe && !isLossless {
+                        self.waitingForKeyframe = false
+                    }
+                    self.bufferLock.lock()
+                    self._latestPixelBuffer = pixelBuffer
+                    self.bufferLock.unlock()
+
                     self.tracker.recordFrame(header: header, payloadBytes: payload.count, decodeMs: decodeMs)
                     self.onDecodedPixelBuffer?(pixelBuffer)
 
                     let now = CFAbsoluteTimeGetCurrent()
-                    if now - self.lastUiUpdate >= 0.12 || header.frameKind == .losslessPNG {
+                    if now - self.lastUiUpdate >= 0.15 || isLossless {
                         self.lastUiUpdate = now
                         let snap = self.tracker.snapshot
                         DispatchQueue.main.async {
                             self.telemetry = snap
                         }
                     }
-                } else if header.frameKind != .losslessPNG {
-                    self.transport?.requestKeyframe(reason: "decode_miss")
+                } else if !isLossless {
+                    self.waitingForKeyframe = true
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - self.lastPliTime >= 0.25 {
+                        self.lastPliTime = now
+                        self.transport?.requestKeyframe(reason: "decode_error")
+                    }
                 }
             }
         }

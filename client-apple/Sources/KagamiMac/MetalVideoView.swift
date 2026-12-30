@@ -295,7 +295,7 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     public override func keyDown(with event: NSEvent) {
         if event.modifierFlags.contains(.command) {
             switch event.charactersIgnoringModifiers?.lowercased() {
-            case "h":
+            case "i":
                 onToggleHud?()
                 return
             case "l":
@@ -357,6 +357,10 @@ public struct MetalVideoRepresentable: NSViewRepresentable {
         }
         session.onDecodedPixelBuffer = { [weak view] pb in
             view?.updatePixelBuffer(pb)
+        }
+        // Immediately render any already-decoded first frame (prevents initial black window!)
+        if let existing = session.latestPixelBuffer {
+            view.updatePixelBuffer(existing)
         }
         return view
     }

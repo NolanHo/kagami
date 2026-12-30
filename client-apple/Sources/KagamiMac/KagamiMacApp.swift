@@ -61,8 +61,15 @@ enum ResolutionPreset: String, CaseIterable, Identifiable {
     }
 }
 
-struct ContentView: View {
+// =============================================================================
+// Window 1: Kagami Management Console (always stays clean as your control deck)
+// =============================================================================
+
+struct ConsoleView: View {
     @ObservedObject var session: KagamiSession
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
+
     @AppStorage("kagami.lastHost") private var hostInput: String = "192.168.5.11"
     @AppStorage("kagami.lastPort") private var portInput: String = "48910"
     @AppStorage("kagami.codec") private var selectedCodec: String = "hevc"
@@ -77,34 +84,6 @@ struct ContentView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            if session.isStreaming {
-                MetalVideoRepresentable(session: session)
-                    .ignoresSafeArea()
-
-                if session.showHud {
-                    HudOverlayView(session: session)
-                        .padding(.top, 14)
-                        .padding(.trailing, 14)
-                        .transition(.opacity)
-                }
-            } else {
-                libraryHomeView
-            }
-        }
-        .frame(minWidth: 820, minHeight: 520)
-        .navigationTitle(session.windowTitle)
-        .onAppear {
-            if let h = cli.host, !h.isEmpty {
-                hostInput = h
-                portInput = String(cli.port)
-                selectedCodec = cli.codec
-            }
-            connectToHost()
-        }
-    }
-
-    private var libraryHomeView: some View {
         ZStack {
             LinearGradient(
                 colors: [
@@ -117,7 +96,7 @@ struct ContentView: View {
             )
             .ignoresSafeArea()
 
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 18) {
                 topBar
 
                 if let err = session.errorBanner {
@@ -152,8 +131,7 @@ struct ContentView: View {
                 } else {
                     Spacer()
                     VStack(spacing: 12) {
-                        ProgressView()
-                            .controlSize(.regular)
+                        ProgressView().controlSize(.regular)
                         Text(session.statusText)
                             .font(.system(size: 13, design: .monospaced))
                             .foregroundStyle(.secondary)
@@ -167,9 +145,26 @@ struct ContentView: View {
 
                 footerBar
             }
-            .padding(.horizontal, 26)
-            .padding(.top, 34)
-            .padding(.bottom, 18)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 20)
+        }
+        .frame(minWidth: 780, minHeight: 500)
+        .onAppear {
+            if let h = cli.host, !h.isEmpty {
+                hostInput = h
+                portInput = String(cli.port)
+                selectedCodec = cli.codec
+            }
+            if !session.isConnected {
+                connectToHost()
+            }
+        }
+        .onChange(of: session.isStreaming) { _, streaming in
+            if streaming {
+                openWindow(id: "game-player")
+            } else {
+                dismissWindow(id: "game-player")
+            }
         }
     }
 
@@ -191,8 +186,8 @@ struct ContentView: View {
                         .foregroundStyle(.white)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Kagami (鏡)")
-                        .font(.system(size: 19, weight: .bold, design: .rounded))
+                    Text("Kagami 控制台")
+                        .font(.system(size: 18, weight: .bold, design: .rounded))
                     HStack(spacing: 6) {
                         Circle()
                             .fill(session.isConnected ? Color.green : Color.orange)
@@ -235,20 +230,24 @@ struct ContentView: View {
                 .fill(.green)
                 .frame(width: 9, height: 9)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Running in Background: \(running.window_title)")
+                Text(session.isStreaming ? "正在游玩：\(running.window_title)" : "后台挂机中：\(running.window_title)")
                     .font(.system(size: 13, weight: .semibold))
                 Text("\(running.width)×\(running.height) @ \(running.fps)fps • \(running.encoder_name) • Audio \(running.audio_enabled ? "ON" : "OFF")")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("Resume") {
-                session.launchAppById(running.app_id, width: running.width, height: running.height, codec: running.codec, audio: running.audio_enabled)
+            Button(session.isStreaming ? "切到游戏窗口" : "打开游戏窗口") {
+                if session.isStreaming {
+                    openWindow(id: "game-player")
+                } else {
+                    session.launchAppById(running.app_id, width: running.width, height: running.height, codec: running.codec, audio: running.audio_enabled)
+                }
             }
             .buttonStyle(.borderedProminent)
             .tint(.green)
 
-            Button("Stop") {
+            Button("停止游戏") {
                 session.stopRemoteApp()
             }
             .buttonStyle(.bordered)
@@ -278,6 +277,7 @@ struct ContentView: View {
             default: return "waveform.path.ecg.rectangle"
             }
         }()
+        let isThisRunning = session.runningSessionOnHost?.app_id == app.id
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -287,12 +287,12 @@ struct ContentView: View {
                     .frame(width: 34, height: 34)
                     .background(accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 Spacer()
-                Text(app.category)
+                Text(isThisRunning ? "运行中" : app.category)
                     .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    .foregroundStyle(accent)
+                    .foregroundStyle(isThisRunning ? .green : accent)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(accent.opacity(0.14), in: Capsule())
+                    .background((isThisRunning ? Color.green : accent).opacity(0.14), in: Capsule())
             }
 
             VStack(alignment: .leading, spacing: 4) {
@@ -327,7 +327,7 @@ struct ContentView: View {
                         } else {
                             Image(systemName: "play.fill").font(.system(size: 10))
                         }
-                        Text("Launch")
+                        Text(isThisRunning ? "打开窗口" : "启动游戏")
                             .font(.system(size: 12, weight: .semibold))
                     }
                     .padding(.horizontal, 12)
@@ -349,26 +349,26 @@ struct ContentView: View {
     private var footerBar: some View {
         HStack(spacing: 14) {
             Picker("Codec", selection: $selectedCodec) {
-                Text("HEVC (H.265)").tag("hevc")
+                Text("HEVC").tag("hevc")
                 Text("H.264").tag("h264")
             }
             .pickerStyle(.segmented)
-            .frame(width: 190)
+            .frame(width: 145)
 
             Picker("Resolution", selection: $resPreset) {
                 ForEach(ResolutionPreset.allCases) { p in
                     Text(p.rawValue).tag(p)
                 }
             }
-            .frame(width: 185)
+            .frame(width: 175)
 
-            Toggle("Opus Audio", isOn: $enableAudio)
+            Toggle("Opus 音频", isOn: $enableAudio)
                 .toggleStyle(.switch)
                 .controlSize(.small)
 
             Spacer()
 
-            Text("⌘H HUD  •  ⌘L Sharpen  •  ⌘G FPS Lock")
+            Text("游戏内：⌘I 显示/隐藏指示条 • ⌘L 无损锐化 • ⌘G FPS锁鼠")
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(.secondary)
         }
@@ -386,8 +386,39 @@ struct ContentView: View {
     }
 }
 
+// =============================================================================
+// Window 2: Dedicated Independent Native Game Window (Zero Clutter!)
+// =============================================================================
+
+struct GamePlayerWindowView: View {
+    @ObservedObject var session: KagamiSession
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            MetalVideoRepresentable(session: session)
+                .background(Color.black)
+
+            if session.showHud {
+                HudOverlayView(session: session)
+                    .padding(.top, 12)
+                    .padding(.trailing, 12)
+                    .transition(.opacity)
+            }
+        }
+        .frame(minWidth: 640, minHeight: 360)
+        .navigationTitle(session.windowTitle)
+        .onDisappear {
+            // Closing the game window cleanly detaches stream & stops audio,
+            // while keeping the Console window open so you can Resume or Stop the game.
+            if session.isStreaming {
+                session.detachToLibrary()
+            }
+        }
+    }
+}
+
 /// Automated end-to-end verification mode:
-/// `--host 192.168.5.11 --launch amatsutsumi --codec hevc --smoke-seconds 8`
+/// `--host 192.168.5.11 --launch amatsutsumi --codec hevc --smoke-seconds 6`
 func runHeadlessSmoke(cli: CliArgs, duration: Double) -> Never {
     let host = cli.host ?? "127.0.0.1"
     let targetApp = cli.launchAppId ?? "test"
@@ -472,34 +503,35 @@ struct KagamiMacApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
-            ContentView(session: session, cli: cli)
+        // Dedicated Management Console Window
+        Window("Kagami 控制台", id: "console") {
+            ConsoleView(session: session, cli: cli)
         }
-        .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 1120, height: 680)
+        .defaultSize(width: 920, height: 580)
+
+        // Dedicated Independent Game Window (pure unobstructed game view, HUD hidden by default)
+        Window(session.windowTitle, id: "game-player") {
+            GamePlayerWindowView(session: session)
+        }
+        .defaultSize(width: 1280, height: 748)
         .commands {
             CommandMenu("Stream") {
-                Button("Toggle Telemetry HUD") {
+                Button(session.showHud ? "Hide Telemetry HUD" : "Show Telemetry HUD") {
                     session.showHud.toggle()
                 }
-                .keyboardShortcut("h", modifiers: .command)
+                .keyboardShortcut("i", modifiers: .command)
 
-                Button("Toggle Progressive Lossless Sharpening") {
+                Button(session.losslessRefinementEnabled ? "Disable Lossless Text Sharpening" : "Enable Lossless Text Sharpening") {
                     session.toggleLosslessRefinement()
                 }
                 .keyboardShortcut("l", modifiers: .command)
 
-                Button("Toggle FPS Pointer Lock") {
+                Button(session.fpsPointerLock ? "Release FPS Pointer Lock" : "Enable FPS Pointer Lock") {
                     session.fpsPointerLock.toggle()
                 }
                 .keyboardShortcut("g", modifiers: .command)
 
                 Divider()
-
-                Button("Return to Library (Keep Running)") {
-                    session.detachToLibrary()
-                }
-                .keyboardShortcut("b", modifiers: .command)
 
                 Button("Stop Remote Game") {
                     session.stopRemoteApp()

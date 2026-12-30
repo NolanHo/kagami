@@ -74,10 +74,25 @@ pub struct HeadlessRunner {
     child: Child,
     temp_dir: PathBuf,
     running: Arc<AtomicBool>,
+    force_refresh: Arc<AtomicBool>,
     pub input: HeadlessInputHandle,
 }
 
 impl HeadlessRunner {
+    /// Forces the headless capture thread to immediately re-emit the latest frame
+    /// (ensures instant IDR keyframe on client attach / resume even on a static screen).
+    pub fn trigger_refresh(&self) {
+        self.force_refresh.store(true, Ordering::Release);
+        let val: u64 = 1;
+        unsafe {
+            libc::write(
+                self.input.wakeup_fd.as_raw_fd(),
+                &val as *const u64 as *const libc::c_void,
+                std::mem::size_of::<u64>(),
+            );
+        }
+    }
+
     /// Spawns a completely headless GPU-accelerated `labwc` Wayland compositor + XWayland,
     /// launches the target app inside it (zero monitor wakeup, zero KDE/GNOME dependency),
     /// captures frames via `zwlr_screencopy_manager_v1` (`copy_with_damage`), injects absolute &
@@ -226,8 +241,10 @@ impl HeadlessRunner {
         let wakeup_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(efd) });
         let (input_tx, input_rx) = std_mpsc::channel::<InputEvent>();
         let running = Arc::new(AtomicBool::new(true));
+        let force_refresh = Arc::new(AtomicBool::new(false));
 
         let run_flag = running.clone();
+        let refresh_flag = force_refresh.clone();
         let wake_clone = wakeup_fd.clone();
         let target_fps = spec.fps.max(1);
         let still_delay = Duration::from_millis(spec.still_delay_ms);
@@ -239,6 +256,7 @@ impl HeadlessRunner {
                 if let Err(e) = run_wayland_loop(
                     sock_path,
                     run_flag,
+                    refresh_flag,
                     input_rx,
                     wake_clone,
                     raw_frame_tx,
@@ -256,6 +274,7 @@ impl HeadlessRunner {
             child,
             temp_dir,
             running,
+            force_refresh,
             input: HeadlessInputHandle {
                 tx: input_tx,
                 wakeup_fd,
@@ -399,6 +418,7 @@ impl WlState {
 fn run_wayland_loop(
     sock_path: PathBuf,
     running: Arc<AtomicBool>,
+    force_refresh: Arc<AtomicBool>,
     input_rx: std_mpsc::Receiver<InputEvent>,
     wakeup_fd: Arc<OwnedFd>,
     raw_frame_tx: std_mpsc::SyncSender<(Vec<u8>, u32, u32)>,
@@ -498,6 +518,16 @@ fn run_wayland_loop(
         }
         if drained_input {
             let _ = conn.flush();
+        }
+
+        // 1b. If a client just attached or requested a keyframe (PLI) while the screen is still,
+        // immediately re-push the cached frame so the hardware encoder emits a fresh IDR frame!
+        if force_refresh.swap(false, Ordering::AcqRel) {
+            if let Some((bgra, w, h)) = &last_bgra {
+                let _ = raw_frame_tx.try_send((bgra.clone(), *w, *h));
+                refined_sent = false;
+                last_damage_time = Instant::now();
+            }
         }
 
         // 2. Dispatch pending Wayland events without blocking

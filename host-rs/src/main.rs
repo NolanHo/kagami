@@ -26,7 +26,7 @@ use crate::pipeline::{detect_best_encoder_name, CaptureConfig, MediaPipeline, Pi
 use crate::protocol::{
     encode_audio_stream_header, read_control_msg, read_input_event, write_control_msg,
     ActiveSessionInfo, AudioPacket, ControlMessage, InputEvent, VideoFramePacket, ALPN_PROTOCOL,
-    PROTOCOL_VERSION, STREAM_CONTROL, STREAM_INPUT,
+    FLAG_KEYFRAME, FRAME_KIND_LOSSLESS_PNG, PROTOCOL_VERSION, STREAM_CONTROL, STREAM_INPUT,
 };
 use crate::test_source::InteractiveTestState;
 
@@ -126,13 +126,22 @@ impl SessionInputSink {
 struct RunningSession {
     info: ActiveSessionInfo,
     media: Arc<MediaPipeline>,
-    _headless: Option<HeadlessRunner>,
+    headless: Option<HeadlessRunner>,
     _audio: Option<AudioSession>,
     input: SessionInputSink,
     lossless_enabled: Arc<AtomicBool>,
     video_bcast: broadcast::Sender<Arc<VideoFramePacket>>,
     audio_bcast: broadcast::Sender<AudioPacket>,
     forward_task: tokio::task::JoinHandle<()>,
+}
+
+impl RunningSession {
+    fn request_keyframe_and_refresh(&self) {
+        self.media.request_keyframe();
+        if let Some(h) = &self.headless {
+            h.trigger_refresh();
+        }
+    }
 }
 
 impl Drop for RunningSession {
@@ -178,7 +187,7 @@ impl DaemonState {
         if let Some(existing) = guard.as_ref() {
             if existing.info.app_id == app_id {
                 info!(app_id, "Re-attaching client to existing background session");
-                existing.media.request_keyframe();
+                existing.request_keyframe_and_refresh();
                 return Ok(existing.clone());
             }
             // Different app requested -> cleanly tear down previous session first
@@ -322,7 +331,7 @@ impl DaemonState {
         let running = Arc::new(RunningSession {
             info,
             media,
-            _headless: headless_guard,
+            headless: headless_guard,
             _audio: audio_guard,
             input: input_sink,
             lossless_enabled,
@@ -451,17 +460,25 @@ impl ClientStreams {
     fn attach(&mut self, conn: quinn::Connection, session: Arc<RunningSession>) {
         self.detach();
 
-        // Spawn Video fan-out task (one QUIC uni-stream per video / lossless PNG frame)
+        // Spawn Video fan-out task using MoQ-style GOP-per-QUIC-uni-stream:
+        // - Every IDR keyframe opens a fresh QUIC uni-stream (zero cross-GOP HOL blocking).
+        // - Subsequent P-frames in the same GOP are written sequentially on that exact stream,
+        //   guaranteeing 100% strict decode order in Apple VideoToolbox during 60fps cutscenes!
+        // - Lossless PNG refinement frames are independent and sent on their own uni-stream.
         let mut v_rx = session.video_bcast.subscribe();
         let v_conn = conn.clone();
-        let v_media = session.media.clone();
+        let v_sess = session.clone();
         let v_task = tokio::spawn(async move {
+            let mut gop_stream: Option<quinn::SendStream> = None;
             loop {
                 let pkt = match v_rx.recv().await {
                     Ok(p) => p,
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        debug!(skipped = n, "Dropped lagged frames to stay low-latency");
-                        v_media.request_keyframe();
+                        debug!(skipped = n, "Dropped lagged frames -> closing GOP stream and requesting IDR");
+                        if let Some(mut old) = gop_stream.take() {
+                            let _ = old.finish();
+                        }
+                        v_sess.request_keyframe_and_refresh();
                         continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -469,18 +486,51 @@ impl ClientStreams {
                 if v_conn.close_reason().is_some() {
                     break;
                 }
+
                 let header = pkt.encode_header();
                 let payload = pkt.payload.clone();
-                let c = v_conn.clone();
-                tokio::spawn(async move {
-                    if let Ok(mut uni) = c.open_uni().await {
-                        if uni.write_all(&header).await.is_ok()
-                            && uni.write_all(&payload).await.is_ok()
-                        {
-                            let _ = uni.finish();
+
+                // Independent lossless refinement PNG -> standalone uni-stream
+                if pkt.frame_kind == FRAME_KIND_LOSSLESS_PNG {
+                    let c = v_conn.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut uni) = c.open_uni().await {
+                            if uni.write_all(&header).await.is_ok()
+                                && uni.write_all(&payload).await.is_ok()
+                            {
+                                let _ = uni.finish();
+                            }
                         }
+                    });
+                    continue;
+                }
+
+                let is_keyframe = (pkt.flags & FLAG_KEYFRAME) != 0;
+                if is_keyframe {
+                    // Finish previous GOP stream cleanly so it never blocks the new GOP
+                    if let Some(mut old) = gop_stream.take() {
+                        let _ = old.finish();
                     }
-                });
+                    match v_conn.open_uni().await {
+                        Ok(uni) => gop_stream = Some(uni),
+                        Err(_) => break,
+                    }
+                }
+
+                if let Some(uni) = gop_stream.as_mut() {
+                    if uni.write_all(&header).await.is_err()
+                        || uni.write_all(&payload).await.is_err()
+                    {
+                        gop_stream = None;
+                        v_sess.request_keyframe_and_refresh();
+                    }
+                } else {
+                    // Waiting for first IDR keyframe before starting a GOP stream
+                    v_sess.request_keyframe_and_refresh();
+                }
+            }
+            if let Some(mut old) = gop_stream.take() {
+                let _ = old.finish();
             }
         });
 
@@ -521,7 +571,7 @@ impl ClientStreams {
             None
         };
 
-        session.media.request_keyframe();
+        session.request_keyframe_and_refresh();
         self.session = Some(session);
         self.video_task = Some(v_task);
         self.audio_task = a_task;
@@ -654,14 +704,14 @@ async fn handle_client(
                             ControlMessage::RequestKeyframe { reason } => {
                                 debug!(%reason, "Client PLI keyframe request");
                                 if let Some(s) = att.lock().await.session.as_ref() {
-                                    s.media.request_keyframe();
+                                    s.request_keyframe_and_refresh();
                                 }
                             }
                             ControlMessage::SetLosslessRefinement { enabled } => {
                                 info!(enabled, "Client toggled Progressive Lossless Sharpening");
                                 if let Some(s) = att.lock().await.session.as_ref() {
                                     s.lossless_enabled.store(enabled, Ordering::Relaxed);
-                                    s.media.request_keyframe();
+                                    s.request_keyframe_and_refresh();
                                 }
                             }
                             ControlMessage::Ping { client_ts_us } => {

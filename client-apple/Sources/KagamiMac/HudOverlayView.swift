@@ -78,24 +78,14 @@ struct HudOverlayView: View {
             .help("Toggle FPS Relative Pointer Lock for 3D games like L4D2 (⌘G)")
 
             Button {
-                session.detachToLibrary()
+                session.showHud = false
             } label: {
-                Image(systemName: "square.grid.2x2")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.primary.opacity(0.85))
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help("Return to Library (keeps game running in background)")
-
-            Button {
-                session.stopRemoteApp()
-            } label: {
-                Image(systemName: "stop.circle.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.red.opacity(0.85))
-            }
-            .buttonStyle(.plain)
-            .help("Stop remote game & return to Library")
+            .help("Hide HUD (⌘I)")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)

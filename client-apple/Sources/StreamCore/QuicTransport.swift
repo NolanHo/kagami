@@ -319,9 +319,33 @@ public final class QuicTransport {
                 return
             }
             self.readExact(on: conn, count: Int(header.payloadLen)) { [weak self] payload in
-                defer { conn.cancel() }
-                guard let self, let payload else { return }
+                guard let self, let payload else {
+                    conn.cancel()
+                    return
+                }
                 self.onVideoFrame?(header, payload)
+                // Continue reading subsequent P-frames on this GOP uni-stream until FIN
+                self.readNextVideoFrameOnStream(conn)
+            }
+        }
+    }
+
+    private func readNextVideoFrameOnStream(_ conn: NWConnection) {
+        readExact(on: conn, count: KagamiProtocol.videoHeaderLen) { [weak self] fullHdr in
+            guard let self, let fullHdr,
+                  let header = VideoFrameHeader.parse(fullHdr),
+                  header.payloadLen > 0,
+                  header.payloadLen <= 16 * 1024 * 1024 else {
+                conn.cancel()
+                return
+            }
+            self.readExact(on: conn, count: Int(header.payloadLen)) { [weak self] payload in
+                guard let self, let payload else {
+                    conn.cancel()
+                    return
+                }
+                self.onVideoFrame?(header, payload)
+                self.readNextVideoFrameOnStream(conn)
             }
         }
     }
