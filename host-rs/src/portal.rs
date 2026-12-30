@@ -200,6 +200,8 @@ impl PortalSession {
             conn: self.conn.clone(),
             session_handle: self.session_handle.clone(),
             stream_node_id: self.stream_node_id,
+            logical_width: self.width,
+            logical_height: self.height,
         }
     }
 }
@@ -209,10 +211,15 @@ pub struct PortalInput {
     conn: Connection,
     session_handle: OwnedObjectPath,
     stream_node_id: u32,
+    /// Logical Wayland stream coordinate space reported by `stream_props["size"]`.
+    /// Under HiDPI / fractional scaling (e.g. 2560x1600 @ 1.75x -> 1463x914), KWin expects
+    /// `NotifyPointerMotionAbsolute` in this logical space, NOT physical PipeWire buffer pixels.
+    logical_width: u32,
+    logical_height: u32,
 }
 
 impl PortalInput {
-    pub async fn inject(&self, ev: InputEvent, width: u32, height: u32) {
+    pub async fn inject(&self, ev: InputEvent) {
         let proxy =
             match Proxy::new(&self.conn, PORTAL_DEST, PORTAL_PATH, IFACE_REMOTE_DESKTOP).await {
                 Ok(p) => p,
@@ -222,11 +229,13 @@ impl PortalInput {
                 }
             };
         let empty: HashMap<&str, Value<'_>> = HashMap::new();
+        let width = self.logical_width.max(1) as f64;
+        let height = self.logical_height.max(1) as f64;
 
         let res: zbus::Result<()> = match ev {
             InputEvent::MouseMove { x_norm, y_norm } => {
-                let x = (x_norm as f64) * (width.max(1) as f64);
-                let y = (y_norm as f64) * (height.max(1) as f64);
+                let x = (x_norm.clamp(0.0, 1.0) as f64) * width;
+                let y = (y_norm.clamp(0.0, 1.0) as f64) * height;
                 proxy
                     .call(
                         "NotifyPointerMotionAbsolute",
@@ -249,8 +258,8 @@ impl PortalInput {
                 y_norm,
             } => {
                 if x_norm >= 0.0 && y_norm >= 0.0 {
-                    let x = (x_norm as f64) * (width.max(1) as f64);
-                    let y = (y_norm as f64) * (height.max(1) as f64);
+                    let x = (x_norm.clamp(0.0, 1.0) as f64) * width;
+                    let y = (y_norm.clamp(0.0, 1.0) as f64) * height;
                     let _ = proxy
                         .call::<_, _, ()>(
                             "NotifyPointerMotionAbsolute",

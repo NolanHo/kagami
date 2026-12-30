@@ -93,7 +93,6 @@ pub struct MediaPipeline {
     video_sink_pad: gst::Pad,
     encoder_element: Option<gst::Element>,
     pub encoder_name: String,
-    pub dims: Arc<StreamDimensions>,
     running: Arc<AtomicBool>,
 }
 
@@ -165,15 +164,12 @@ impl MediaPipeline {
         let start_epoch = Instant::now();
         let frame_counter = cfg.frame_counter.clone();
         let is_still_refined = Arc::new(AtomicBool::new(false));
-        let last_video_sent = Arc::new(Mutex::new(Instant::now()));
 
         // Callback 1: Encoded H.264 / HEVC hardware video stream
         {
             let tx = frame_tx.clone();
             let dims = dims.clone();
             let counter = frame_counter.clone();
-            let still_flag = is_still_refined.clone();
-            let last_sent = last_video_sent.clone();
             let codec = cfg.codec;
 
             video_sink.set_callbacks(
@@ -196,14 +192,6 @@ impl MediaPipeline {
                         }
 
                         let is_keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
-                        if still_flag.load(Ordering::Relaxed) && !is_keyframe {
-                            if let Ok(t) = last_sent.lock() {
-                                if t.elapsed() < Duration::from_secs(2) {
-                                    return Ok(gst::FlowSuccess::Ok);
-                                }
-                            }
-                        }
-
                         let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
                         let payload = Bytes::copy_from_slice(map.as_slice());
                         let w = dims.width.load(Ordering::Relaxed) as u16;
@@ -224,9 +212,6 @@ impl MediaPipeline {
                             payload,
                         };
 
-                        if let Ok(mut t) = last_sent.lock() {
-                            *t = Instant::now();
-                        }
                         let _ = tx.try_send(pkt);
                         Ok(gst::FlowSuccess::Ok)
                     })
@@ -454,7 +439,6 @@ impl MediaPipeline {
             video_sink_pad,
             encoder_element,
             encoder_name,
-            dims,
             running,
         })
     }

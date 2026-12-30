@@ -96,7 +96,7 @@ struct Args {
 #[derive(Clone)]
 enum SessionInputSink {
     Headless(HeadlessInputHandle),
-    Portal(PortalInput, Arc<crate::pipeline::StreamDimensions>),
+    Portal(PortalInput),
     Test(Arc<Mutex<InteractiveTestState>>),
 }
 
@@ -104,10 +104,8 @@ impl SessionInputSink {
     async fn handle(&self, ev: InputEvent) {
         match self {
             SessionInputSink::Headless(h) => h.send(ev),
-            SessionInputSink::Portal(p, dims) => {
-                let w = dims.width.load(Ordering::Relaxed);
-                let h = dims.height.load(Ordering::Relaxed);
-                p.inject(ev, w, h).await;
+            SessionInputSink::Portal(p) => {
+                p.inject(ev).await;
             }
             SessionInputSink::Test(state) => {
                 let mut st = state.lock().unwrap();
@@ -468,7 +466,6 @@ impl DaemonState {
                     .as_ref()
                     .expect("portal_guard present")
                     .input_handle(),
-                media.dims.clone(),
             ),
         };
 
