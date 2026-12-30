@@ -193,6 +193,18 @@ pub fn discover_apps(config_dir: &Path) -> Vec<AppSpec> {
                 "{width}".into(),
                 "-h".into(),
                 "{height}".into(),
+                "+engine_no_focus_sleep".into(),
+                "0".into(),
+                "+snd_mute_losefocus".into(),
+                "0".into(),
+                "+snd_surround_speakers".into(),
+                "0".into(),
+                "+mat_vsync".into(),
+                "0".into(),
+                "+fps_max".into(),
+                "120".into(),
+                "+m_rawinput".into(),
+                "1".into(),
             ];
             let (command, args) = if scout_rt.exists() {
                 let mut a = vec!["--".into()];

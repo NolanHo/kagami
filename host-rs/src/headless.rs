@@ -561,11 +561,13 @@ fn run_wayland_loop(
     conn.flush()?;
 
     let epoch = Instant::now();
-    let min_frame_interval = Duration::from_micros(1_000_000 / target_fps.max(1) as u64);
+    // Allow ~15% timing jitter below 1/fps so a 60Hz compositor never drops every other frame to 30fps
+    let min_frame_interval = Duration::from_micros(850_000 / target_fps.max(1) as u64);
     let mut last_frame_sent = Instant::now() - min_frame_interval;
     let mut last_damage_time = Instant::now();
     let mut last_bgra: Option<(Vec<u8>, u32, u32)> = None;
     let mut refined_sent = false;
+    let mut logged_shm_format = false;
     let mut mods_depressed: u32 = 0;
 
     // Kick off first immediate screencopy
@@ -608,17 +610,38 @@ fn run_wayland_loop(
                 state.frame_status = FrameStatus::Idle;
 
                 if let Some(slot) = &state.slot {
+                    if !logged_shm_format {
+                        logged_shm_format = true;
+                        info!(
+                            format = ?slot.format,
+                            width = slot.width,
+                            height = slot.height,
+                            stride = slot.stride,
+                            y_invert,
+                            "Headless screencopy buffer active"
+                        );
+                    }
                     let bgra = extract_bgra(slot, y_invert);
                     let w = slot.width;
                     let h = slot.height;
-                    last_bgra = Some((bgra.clone(), w, h));
                     last_damage_time = Instant::now();
                     refined_sent = false;
 
-                    // Throttle pushing into GStreamer encoder to target FPS
+                    // Keep a cached copy for refresh/lossless without cloning 6MB 60x/sec during FPS motion
+                    let need_cache = last_bgra.is_none()
+                        || (lossless_enabled.load(Ordering::Relaxed)
+                            && now_or_later_cache_due(last_frame_sent));
+                    if need_cache {
+                        last_bgra = Some((bgra.clone(), w, h));
+                    }
+
+                    // Push into GStreamer VA-API encoder (throttled to target FPS)
                     let now = Instant::now();
                     if now.duration_since(last_frame_sent) >= min_frame_interval {
                         last_frame_sent = now;
+                        if lossless_enabled.load(Ordering::Relaxed) {
+                            last_bgra = Some((bgra.clone(), w, h));
+                        }
                         let _ = raw_frame_tx.try_send((bgra, w, h));
                     }
                 }
@@ -817,6 +840,10 @@ fn inject_wayland_input(
     }
 }
 
+fn now_or_later_cache_due(last_sent: Instant) -> bool {
+    last_sent.elapsed() >= Duration::from_millis(120)
+}
+
 fn extract_bgra(slot: &ShmSlot, y_invert: bool) -> Vec<u8> {
     let w = slot.width as usize;
     let h = slot.height as usize;
@@ -827,6 +854,11 @@ fn extract_bgra(slot: &ShmSlot, y_invert: bool) -> Vec<u8> {
         wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888
     );
 
+    // Fast path: tightly packed BGRA/BGRx with no vertical flip -> single SIMD memcpy
+    if !y_invert && !swap_rb && stride == w * 4 {
+        return src.to_vec();
+    }
+
     let mut out = vec![0u8; w * h * 4];
     for y in 0..h {
         let src_y = if y_invert { h - 1 - y } else { y };
@@ -834,9 +866,6 @@ fn extract_bgra(slot: &ShmSlot, y_invert: bool) -> Vec<u8> {
         let dst_row = &mut out[y * w * 4..(y + 1) * w * 4];
         if !swap_rb {
             dst_row.copy_from_slice(src_row);
-            for px in dst_row.chunks_exact_mut(4) {
-                px[3] = 255;
-            }
         } else {
             for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
                 d[0] = s[2];
