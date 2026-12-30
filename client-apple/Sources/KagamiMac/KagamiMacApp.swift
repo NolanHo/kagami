@@ -423,7 +423,10 @@ func runHeadlessSmoke(cli: CliArgs, duration: Double) -> Never {
 
             DispatchQueue.global().asyncAfter(deadline: .now() + 2.0) {
                 session.sendInput(.mouseMove(xNorm: 0.5, yNorm: 0.5))
-                session.sendInput(.mouseMoveRelative(dx: 12, dy: -4))
+                session.sendInput(.mouseButton(button: 1, pressed: true, xNorm: 0.5, yNorm: 0.5))
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.08) {
+                    session.sendInput(.mouseButton(button: 1, pressed: false, xNorm: 0.5, yNorm: 0.5))
+                }
             }
         }
     }

@@ -101,13 +101,24 @@ impl HeadlessRunner {
   <core>
     <decoration>client</decoration>
   </core>
+  <focus>
+    <followMouse>yes</followMouse>
+    <raiseOnFocus>yes</raiseOnFocus>
+  </focus>
   <placement>
     <policy>center</policy>
   </placement>
+  <mouse>
+    <default />
+  </mouse>
   <windowRules>
-    <windowRule identifier="*">
-      <action name="SetDecorations" decorations="none" />
+    <windowRule identifier="*" serverDecoration="no">
       <action name="MoveTo" x="0" y="0" />
+      <action name="Focus" />
+    </windowRule>
+    <windowRule title="*" serverDecoration="no">
+      <action name="MoveTo" x="0" y="0" />
+      <action name="Focus" />
     </windowRule>
   </windowRules>
 </labwc_config>
@@ -645,11 +656,13 @@ fn inject_wayland_input(
             x_norm,
             y_norm,
         } => {
+            debug!(button, pressed, x_norm, y_norm, "Injecting headless virtual pointer button");
             if let Some(vp) = vptr {
                 if x_norm >= 0.0 && y_norm >= 0.0 {
                     let x = (x_norm.clamp(0.0, 1.0) * 10000.0) as u32;
                     let y = (y_norm.clamp(0.0, 1.0) * 10000.0) as u32;
                     vp.motion_absolute(ts_ms, x, y, 10000, 10000);
+                    vp.frame();
                 }
                 let btn_code: u32 = match button {
                     1 => 0x110, // BTN_LEFT

@@ -5,6 +5,15 @@ import AudioToolbox
 /// Low-latency native Apple Opus audio player using `AudioToolbox` (`kAudioFormatOpus`)
 /// + `AVAudioEngine` — zero external C libraries, works on macOS, iOS, and iPadOS.
 public final class KagamiAudioPlayer {
+    /// Custom non-zero status returned to AudioConverter when no more input packets
+    /// are available for the current fill call (returning `noErr` with 0 packets signals
+    /// permanent EOF and permanently stalls CoreAudio's Opus decoder!).
+    private static let needMoreDataStatus: OSStatus = 0x6E6F6461 // 'noda'
+
+    private let audioQueue = DispatchQueue(label: "dev.kagami.audio", qos: .userInteractive)
+    private let countLock = NSLock()
+    private var queuedBuffers = 0
+
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     private var converter: AudioConverterRef?
@@ -12,8 +21,7 @@ public final class KagamiAudioPlayer {
     private var channelCount: UInt32 = 2
     private var framesPerPacket: UInt32 = 960
     private var started = false
-    private let lock = NSLock()
-    private var queuedBuffers = 0
+    private var loggedFirstNonSilent = false
 
     public init() {}
 
@@ -22,15 +30,20 @@ public final class KagamiAudioPlayer {
     }
 
     public func configure(sampleRate: UInt32, channels: UInt8, frameMs: UInt16) {
-        lock.lock()
-        defer { lock.unlock() }
-        stopLocked()
+        audioQueue.async { [weak self] in
+            self?.configureOnQueue(sampleRate: sampleRate, channels: channels, frameMs: frameMs)
+        }
+    }
+
+    private func configureOnQueue(sampleRate: UInt32, channels: UInt8, frameMs: UInt16) {
+        stopOnQueue()
 
         let sr = Double(sampleRate > 0 ? sampleRate : 48_000)
         let ch = UInt32(channels > 0 ? channels : 2)
         let fpp = UInt32(sr * Double(max(frameMs, 10)) / 1000.0)
         self.channelCount = ch
         self.framesPerPacket = fpp
+        self.loggedFirstNonSilent = false
 
         // AVAudioEngine mixer requires standard non-interleaved Float32 PCM
         guard let fmt = AVAudioFormat(
@@ -66,6 +79,7 @@ public final class KagamiAudioPlayer {
 
         engine.attach(playerNode)
         engine.connect(playerNode, to: engine.mainMixerNode, format: fmt)
+        engine.mainMixerNode.outputVolume = 1.0
         do {
             try engine.start()
             playerNode.play()
@@ -79,35 +93,49 @@ public final class KagamiAudioPlayer {
     }
 
     public func enqueueOpusPacket(_ opusData: Data) {
-        lock.lock()
-        guard started, let conv = converter, let fmt = pcmFormat else {
-            lock.unlock()
-            return
+        guard !opusData.isEmpty else { return }
+        audioQueue.async { [weak self] in
+            self?.enqueueOnQueue(opusData)
         }
-        // Keep latency tight (< 100ms): drop excess if Wi-Fi jitter bursts
-        if queuedBuffers > 5 {
-            lock.unlock()
-            return
-        }
+    }
+
+    private func enqueueOnQueue(_ opusData: Data) {
+        guard started, let conv = converter, let fmt = pcmFormat else { return }
+
+        countLock.lock()
+        let pending = queuedBuffers
+        countLock.unlock()
+        // Keep latency tight (< 120ms): drop excess if Wi-Fi jitter bursts
+        if pending > 6 { return }
+
         let fpp = framesPerPacket
         let ch = channelCount
-        lock.unlock()
-
         guard let pcmBuf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: fpp) else { return }
+        pcmBuf.frameLength = fpp
 
         final class DecodeCtx {
-            let data: Data
+            let rawPtr: UnsafeMutablePointer<UInt8>
+            let byteCount: UInt32
             let channels: UInt32
+            let pdPtr: UnsafeMutablePointer<AudioStreamPacketDescription>
             var consumed = false
-            var packetDesc: AudioStreamPacketDescription
+
             init(data: Data, channels: UInt32, frames: UInt32) {
-                self.data = data
+                self.byteCount = UInt32(data.count)
                 self.channels = channels
-                self.packetDesc = AudioStreamPacketDescription(
+                self.rawPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: data.count)
+                data.copyBytes(to: self.rawPtr, count: data.count)
+                self.pdPtr = UnsafeMutablePointer<AudioStreamPacketDescription>.allocate(capacity: 1)
+                self.pdPtr.pointee = AudioStreamPacketDescription(
                     mStartOffset: 0,
                     mVariableFramesInPacket: frames,
                     mDataByteSize: UInt32(data.count)
                 )
+            }
+
+            deinit {
+                rawPtr.deallocate()
+                pdPtr.deallocate()
             }
         }
 
@@ -121,18 +149,16 @@ public final class KagamiAudioPlayer {
             let c = Unmanaged<DecodeCtx>.fromOpaque(inUserData).takeUnretainedValue()
             if c.consumed {
                 ioNumberDataPackets.pointee = 0
-                return 0
+                return KagamiAudioPlayer.needMoreDataStatus
             }
             c.consumed = true
             ioNumberDataPackets.pointee = 1
-            c.data.withUnsafeBytes { raw in
-                ioData.pointee.mNumberBuffers = 1
-                ioData.pointee.mBuffers.mNumberChannels = c.channels
-                ioData.pointee.mBuffers.mDataByteSize = UInt32(c.data.count)
-                ioData.pointee.mBuffers.mData = UnsafeMutableRawPointer(mutating: raw.baseAddress)
-            }
+            ioData.pointee.mNumberBuffers = 1
+            ioData.pointee.mBuffers.mNumberChannels = c.channels
+            ioData.pointee.mBuffers.mDataByteSize = c.byteCount
+            ioData.pointee.mBuffers.mData = UnsafeMutableRawPointer(c.rawPtr)
             if let outDesc = outDataPacketDescription {
-                outDesc.pointee = withUnsafeMutablePointer(to: &c.packetDesc) { $0 }
+                outDesc.pointee = c.pdPtr
             }
             return noErr
         }
@@ -146,34 +172,46 @@ public final class KagamiAudioPlayer {
             pcmBuf.mutableAudioBufferList,
             nil
         )
-        guard (status == noErr || status == 0) && outPackets > 0 else { return }
-        pcmBuf.frameLength = outPackets
-
-        lock.lock()
-        guard started else {
-            lock.unlock()
+        guard (status == noErr || status == KagamiAudioPlayer.needMoreDataStatus), outPackets > 0 else {
             return
         }
+        pcmBuf.frameLength = outPackets
+
+        if !loggedFirstNonSilent, let ch0 = pcmBuf.floatChannelData?[0] {
+            var peak: Float = 0
+            let n = Int(outPackets)
+            for i in 0..<n {
+                let v = abs(ch0[i])
+                if v > peak { peak = v }
+            }
+            if peak > 0.001 {
+                loggedFirstNonSilent = true
+                NSLog("KagamiAudioPlayer: live PCM active (frames=%u, peak=%.3f)", outPackets, peak)
+            }
+        }
+
+        countLock.lock()
         queuedBuffers += 1
-        lock.unlock()
+        countLock.unlock()
 
         playerNode.scheduleBuffer(pcmBuf) { [weak self] in
-            self?.lock.lock()
-            if let self, self.queuedBuffers > 0 {
-                self.queuedBuffers -= 1
-            }
-            self?.lock.unlock()
+            guard let self else { return }
+            self.countLock.lock()
+            if self.queuedBuffers > 0 { self.queuedBuffers -= 1 }
+            self.countLock.unlock()
         }
     }
 
     public func stop() {
-        lock.lock()
-        stopLocked()
-        lock.unlock()
+        audioQueue.sync {
+            self.stopOnQueue()
+        }
     }
 
-    private func stopLocked() {
+    private func stopOnQueue() {
         if started {
+            // Note: countLock is NOT held here, so scheduleBuffer completion callbacks
+            // drained synchronously by playerNode.stop() can never deadlock!
             playerNode.stop()
             engine.stop()
             engine.detach(playerNode)
@@ -183,6 +221,8 @@ public final class KagamiAudioPlayer {
             AudioConverterDispose(c)
             converter = nil
         }
+        countLock.lock()
         queuedBuffers = 0
+        countLock.unlock()
     }
 }

@@ -207,6 +207,8 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     // MARK: - Pointer & Keyboard Input
 
     public override var acceptsFirstResponder: Bool { true }
+    public override var mouseDownCanMoveWindow: Bool { false }
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     public override func updateTrackingAreas() {
         super.updateTrackingAreas()
