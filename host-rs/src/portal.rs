@@ -95,17 +95,16 @@ impl PortalSession {
         .await
         .context("RemoteDesktop.SelectDevices failed")?;
 
-        // 3. ScreenCast.SelectSources (Monitor=1, cursor_mode=2 Embedded for live desktop)
+        // 3. ScreenCast.SelectSources (Monitor=1, cursor_mode=2 Embedded for live desktop).
+        // Per xdg-desktop-portal spec, `persist_mode` and `restore_token` belong exclusively
+        // on `RemoteDesktop.SelectDevices` for combined sessions; passing them here causes
+        // `org.freedesktop.portal.Error.InvalidArgument: Remote desktop sessions cannot persist`.
         let req_tok = next_token("sources");
         let mut src_opts: HashMap<&str, Value<'_>> = HashMap::new();
         src_opts.insert("handle_token", Value::from(req_tok.as_str()));
         src_opts.insert("types", Value::from(1u32));
         src_opts.insert("multiple", Value::from(false));
-        src_opts.insert("cursor_mode", Value::from(1u32));
-        src_opts.insert("persist_mode", Value::from(2u32));
-        if let Some(tok) = saved_token.as_deref() {
-            src_opts.insert("restore_token", Value::from(tok));
-        }
+        src_opts.insert("cursor_mode", Value::from(2u32));
 
         let _ = call_portal_request(&conn, &unique_name, &req_tok, async {
             let _: OwnedObjectPath = sc_proxy

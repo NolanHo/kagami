@@ -137,7 +137,8 @@ impl MediaPipeline {
                 fps = cfg.fps
             ),
             CaptureConfig::PipeWire { fd, node_id, .. } => format!(
-                "pipewiresrc fd={fd} path={node_id} do-timestamp=true keepalive-time=250 \
+                "pipewiresrc fd={fd} path={node_id} do-timestamp=true keepalive-time=100 \
+                 ! video/x-raw \
                  ! tee name=t \
                  t. ! queue leaky=downstream max-size-buffers=2 ! {enc_desc} ! appsink name=video_sink sync=false drop=true max-buffers=2 \
                  t. ! queue leaky=downstream max-size-buffers=1 ! videoconvert ! video/x-raw,format=BGRA ! appsink name=raw_sink sync=false drop=true max-buffers=1"
