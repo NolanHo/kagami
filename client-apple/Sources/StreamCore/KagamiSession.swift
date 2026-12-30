@@ -2,6 +2,42 @@ import Foundation
 import CoreVideo
 import Combine
 
+/// Lightweight rolling file logger (`~/Library/Logs/Kagami/client.log`) for diagnosing
+/// live GUI streaming sessions without needing Console.app privileges.
+public enum KagamiDiagLog {
+    private static let lock = NSLock()
+    private static let logURL: URL? = {
+        guard let lib = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = lib.appendingPathComponent("Logs/Kagami", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("client.log")
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let sz = attrs[.size] as? NSNumber, sz.intValue > 1_000_000 {
+            try? Data().write(to: url)
+        }
+        return url
+    }()
+
+    public static func write(_ msg: String) {
+        guard let url = logURL else { return }
+        let df = ISO8601DateFormatter()
+        let line = "[\(df.string(from: Date()))] \(msg)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        if FileManager.default.fileExists(atPath: url.path),
+           let fh = try? FileHandle(forWritingTo: url) {
+            fh.seekToEndOfFile()
+            fh.write(data)
+            try? fh.close()
+        } else {
+            try? data.write(to: url)
+        }
+    }
+}
+
 /// High-level observable Kagami streaming session shared across macOS, iOS, and iPadOS.
 /// Manages connection to `kagami-host` daemon, App Library browsing, remote launch/stop,
 /// hardware VideoToolbox decoding, Progressive Lossless refinement, and native Opus audio.
@@ -20,10 +56,39 @@ public final class KagamiSession: ObservableObject {
     @Published public private(set) var windowTitle: String = "Kagami (鏡)"
 
     @Published public private(set) var telemetry = TelemetrySnapshot()
-    @Published public private(set) var audioPacketsReceived: UInt64 = 0
+    @Published public private(set) var hasVisibleFrame: Bool = false
     @Published public var losslessRefinementEnabled: Bool = true
     @Published public var showHud: Bool = false
     @Published public var fpsPointerLock: Bool = false
+
+    private let audioCountLock = NSLock()
+    private var _audioPacketsReceived: UInt64 = 0
+    public var audioPacketsReceived: UInt64 {
+        audioCountLock.lock()
+        defer { audioCountLock.unlock() }
+        return _audioPacketsReceived
+    }
+
+    public struct DebugStats {
+        public var videoReceived: UInt64 = 0
+        public var droppedOldId: UInt64 = 0
+        public var droppedAwaitIdr: UInt64 = 0
+        public var decodeFailed: UInt64 = 0
+        public var decodedOk: UInt64 = 0
+        public var keyframesReceived: UInt64 = 0
+    }
+    private let statsLock = NSLock()
+    private var _debugStats = DebugStats()
+    public var debugStats: DebugStats {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return _debugStats
+    }
+    public func resetDebugStats() {
+        statsLock.lock()
+        _debugStats = DebugStats()
+        statsLock.unlock()
+    }
 
     public var onDecodedPixelBuffer: ((CVPixelBuffer) -> Void)?
 
@@ -96,6 +161,7 @@ public final class KagamiSession: ObservableObject {
 
         t.onSessionStarted = { [weak self] started in
             guard let self else { return }
+            KagamiDiagLog.write("SessionStarted id=\(started.session_id) app=\(started.app_id) \(started.width)x\(started.height)@\(started.fps) enc=\(started.encoder_name)")
             self.decodeQueue.async {
                 self.decoder.reset()
                 self.lastFrameId = 0
@@ -103,12 +169,14 @@ public final class KagamiSession: ObservableObject {
                 self.bufferLock.lock()
                 self._latestPixelBuffer = nil
                 self.bufferLock.unlock()
+                self.resetDebugStats()
                 self.tracker.setSession(started)
                 let snap = self.tracker.snapshot
                 DispatchQueue.main.async {
                     self.runningSessionOnHost = started.asActiveInfo
                     self.windowTitle = started.window_title
                     self.losslessRefinementEnabled = started.lossless_refinement
+                    self.hasVisibleFrame = false
                     self.isLaunching = false
                     self.isStreaming = true
                     self.errorBanner = nil
@@ -119,10 +187,20 @@ public final class KagamiSession: ObservableObject {
 
         t.onSessionStopped = { [weak self] msg in
             guard let self else { return }
+            KagamiDiagLog.write("SessionStopped reason=\(msg.reason)")
             self.audioPlayer.stop()
+            self.decodeQueue.async {
+                self.decoder.reset()
+                self.lastFrameId = 0
+                self.waitingForKeyframe = true
+                self.bufferLock.lock()
+                self._latestPixelBuffer = nil
+                self.bufferLock.unlock()
+            }
             DispatchQueue.main.async {
                 self.isStreaming = false
                 self.isLaunching = false
+                self.hasVisibleFrame = false
                 self.fpsPointerLock = false
                 if msg.reason != "detached" {
                     self.runningSessionOnHost = nil
@@ -164,9 +242,10 @@ public final class KagamiSession: ObservableObject {
             if self.enableAudioPlayback {
                 self.audioPlayer.enqueueOpusPacket(opus)
             }
-            DispatchQueue.main.async {
-                self.audioPacketsReceived += 1
-            }
+            // Do NOT fire @Published 50x/sec — avoids forcing SwiftUI to re-diff the entire app at 50Hz!
+            self.audioCountLock.lock()
+            self._audioPacketsReceived += 1
+            self.audioCountLock.unlock()
         }
 
         t.onVideoFrame = { [weak self] header, payload in
@@ -175,13 +254,24 @@ public final class KagamiSession: ObservableObject {
                 let isKeyframe = header.flags.contains(.keyframe)
                 let isLossless = (header.frameKind == .losslessPNG)
 
+                self.statsLock.lock()
+                self._debugStats.videoReceived += 1
+                if isKeyframe && !isLossless { self._debugStats.keyframesReceived += 1 }
+                self.statsLock.unlock()
+
                 // Drop frames from an older GOP once a newer GOP keyframe has arrived
                 if header.frameId < self.lastFrameId && !isLossless {
+                    self.statsLock.lock()
+                    self._debugStats.droppedOldId += 1
+                    self.statsLock.unlock()
                     return
                 }
 
                 // Never feed an orphaned P-frame before an IDR keyframe initializes VideoToolbox
                 if !isLossless && self.waitingForKeyframe && !isKeyframe {
+                    self.statsLock.lock()
+                    self._debugStats.droppedAwaitIdr += 1
+                    self.statsLock.unlock()
                     let now = CFAbsoluteTimeGetCurrent()
                     if now - self.lastPliTime >= 0.25 {
                         self.lastPliTime = now
@@ -193,6 +283,10 @@ public final class KagamiSession: ObservableObject {
                 self.lastFrameId = max(self.lastFrameId, header.frameId)
 
                 if let (pixelBuffer, decodeMs) = self.decoder.decode(header: header, payload: payload) {
+                    self.statsLock.lock()
+                    self._debugStats.decodedOk += 1
+                    let decodedCount = self._debugStats.decodedOk
+                    self.statsLock.unlock()
                     if isKeyframe && !isLossless {
                         self.waitingForKeyframe = false
                     }
@@ -200,18 +294,37 @@ public final class KagamiSession: ObservableObject {
                     self._latestPixelBuffer = pixelBuffer
                     self.bufferLock.unlock()
 
+                    if decodedCount == 1 {
+                        KagamiDiagLog.write("FirstFrameDecoded frameId=\(header.frameId) \(header.width)x\(header.height) decodeMs=\(String(format: "%.2f", decodeMs))")
+                    }
+
+                    // Detect first non-black frame so the loading overlay hides the instant the game paints
+                    let shouldCheckVis = !self.hasVisibleFrame && (decodedCount <= 5 || decodedCount % 5 == 0)
+                    let becameVisible = shouldCheckVis && Self.pixelBufferHasVisibleContent(pixelBuffer)
+
                     self.tracker.recordFrame(header: header, payloadBytes: payload.count, decodeMs: decodeMs)
                     self.onDecodedPixelBuffer?(pixelBuffer)
 
                     let now = CFAbsoluteTimeGetCurrent()
-                    if now - self.lastUiUpdate >= 0.15 || isLossless {
+                    if becameVisible || now - self.lastUiUpdate >= 0.15 || isLossless {
                         self.lastUiUpdate = now
                         let snap = self.tracker.snapshot
                         DispatchQueue.main.async {
+                            if becameVisible && !self.hasVisibleFrame {
+                                self.hasVisibleFrame = true
+                                KagamiDiagLog.write("FirstVisibleContent decodedCount=\(decodedCount) fps=\(String(format: "%.1f", snap.fps))")
+                            }
                             self.telemetry = snap
                         }
                     }
                 } else if !isLossless {
+                    self.statsLock.lock()
+                    self._debugStats.decodeFailed += 1
+                    let failCount = self._debugStats.decodeFailed
+                    self.statsLock.unlock()
+                    if failCount <= 3 || failCount % 30 == 0 {
+                        KagamiDiagLog.write("DecodeFailed count=\(failCount) frameId=\(header.frameId) isKF=\(isKeyframe) bytes=\(payload.count)")
+                    }
                     self.waitingForKeyframe = true
                     let now = CFAbsoluteTimeGetCurrent()
                     if now - self.lastPliTime >= 0.25 {
@@ -303,5 +416,36 @@ public final class KagamiSession: ObservableObject {
 
     public func sendInput(_ packet: InputPacket) {
         transport?.sendInput(packet)
+    }
+
+    public func requestKeyframe(reason: String = "manual") {
+        transport?.requestKeyframe(reason: reason)
+    }
+
+    private static func pixelBufferHasVisibleContent(_ pb: CVPixelBuffer) -> Bool {
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return false }
+        let w = CVPixelBufferGetWidth(pb)
+        let h = CVPixelBufferGetHeight(pb)
+        let stride = CVPixelBufferGetBytesPerRow(pb)
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        var nonBlack = 0
+        var sampled = 0
+        var y = 0
+        while y < h {
+            let row = ptr + y * stride
+            var x = 0
+            while x < w {
+                let b = row[x * 4]
+                let g = row[x * 4 + 1]
+                let r = row[x * 4 + 2]
+                if max(r, max(g, b)) > 14 { nonBlack += 1 }
+                sampled += 1
+                x += 32
+            }
+            y += 32
+        }
+        return sampled > 0 && (Double(nonBlack) * 100.0 / Double(sampled)) >= 0.5
     }
 }

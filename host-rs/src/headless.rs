@@ -154,6 +154,11 @@ impl HeadlessRunner {
   </placement>
   <mouse>
     <default />
+    <context name="Desktop">
+      <mousebind button="Left" action="Press"><action name="None" /></mousebind>
+      <mousebind button="Right" action="Press"><action name="None" /></mousebind>
+      <mousebind button="Middle" action="Press"><action name="None" /></mousebind>
+    </context>
   </mouse>
   <windowRules>
     <windowRule identifier="*" serverDecoration="no">
@@ -564,6 +569,7 @@ fn run_wayland_loop(
     // Allow ~15% timing jitter below 1/fps so a 60Hz compositor never drops every other frame to 30fps
     let min_frame_interval = Duration::from_micros(850_000 / target_fps.max(1) as u64);
     let mut last_frame_sent = Instant::now() - min_frame_interval;
+    let mut last_cache_update = Instant::now() - Duration::from_secs(1);
     let mut last_damage_time = Instant::now();
     let mut last_bgra: Option<(Vec<u8>, u32, u32)> = None;
     let mut refined_sent = false;
@@ -627,20 +633,23 @@ fn run_wayland_loop(
                     last_damage_time = Instant::now();
                     refined_sent = false;
 
-                    // Keep a cached copy for refresh/lossless without cloning 6MB 60x/sec during FPS motion
-                    let need_cache = last_bgra.is_none()
-                        || (lossless_enabled.load(Ordering::Relaxed)
-                            && now_or_later_cache_due(last_frame_sent));
-                    if need_cache {
+                    // Keep a fresh cached frame for PLI/attach refresh without cloning 6MB 60x/sec during FPS motion
+                    let now = Instant::now();
+                    let lossless_on = lossless_enabled.load(Ordering::Relaxed);
+                    let cache_due = last_bgra.is_none()
+                        || now.duration_since(last_cache_update)
+                            >= Duration::from_millis(if lossless_on { 120 } else { 500 });
+                    if cache_due {
                         last_bgra = Some((bgra.clone(), w, h));
+                        last_cache_update = now;
                     }
 
                     // Push into GStreamer VA-API encoder (throttled to target FPS)
-                    let now = Instant::now();
                     if now.duration_since(last_frame_sent) >= min_frame_interval {
                         last_frame_sent = now;
-                        if lossless_enabled.load(Ordering::Relaxed) {
+                        if lossless_on {
                             last_bgra = Some((bgra.clone(), w, h));
+                            last_cache_update = now;
                         }
                         let _ = raw_frame_tx.try_send((bgra, w, h));
                     }
@@ -838,10 +847,6 @@ fn inject_wayland_input(
             }
         }
     }
-}
-
-fn now_or_later_cache_due(last_sent: Instant) -> bool {
-    last_sent.elapsed() >= Duration::from_millis(120)
 }
 
 fn extract_bgra(slot: &ShmSlot, y_invert: bool) -> Vec<u8> {

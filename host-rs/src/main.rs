@@ -771,7 +771,6 @@ async fn handle_client(
                                 {
                                     Ok(sess) => {
                                         let i = sess.info.clone();
-                                        att.lock().await.attach(c.clone(), sess);
                                         let started = ControlMessage::SessionStarted {
                                             session_id: i.session_id,
                                             app_id: i.app_id,
@@ -784,9 +783,12 @@ async fn handle_client(
                                             lossless_refinement: i.lossless_refinement,
                                             encoder_name: i.encoder_name,
                                         };
+                                        // Send SessionStarted BEFORE attaching video stream so the client
+                                        // resets its decoder before frame #0 (IDR) arrives on QUIC uni-stream!
                                         if write_control_msg(&mut send, &started).await.is_err() {
                                             break;
                                         }
+                                        att.lock().await.attach(c.clone(), sess);
                                     }
                                     Err(e) => {
                                         warn!(error = %e, "LaunchApp failed");

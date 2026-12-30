@@ -39,7 +39,7 @@ vertex VertexOut kagamiVertex(uint vid [[vertex_id]], constant Uniforms &u [[buf
 
 fragment float4 kagamiFragment(VertexOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    return tex.sample(s, in.texCoord);
+    return float4(tex.sample(s, in.texCoord).rgb, 1.0);
 }
 """
 
@@ -61,6 +61,19 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     private var videoHeight: CGFloat = 720
     private var lastModifierFlags: NSEvent.ModifierFlags = []
     private var cursorHiddenForLock = false
+
+    public private(set) var diagUpdateCount: Int = 0
+    public private(set) var diagDrawCount: Int = 0
+    public private(set) var diagDrawableNilCount: Int = 0
+    public private(set) var diagTexOkCount: Int = 0
+    public private(set) var diagLastTexStatus: CVReturn = 0
+    public var diagReadbackEnabled: Bool = false {
+        didSet { self.framebufferOnly = !diagReadbackEnabled }
+    }
+    public private(set) var diagLastRenderedNonBlackPct: Double = 0
+    public private(set) var diagLastRenderedLuma: Double = 0
+    public var diagDumpRenderedPngPath: String?
+    public static weak var activeViewForDiag: KagamiMetalNSView?
 
     public var fpsPointerLock: Bool = false {
         didSet {
@@ -89,6 +102,7 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
             CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &textureCache)
             setupPipeline(device: dev)
         }
+        Self.activeViewForDiag = self
     }
 
     deinit {
@@ -132,27 +146,55 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
         }
     }
 
+    public var hasPixelBuffer: Bool {
+        frameLock.lock()
+        defer { frameLock.unlock() }
+        return latestPixelBuffer != nil
+    }
+
     public func updatePixelBuffer(_ pb: CVPixelBuffer) {
         frameLock.lock()
         latestPixelBuffer = pb
         videoWidth = CGFloat(CVPixelBufferGetWidth(pb))
         videoHeight = CGFloat(CVPixelBufferGetHeight(pb))
+        diagUpdateCount += 1
         frameLock.unlock()
 
         DispatchQueue.main.async { [weak self] in
-            self?.setNeedsDisplay(self?.bounds ?? .zero)
+            guard let self else { return }
+            self.needsDisplay = true
+        }
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            needsDisplay = true
+        }
+    }
+
+    public override func layout() {
+        super.layout()
+        if hasPixelBuffer {
+            needsDisplay = true
         }
     }
 
     // MARK: - MTKViewDelegate
 
-    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        if hasPixelBuffer {
+            needsDisplay = true
+        }
+    }
 
     public func draw(in view: MTKView) {
+        diagDrawCount += 1
         guard let drawable = view.currentDrawable,
               let rpd = view.currentRenderPassDescriptor,
               let cmdBuf = commandQueue?.makeCommandBuffer(),
               let pipelineState else {
+            diagDrawableNilCount += 1
             return
         }
 
@@ -179,7 +221,9 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
                 0,
                 &cvTex
             )
+            diagLastTexStatus = st
             if st == kCVReturnSuccess, let cvTex, let metalTex = CVMetalTextureGetTexture(cvTex) {
+                diagTexOkCount += 1
                 let viewW = max(Float(view.drawableSize.width), 1)
                 let viewH = max(Float(view.drawableSize.height), 1)
                 let videoAspect = Float(vw / max(vh, 1))
@@ -202,6 +246,69 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
         encoder.endEncoding()
         cmdBuf.present(drawable)
         cmdBuf.commit()
+
+        if diagDrawCount == 1 {
+            KagamiDiagLog.write("FirstMetalDraw texOk=\(diagTexOkCount) texSt=\(diagLastTexStatus) bounds=\(Int(bounds.width))x\(Int(bounds.height)) drw=\(Int(drawableSize.width))x\(Int(drawableSize.height))")
+        }
+
+        if diagReadbackEnabled && diagTexOkCount > 0 && (diagDrawCount <= 3 || diagDrawCount % 15 == 0) {
+            cmdBuf.waitUntilCompleted()
+            let tex = drawable.texture
+            let tw = tex.width
+            let th = tex.height
+            if tw > 0 && th > 0 {
+                let bpr = tw * 4
+                var buf = [UInt8](repeating: 0, count: bpr * th)
+                tex.getBytes(&buf, bytesPerRow: bpr, from: MTLRegionMake2D(0, 0, tw, th), mipmapLevel: 0)
+                var sampled = 0
+                var nonBlack = 0
+                var lumaSum: Double = 0
+                var y = 0
+                while y < th {
+                    let rowOff = y * bpr
+                    var x = 0
+                    while x < tw {
+                        let off = rowOff + x * 4
+                        let b = buf[off], g = buf[off + 1], r = buf[off + 2]
+                        if max(r, max(g, b)) > 14 { nonBlack += 1 }
+                        lumaSum += 0.299 * Double(r) + 0.587 * Double(g) + 0.114 * Double(b)
+                        sampled += 1
+                        x += 16
+                    }
+                    y += 16
+                }
+                if sampled > 0 {
+                    diagLastRenderedNonBlackPct = Double(nonBlack) * 100.0 / Double(sampled)
+                    diagLastRenderedLuma = lumaSum / Double(sampled)
+                }
+                if let dumpPath = diagDumpRenderedPngPath, diagLastRenderedNonBlackPct >= 1.0 {
+                    let data = Data(buf)
+                    if let prov = CGDataProvider(data: data as CFData),
+                       let cg = CGImage(
+                           width: tw,
+                           height: th,
+                           bitsPerComponent: 8,
+                           bitsPerPixel: 32,
+                           bytesPerRow: bpr,
+                           space: CGColorSpaceCreateDeviceRGB(),
+                           bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue),
+                           provider: prov,
+                           decode: nil,
+                           shouldInterpolate: false,
+                           intent: .defaultIntent
+                       ) {
+                        let rep = NSBitmapImageRep(cgImage: cg)
+                        if let png = rep.representation(using: .png, properties: [:]) {
+                            try? png.write(to: URL(fileURLWithPath: dumpPath))
+                        }
+                    }
+                }
+            }
+        }
+
+        if let cache = textureCache {
+            CVMetalTextureCacheFlush(cache, 0)
+        }
     }
 
     // MARK: - Pointer & Keyboard Input
@@ -344,8 +451,8 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
 public struct MetalVideoRepresentable: NSViewRepresentable {
     @ObservedObject var session: KagamiSession
 
-    public func makeNSView(context: Context) -> KagamiMetalNSView {
-        let view = KagamiMetalNSView()
+    private func bindView(_ view: KagamiMetalNSView) {
+        KagamiMetalNSView.activeViewForDiag = view
         view.onInput = { [weak session] pkt in
             session?.sendInput(pkt)
         }
@@ -361,14 +468,26 @@ public struct MetalVideoRepresentable: NSViewRepresentable {
         session.onDecodedPixelBuffer = { [weak view] pb in
             view?.updatePixelBuffer(pb)
         }
-        // Immediately render any already-decoded first frame (prevents initial black window!)
         if let existing = session.latestPixelBuffer {
             view.updatePixelBuffer(existing)
         }
+    }
+
+    public func makeNSView(context: Context) -> KagamiMetalNSView {
+        let view = KagamiMetalNSView()
+        KagamiDiagLog.write("MetalVideoRepresentable.makeNSView")
+        bindView(view)
         return view
     }
 
     public func updateNSView(_ nsView: KagamiMetalNSView, context: Context) {
         nsView.fpsPointerLock = session.fpsPointerLock
+        // Always ensure active view stays wired even if SwiftUI reuses/reopens the Window scene!
+        if KagamiMetalNSView.activeViewForDiag !== nsView {
+            KagamiDiagLog.write("MetalVideoRepresentable.rebindView")
+            bindView(nsView)
+        } else if !nsView.hasPixelBuffer, let existing = session.latestPixelBuffer {
+            nsView.updatePixelBuffer(existing)
+        }
     }
 }

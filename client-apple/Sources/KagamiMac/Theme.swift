@@ -107,6 +107,8 @@ final class BackdropStore: ObservableObject {
 
 /// Procedural anime twilight sky with soft sakura-moon glow and gently drifting cherry blossom petals.
 struct SakuraAtmosphereView: View {
+    var paused: Bool = false
+
     private struct Petal {
         let xPhase: Double
         let yPhase: Double
@@ -152,29 +154,31 @@ struct SakuraAtmosphereView: View {
                 endRadius: 460
             )
 
-            TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
-                let t = timeline.date.timeIntervalSinceReferenceDate
-                Canvas { ctx, size in
-                    for p in petals {
-                        let progress = (p.yPhase + t * p.speed).truncatingRemainder(dividingBy: 1.0)
-                        let y = progress * Double(size.height + 30) - 15
-                        let x = p.xPhase * Double(size.width) + sin(t * 0.9 + p.xPhase * 12) * p.sway
-                        let rect = CGRect(x: x, y: y, width: Double(p.size * 1.45), height: Double(p.size * 0.85))
-                        var path = Path(ellipseIn: rect)
-                        let angle = Angle(radians: sin(t + p.yPhase * 8) * 0.7 + 0.5)
-                        let center = CGPoint(x: rect.midX, y: rect.midY)
-                        let transform = CGAffineTransform(translationX: center.x, y: center.y)
-                            .rotated(by: CGFloat(angle.radians))
-                            .translatedBy(x: -center.x, y: -center.y)
-                        path = path.applying(transform)
-                        let col = p.isPink
-                            ? KagamiTheme.sakura.opacity(p.opacity)
-                            : KagamiTheme.lavender.opacity(p.opacity)
-                        ctx.fill(path, with: .color(col))
+            if !paused {
+                TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { timeline in
+                    let t = timeline.date.timeIntervalSinceReferenceDate
+                    Canvas { ctx, size in
+                        for p in petals {
+                            let progress = (p.yPhase + t * p.speed).truncatingRemainder(dividingBy: 1.0)
+                            let y = progress * Double(size.height + 30) - 15
+                            let x = p.xPhase * Double(size.width) + sin(t * 0.9 + p.xPhase * 12) * p.sway
+                            let rect = CGRect(x: x, y: y, width: Double(p.size * 1.45), height: Double(p.size * 0.85))
+                            var path = Path(ellipseIn: rect)
+                            let angle = Angle(radians: sin(t + p.yPhase * 8) * 0.7 + 0.5)
+                            let center = CGPoint(x: rect.midX, y: rect.midY)
+                            let transform = CGAffineTransform(translationX: center.x, y: center.y)
+                                .rotated(by: CGFloat(angle.radians))
+                                .translatedBy(x: -center.x, y: -center.y)
+                            path = path.applying(transform)
+                            let col = p.isPink
+                                ? KagamiTheme.sakura.opacity(p.opacity)
+                                : KagamiTheme.lavender.opacity(p.opacity)
+                            ctx.fill(path, with: .color(col))
+                        }
                     }
                 }
+                .allowsHitTesting(false)
             }
-            .allowsHitTesting(false)
         }
     }
 }
