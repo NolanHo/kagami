@@ -59,7 +59,14 @@ public final class KagamiSession: ObservableObject {
     @Published public private(set) var hasVisibleFrame: Bool = false
     @Published public var losslessRefinementEnabled: Bool = true
     @Published public var showHud: Bool = false
-    @Published public var fpsPointerLock: Bool = false
+    @Published public var fpsPointerLock: Bool = false {
+        didSet {
+            guard fpsPointerLock != oldValue else { return }
+            // When Mac hides local cursor for FPS lock (⌘G), enable host software cursor so
+            // in-game pause/Esc menus still render the game's cursor seamlessly!
+            transport?.setCursorOverlay(visible: fpsPointerLock)
+        }
+    }
 
     private let audioCountLock = NSLock()
     private var _audioPacketsReceived: UInt64 = 0

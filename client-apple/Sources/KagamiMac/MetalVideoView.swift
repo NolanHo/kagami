@@ -86,6 +86,7 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     public var onToggleHud: (() -> Void)?
     public var onToggleLossless: (() -> Void)?
     public var onTogglePointerLock: (() -> Void)?
+    public var onToggleFullScreen: (() -> Void)?
 
     public init() {
         let dev = MTLCreateSystemDefaultDevice()
@@ -181,6 +182,7 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if let win = window {
+            win.collectionBehavior.insert(.fullScreenPrimary)
             win.acceptsMouseMovedEvents = true
             win.makeFirstResponder(self)
             needsDisplay = true
@@ -390,6 +392,9 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
             onInput?(.mouseButton(button: button, pressed: pressed, xNorm: -1, yNorm: -1))
         } else if let (x, y) = normalizedPoint(for: event) {
             onInput?(.mouseButton(button: button, pressed: pressed, xNorm: x, yNorm: y))
+        } else if !pressed {
+            // Never drop mouseUp if the user released slightly outside the letterboxed rect
+            onInput?(.mouseButton(button: button, pressed: false, xNorm: -1, yNorm: -1))
         }
     }
 
@@ -425,6 +430,9 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
                 return
             case "g":
                 onTogglePointerLock?()
+                return
+            case "f":
+                onToggleFullScreen?()
                 return
             default:
                 super.keyDown(with: event)
@@ -478,6 +486,9 @@ public struct MetalVideoRepresentable: NSViewRepresentable {
         }
         view.onTogglePointerLock = { [weak session] in
             DispatchQueue.main.async { session?.fpsPointerLock.toggle() }
+        }
+        view.onToggleFullScreen = { [weak view] in
+            DispatchQueue.main.async { view?.window?.toggleFullScreen(nil) }
         }
         session.onDecodedPixelBuffer = { [weak view] pb in
             view?.updatePixelBuffer(pb)

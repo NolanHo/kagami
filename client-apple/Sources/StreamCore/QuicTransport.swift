@@ -263,6 +263,11 @@ public final class QuicTransport {
         sendControl(Msg(enabled: enabled))
     }
 
+    public func setCursorOverlay(visible: Bool) {
+        struct Msg: Encodable { let type = "set_cursor_overlay"; let visible: Bool }
+        sendControl(Msg(visible: visible))
+    }
+
     private func sendControl<T: Encodable>(_ msg: T) {
         guard let framed = try? frameControlJSON(msg) else { return }
         queue.async { [weak self] in

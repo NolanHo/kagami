@@ -139,6 +139,7 @@ struct RunningSession {
     _audio: Option<AudioSession>,
     input: SessionInputSink,
     lossless_enabled: Arc<AtomicBool>,
+    cursor_overlay: Arc<AtomicBool>,
     video_bcast: broadcast::Sender<Arc<VideoFramePacket>>,
     audio_bcast: broadcast::Sender<AudioPacket>,
     forward_task: tokio::task::JoinHandle<()>,
@@ -226,6 +227,7 @@ impl DaemonState {
         };
         let initial_lossless = if is_fps { false } else { self.default_lossless };
         let lossless_enabled = Arc::new(AtomicBool::new(initial_lossless));
+        let cursor_overlay = Arc::new(AtomicBool::new(false));
         let frame_counter = Arc::new(AtomicU64::new(1));
         let (frame_tx, mut frame_rx) = mpsc::channel::<VideoFramePacket>(2);
         let (video_bcast, _) = broadcast::channel::<Arc<VideoFramePacket>>(4);
@@ -302,6 +304,7 @@ impl DaemonState {
                         pulse_sink,
                         still_delay_ms: self.still_ms,
                         lossless_enabled: lossless_enabled.clone(),
+                        cursor_overlay: cursor_overlay.clone(),
                         is_desktop: true,
                     },
                     raw_tx,
@@ -368,6 +371,7 @@ impl DaemonState {
                         pulse_sink,
                         still_delay_ms: self.still_ms,
                         lossless_enabled: lossless_enabled.clone(),
+                        cursor_overlay: cursor_overlay.clone(),
                         is_desktop: false,
                     },
                     raw_tx,
@@ -454,6 +458,7 @@ impl DaemonState {
             _audio: audio_guard,
             input: input_sink,
             lossless_enabled,
+            cursor_overlay,
             video_bcast,
             audio_bcast,
             forward_task,
@@ -826,6 +831,13 @@ async fn handle_client(
                                 info!(enabled, "Client toggled Progressive Lossless Sharpening");
                                 if let Some(s) = att.lock().await.session.as_ref() {
                                     s.lossless_enabled.store(enabled, Ordering::Relaxed);
+                                    s.request_keyframe_and_refresh();
+                                }
+                            }
+                            ControlMessage::SetCursorOverlay { visible } => {
+                                debug!(visible, "Client toggled host software cursor overlay");
+                                if let Some(s) = att.lock().await.session.as_ref() {
+                                    s.cursor_overlay.store(visible, Ordering::Relaxed);
                                     s.request_keyframe_and_refresh();
                                 }
                             }

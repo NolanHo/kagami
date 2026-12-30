@@ -47,6 +47,7 @@ pub struct HeadlessLaunchSpec {
     pub pulse_sink: Option<String>,
     pub still_delay_ms: u64,
     pub lossless_enabled: Arc<AtomicBool>,
+    pub cursor_overlay: Arc<AtomicBool>,
     pub is_desktop: bool,
 }
 
@@ -311,6 +312,7 @@ fi
         let target_fps = spec.fps.max(1);
         let still_delay = Duration::from_millis(spec.still_delay_ms);
         let lossless_enabled = spec.lossless_enabled;
+        let cursor_overlay = spec.cursor_overlay;
         let sock_for_input = sock_path.clone();
         let run_for_input = running.clone();
 
@@ -337,6 +339,7 @@ fi
                     target_fps,
                     still_delay,
                     lossless_enabled,
+                    cursor_overlay,
                 ) {
                     warn!(error = %e, "Headless Wayland capture loop exited");
                 }
@@ -550,6 +553,9 @@ fn run_wayland_input_loop(
     let epoch = Instant::now();
     let mut mods_depressed: u32 = 0;
     let mut batch: Vec<InputEvent> = Vec::with_capacity(32);
+    let mut last_btn_press: Option<(u8, Instant)> = None;
+    let mut last_key_press: Option<(u16, Instant)> = None;
+    let mut last_abs_pos: Option<(f32, f32)> = None;
 
     while running.load(Ordering::Relaxed) {
         let first = match input_rx.recv_timeout(Duration::from_millis(150)) {
@@ -582,9 +588,99 @@ fn run_wayland_input_loop(
                 _ => batch.push(ev),
             }
         }
-        let ts_ms = epoch.elapsed().as_millis() as u32;
         for ev in batch.drain(..) {
-            inject_wayland_input(&vptr, &vkbd, &mut mods_depressed, ts_ms, ev);
+            match &ev {
+                InputEvent::MouseMove { x_norm, y_norm } => {
+                    last_abs_pos = Some((*x_norm, *y_norm));
+                    let ts_ms = epoch.elapsed().as_millis() as u32;
+                    inject_wayland_input(&vptr, &vkbd, &mut mods_depressed, ts_ms, ev);
+                }
+                InputEvent::MouseButton {
+                    button,
+                    pressed,
+                    x_norm,
+                    y_norm,
+                } => {
+                    if *pressed {
+                        // Flush hover position slightly ahead of ButtonPress if cursor jumped so VGUI menus arm hover
+                        if *x_norm >= 0.0 && *y_norm >= 0.0 {
+                            let moved = match last_abs_pos {
+                                Some((lx, ly)) => (lx - *x_norm).abs() > 0.002 || (ly - *y_norm).abs() > 0.002,
+                                None => true,
+                            };
+                            last_abs_pos = Some((*x_norm, *y_norm));
+                            if moved {
+                                if let Some(vp) = &vptr {
+                                    let ts_m = epoch.elapsed().as_millis() as u32;
+                                    let x = (x_norm.clamp(0.0, 1.0) * 10000.0) as u32;
+                                    let y = (y_norm.clamp(0.0, 1.0) * 10000.0) as u32;
+                                    vp.motion_absolute(ts_m, x, y, 10000, 10000);
+                                    vp.frame();
+                                    let _ = conn.flush();
+                                    std::thread::sleep(Duration::from_millis(3));
+                                }
+                            }
+                        }
+                        let ts_ms = epoch.elapsed().as_millis() as u32;
+                        inject_wayland_input(
+                            &vptr,
+                            &vkbd,
+                            &mut mods_depressed,
+                            ts_ms,
+                            InputEvent::MouseButton {
+                                button: *button,
+                                pressed: true,
+                                x_norm: -1.0,
+                                y_norm: -1.0,
+                            },
+                        );
+                        let _ = conn.flush();
+                        last_btn_press = Some((*button, Instant::now()));
+                    } else {
+                        // Guarantee >= 22ms hold (>1 60Hz tick) so fast trackpad taps / coalesced packets
+                        // are NEVER swallowed by Source Engine VGUI or Wine!
+                        if let Some((b, t0)) = last_btn_press {
+                            if b == *button {
+                                let min_hold = Duration::from_millis(22);
+                                let el = t0.elapsed();
+                                if el < min_hold {
+                                    std::thread::sleep(min_hold - el);
+                                }
+                                last_btn_press = None;
+                            }
+                        }
+                        let ts_ms = epoch.elapsed().as_millis() as u32;
+                        inject_wayland_input(&vptr, &vkbd, &mut mods_depressed, ts_ms, ev);
+                        let _ = conn.flush();
+                    }
+                }
+                InputEvent::KeyEvent { evdev_code, pressed } => {
+                    if *pressed {
+                        let ts_ms = epoch.elapsed().as_millis() as u32;
+                        inject_wayland_input(&vptr, &vkbd, &mut mods_depressed, ts_ms, ev);
+                        let _ = conn.flush();
+                        last_key_press = Some((*evdev_code, Instant::now()));
+                    } else {
+                        if let Some((k, t0)) = last_key_press {
+                            if k == *evdev_code {
+                                let min_hold = Duration::from_millis(18);
+                                let el = t0.elapsed();
+                                if el < min_hold {
+                                    std::thread::sleep(min_hold - el);
+                                }
+                                last_key_press = None;
+                            }
+                        }
+                        let ts_ms = epoch.elapsed().as_millis() as u32;
+                        inject_wayland_input(&vptr, &vkbd, &mut mods_depressed, ts_ms, ev);
+                        let _ = conn.flush();
+                    }
+                }
+                _ => {
+                    let ts_ms = epoch.elapsed().as_millis() as u32;
+                    inject_wayland_input(&vptr, &vkbd, &mut mods_depressed, ts_ms, ev);
+                }
+            }
         }
         let _ = conn.flush();
     }
@@ -610,6 +706,7 @@ fn run_wayland_capture_loop(
     target_fps: u32,
     still_delay: Duration,
     lossless_enabled: Arc<AtomicBool>,
+    cursor_overlay: Arc<AtomicBool>,
 ) -> Result<()> {
     let stream = UnixStream::connect(&sock_path)
         .with_context(|| format!("connect to headless Wayland socket {}", sock_path.display()))?;
@@ -660,9 +757,10 @@ fn run_wayland_capture_loop(
     let mut logged_shm_format = false;
 
     // Kick off first immediate screencopy
+    let overlay_flag = |c: &AtomicBool| if c.load(Ordering::Relaxed) { 1 } else { 0 };
     state.frame_status = FrameStatus::Pending;
     state.use_damage = false;
-    state.active_frame = Some(sc_mgr.capture_output(0, &output, &qh, ()));
+    state.active_frame = Some(sc_mgr.capture_output(overlay_flag(&cursor_overlay), &output, &qh, ()));
     conn.flush()?;
 
     while running.load(Ordering::Relaxed) {
@@ -732,7 +830,8 @@ fn run_wayland_capture_loop(
                 // This sleeps at 0% CPU until the game actually draws a new frame.
                 state.frame_status = FrameStatus::Pending;
                 state.use_damage = true;
-                state.active_frame = Some(sc_mgr.capture_output(0, &output, &qh, ()));
+                state.active_frame =
+                    Some(sc_mgr.capture_output(overlay_flag(&cursor_overlay), &output, &qh, ()));
                 let _ = conn.flush();
             }
             FrameStatus::Failed => {
@@ -741,7 +840,8 @@ fn run_wayland_capture_loop(
                 }
                 state.frame_status = FrameStatus::Pending;
                 state.use_damage = false;
-                state.active_frame = Some(sc_mgr.capture_output(0, &output, &qh, ()));
+                state.active_frame =
+                    Some(sc_mgr.capture_output(overlay_flag(&cursor_overlay), &output, &qh, ()));
                 let _ = conn.flush();
             }
             FrameStatus::Idle | FrameStatus::Pending => {}

@@ -855,7 +855,7 @@ struct ConsoleView: View {
 
             Spacer()
 
-            Text("⌘I 指示条  •  ⌘L 无损锐化  •  ⌘G FPS锁鼠")
+            Text("⌘I 状态条  •  ⌘F 全屏  •  ⌘G FPS锁鼠  •  ⌘L 无损锐化")
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(KagamiTheme.textMuted)
         }
@@ -1328,6 +1328,11 @@ struct KagamiMacApp: App {
                     session.fpsPointerLock.toggle()
                 }
                 .keyboardShortcut("g", modifiers: .command)
+
+                Button("切换全屏模式") {
+                    NSApp.keyWindow?.toggleFullScreen(nil)
+                }
+                .keyboardShortcut("f", modifiers: .command)
 
                 Divider()
 

@@ -78,6 +78,19 @@ struct HudOverlayView: View {
             .help("切换 FPS 相对鼠标锁定 (⌘G)")
 
             Button {
+                NSApp.keyWindow?.toggleFullScreen(nil)
+            } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(KagamiTheme.textPrimary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color.white.opacity(0.12), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("切换全屏模式 (⌘F)")
+
+            Button {
                 session.showHud = false
             } label: {
                 Image(systemName: "xmark")

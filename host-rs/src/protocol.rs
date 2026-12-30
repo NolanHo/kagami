@@ -114,6 +114,9 @@ pub enum ControlMessage {
     SetLosslessRefinement {
         enabled: bool,
     },
+    SetCursorOverlay {
+        visible: bool,
+    },
     Ping {
         client_ts_us: u64,
     },
