@@ -275,6 +275,7 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     public override func mouseMoved(with event: NSEvent) { sendPointerMotion(event) }
     public override func mouseDragged(with event: NSEvent) { sendPointerMotion(event) }
     public override func rightMouseDragged(with event: NSEvent) { sendPointerMotion(event) }
+    public override func otherMouseDragged(with event: NSEvent) { sendPointerMotion(event) }
 
     public override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
@@ -309,6 +310,8 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
                 return
             }
         }
+        // Ignore macOS auto-repeat ticks so holding WASD in FPS games never stutters
+        if event.isARepeat { return }
         if let code = KeycodeMap.macToEvdev(event.keyCode) {
             onInput?(.keyEvent(evdevCode: code, pressed: true))
         }

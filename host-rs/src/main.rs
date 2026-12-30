@@ -218,7 +218,14 @@ impl DaemonState {
         let h = if height >= 240 { height } else { spec.entry.default_height };
         let fps = fps.clamp(15, 120);
 
-        let lossless_enabled = Arc::new(AtomicBool::new(self.default_lossless));
+        let is_fps = spec.entry.category.eq_ignore_ascii_case("fps");
+        let effective_bitrate = if is_fps {
+            self.default_bitrate.max(24_000)
+        } else {
+            self.default_bitrate
+        };
+        let initial_lossless = if is_fps { false } else { self.default_lossless };
+        let lossless_enabled = Arc::new(AtomicBool::new(initial_lossless));
         let frame_counter = Arc::new(AtomicU64::new(1));
         let (frame_tx, mut frame_rx) = mpsc::channel::<VideoFramePacket>(8);
         let (video_bcast, _) = broadcast::channel::<Arc<VideoFramePacket>>(16);
@@ -339,12 +346,20 @@ impl DaemonState {
                     (None, None)
                 };
 
+                let resolved_args: Vec<String> = args
+                    .into_iter()
+                    .map(|a| {
+                        a.replace("{width}", &w.to_string())
+                            .replace("{height}", &h.to_string())
+                    })
+                    .collect();
+
                 let (raw_tx, raw_rx) = std_mpsc::sync_channel::<(Vec<u8>, u32, u32)>(2);
                 let runner = HeadlessRunner::start(
                     HeadlessLaunchSpec {
                         session_tag: session_id.clone(),
                         command,
-                        args,
+                        args: resolved_args,
                         working_dir,
                         env,
                         width: w as u32,
@@ -382,7 +397,7 @@ impl DaemonState {
             PipelineConfig {
                 source: capture_cfg,
                 codec,
-                bitrate_kbps: self.default_bitrate,
+                bitrate_kbps: effective_bitrate,
                 fps,
                 still_delay_ms: self.still_ms,
                 lossless_enabled: lossless_enabled.clone(),
@@ -418,7 +433,7 @@ impl DaemonState {
             codec: codec.as_str().to_string(),
             fps,
             audio_enabled,
-            lossless_refinement: self.default_lossless,
+            lossless_refinement: initial_lossless,
             encoder_name: media.encoder_name.clone(),
         };
 

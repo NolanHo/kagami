@@ -173,6 +173,57 @@ pub fn discover_apps(config_dir: &Path) -> Vec<AppSpec> {
         }
     }
 
+    // 2b. Auto-discover Steam Native Left 4 Dead 2 (AppID 550)
+    if let Ok(home) = std::env::var("HOME") {
+        let l4d2_dir = PathBuf::from(&home).join(".local/share/Steam/steamapps/common/Left 4 Dead 2");
+        let hl2_sh = l4d2_dir.join("hl2.sh");
+        if hl2_sh.exists() && seen_ids.insert("l4d2".to_string()) {
+            let scout_rt = PathBuf::from(&home)
+                .join(".local/share/Steam/steamapps/common/SteamLinuxRuntime/run-in-scout-on-soldier");
+            let mut game_args = vec![
+                hl2_sh.to_string_lossy().to_string(),
+                "-game".into(),
+                "left4dead2".into(),
+                "-steam".into(),
+                "-novid".into(),
+                "-vulkan".into(),
+                "-windowed".into(),
+                "-noborder".into(),
+                "-w".into(),
+                "{width}".into(),
+                "-h".into(),
+                "{height}".into(),
+            ];
+            let (command, args) = if scout_rt.exists() {
+                let mut a = vec!["--".into()];
+                a.append(&mut game_args);
+                (scout_rt.to_string_lossy().to_string(), a)
+            } else {
+                (game_args.remove(0), game_args)
+            };
+            let mut env = HashMap::new();
+            env.insert("SteamAppId".into(), "550".into());
+            env.insert("SteamGameId".into(), "550".into());
+            env.insert("SDL_VIDEO_WINDOW_POS".into(), "0,0".into());
+            specs.push(AppSpec {
+                entry: AppEntry {
+                    id: "l4d2".to_string(),
+                    name: "Left 4 Dead 2".to_string(),
+                    category: "FPS".to_string(),
+                    description: "原生 Linux Vulkan + 24Mbps 低延迟流（进游戏后按 ⌘G 锁定视角鼠标，支持 WASD/射击/滚轮切枪）".to_string(),
+                    default_width: 1600,
+                    default_height: 900,
+                },
+                launch: AppLaunchKind::HeadlessCommand {
+                    command,
+                    args,
+                    working_dir: Some(l4d2_dir),
+                    env,
+                },
+            });
+        }
+    }
+
     // 3. Auto-add Steam (Big Picture / Windowed) if installed
     if Path::new("/usr/bin/steam").exists() && seen_ids.insert("steam".to_string()) {
         specs.push(AppSpec {

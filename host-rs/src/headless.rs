@@ -780,10 +780,12 @@ fn inject_wayland_input(
         InputEvent::MouseScroll { dx, dy } => {
             if let Some(vp) = vptr {
                 if dy.abs() > 0.01 {
-                    vp.axis(ts_ms, wl_pointer::Axis::VerticalScroll, dy as f64);
+                    let step = if dy > 0.0 { 1 } else { -1 };
+                    vp.axis_discrete(ts_ms, wl_pointer::Axis::VerticalScroll, dy as f64, step);
                 }
                 if dx.abs() > 0.01 {
-                    vp.axis(ts_ms, wl_pointer::Axis::HorizontalScroll, dx as f64);
+                    let step = if dx > 0.0 { 1 } else { -1 };
+                    vp.axis_discrete(ts_ms, wl_pointer::Axis::HorizontalScroll, dx as f64, step);
                 }
                 vp.frame();
             }

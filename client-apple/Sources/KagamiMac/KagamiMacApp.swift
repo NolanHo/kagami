@@ -886,6 +886,7 @@ struct ConsoleView: View {
 
 struct GamePlayerWindowView: View {
     @ObservedObject var session: KagamiSession
+    @State private var fpsBannerText: String?
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -898,11 +899,45 @@ struct GamePlayerWindowView: View {
                     .padding(.trailing, 12)
                     .transition(.opacity)
             }
+
+            if let toast = fpsBannerText {
+                VStack {
+                    Text(toast)
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(KagamiTheme.textPrimary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color(red: 0.08, green: 0.06, blue: 0.14).opacity(0.90), in: Capsule())
+                        .overlay(Capsule().strokeBorder(KagamiTheme.amber.opacity(0.60), lineWidth: 1))
+                        .padding(.top, 16)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
         }
         .frame(minWidth: 640, minHeight: 360)
         .navigationTitle(session.windowTitle)
         .preferredColorScheme(.dark)
+        .onChange(of: session.fpsPointerLock) { _, locked in
+            withAnimation(.easeInOut(duration: 0.2)) {
+                fpsBannerText = locked ? "FPS 锁鼠已开启 — 按 ⌘G 释放光标" : "已释放自由光标"
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                withAnimation(.easeOut(duration: 0.35)) {
+                    fpsBannerText = nil
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            // Safety: always release cursor lock if user Cmd-Tabs away!
+            if session.fpsPointerLock {
+                session.fpsPointerLock = false
+            }
+        }
         .onDisappear {
+            session.fpsPointerLock = false
             if session.isStreaming {
                 session.detachToLibrary()
             }
