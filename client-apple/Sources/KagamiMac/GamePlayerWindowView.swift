@@ -17,39 +17,41 @@ struct GamePlayerWindowView: View {
       if !session.hasVisibleFrame {
         VStack(spacing: 12) {
           ProgressView()
-            .controlSize(.regular)
-            .tint(KagamiTheme.sakura)
+            .controlSize(.small)
+            .tint(KagamiTheme.overlayTextPrimary)
           Text("正在启动 \(session.windowTitle)…")
-            .font(.system(size: 15, weight: .bold, design: .rounded))
-            .foregroundStyle(KagamiTheme.textPrimary)
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(KagamiTheme.overlayTextPrimary)
           let dbg = session.debugStats
           Text(
-            "已收 \(dbg.videoReceived) 帧 • 已解码 \(dbg.decodedOk) 帧 • \(session.telemetry.resolution)"
+            "已收 \(dbg.videoReceived) 帧 · 已解码 \(dbg.decodedOk) 帧 · \(session.telemetry.resolution)"
           )
           .font(.system(size: 11, design: .monospaced))
-          .foregroundStyle(KagamiTheme.textSecondary)
+          .foregroundStyle(KagamiTheme.overlayTextSecondary)
           Text("Wine / Steam 首次拉起通常需 2~5 秒；若长时间无画面可点下方刷新")
             .font(.system(size: 11))
-            .foregroundStyle(KagamiTheme.textMuted)
+            .foregroundStyle(KagamiTheme.overlayTextMuted)
           Button("刷新关键帧") {
             session.requestKeyframe(reason: "user_refresh")
           }
           .buttonStyle(.plain)
-          .font(.system(size: 11, weight: .semibold))
-          .foregroundStyle(.white)
-          .padding(.horizontal, 14)
+          .font(.system(size: 11.5, weight: .medium))
+          .foregroundStyle(KagamiTheme.overlayTextPrimary)
+          .padding(.horizontal, 13)
           .padding(.vertical, 6)
-          .background(KagamiTheme.sakura.opacity(0.32), in: Capsule())
-          .overlay(Capsule().strokeBorder(KagamiTheme.sakura.opacity(0.65)))
+          .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+          .overlay(
+            RoundedRectangle(cornerRadius: 7).strokeBorder(KagamiTheme.overlayBorder, lineWidth: 1)
+          )
         }
-        .padding(24)
+        .padding(22)
         .background(
-          Color(red: 0.06, green: 0.05, blue: 0.12).opacity(0.86),
-          in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+          KagamiTheme.overlaySurface,
+          in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
         .overlay(
-          RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(
-            Color.white.opacity(0.14))
+          RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(KagamiTheme.overlayBorder, lineWidth: 1)
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
@@ -64,12 +66,18 @@ struct GamePlayerWindowView: View {
       if let toast = fpsBannerText {
         VStack {
           Text(toast)
-            .font(.system(size: 12, weight: .semibold, design: .rounded))
-            .foregroundStyle(KagamiTheme.textPrimary)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(KagamiTheme.overlayTextPrimary)
             .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(Color(red: 0.08, green: 0.06, blue: 0.14).opacity(0.90), in: Capsule())
-            .overlay(Capsule().strokeBorder(KagamiTheme.amber.opacity(0.60), lineWidth: 1))
+            .padding(.vertical, 7)
+            .background(
+              KagamiTheme.overlaySurface,
+              in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .overlay(
+              RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(KagamiTheme.overlayBorder, lineWidth: 1)
+            )
             .padding(.top, 16)
           Spacer()
         }

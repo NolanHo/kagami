@@ -114,10 +114,11 @@ struct KagamiMacApp: App {
   }
 
   var body: some Scene {
-    Window("Kagami 控制台", id: "console") {
+    Window("Kagami", id: "console") {
       ConsoleView(session: session, hostStore: hostStore, cli: cli)
     }
-    .defaultSize(width: 1040, height: 640)
+    .windowStyle(.hiddenTitleBar)
+    .defaultSize(width: 920, height: 600)
 
     Window(session.windowTitle, id: "game-player") {
       GamePlayerWindowView(session: session)

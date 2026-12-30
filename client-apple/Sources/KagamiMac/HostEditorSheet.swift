@@ -25,46 +25,55 @@ struct HostEditorSheet: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      HStack {
-        Image(systemName: "server.rack")
-          .foregroundStyle(KagamiTheme.sakura)
-          .font(.system(size: 18, weight: .semibold))
+    VStack(alignment: .leading, spacing: 18) {
+      HStack(spacing: 10) {
+        KagamiHankoSeal(size: 20)
         Text(editing == nil ? "添加远程主机" : "编辑主机配置")
-          .font(.system(size: 17, weight: .bold, design: .rounded))
-          .foregroundStyle(KagamiTheme.textPrimary)
+          .font(.system(size: 15.5, weight: .semibold))
+          .foregroundStyle(KagamiTheme.inkPrimary)
         Spacer()
       }
 
       VStack(alignment: .leading, spacing: 12) {
-        fieldRow("主机名称", placeholder: "例如：nolan-arch / 卧室主力机", text: $name)
+        fieldRow("主机名称", placeholder: "例如：nolan-arch", text: $name)
         HStack(spacing: 12) {
           fieldRow("IP 或域名", placeholder: "192.168.5.11", text: $host)
           VStack(alignment: .leading, spacing: 5) {
-            Text("QUIC 端口")
-              .font(.system(size: 11, weight: .semibold))
-              .foregroundStyle(KagamiTheme.textSecondary)
+            Text("端口")
+              .font(.system(size: 11, weight: .medium))
+              .foregroundStyle(KagamiTheme.inkSecondary)
             TextField("48910", text: $portStr)
               .textFieldStyle(.plain)
-              .font(.system(size: 13, design: .monospaced))
-              .foregroundStyle(KagamiTheme.textPrimary)
+              .font(.system(size: 12.5, design: .monospaced))
+              .foregroundStyle(KagamiTheme.inkPrimary)
               .padding(.horizontal, 10)
-              .padding(.vertical, 8)
-              .background(KagamiTheme.inputBg, in: RoundedRectangle(cornerRadius: 8))
-              .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.14)))
-              .frame(width: 92)
+              .padding(.vertical, 7)
+              .background(
+                KagamiTheme.surface,
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+              )
+              .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                  .strokeBorder(KagamiTheme.hairline, lineWidth: 1)
+              )
+              .frame(width: 88)
           }
         }
-        fieldRow("备注（选填）", placeholder: "CachyOS • AMD 780M", text: $note)
+        fieldRow("备注（选填）", placeholder: "CachyOS · AMD 780M", text: $note)
         fieldRow(
-          "TLS SHA-256 指纹（局域网可留空）", placeholder: "AA:BB:CC:...", text: $fingerprint, mono: true)
+          "TLS SHA-256 指纹（局域网可留空）",
+          placeholder: "AA:BB:CC:...",
+          text: $fingerprint,
+          mono: true
+        )
       }
 
       HStack {
         Spacer()
         Button("取消") { dismiss() }
           .buttonStyle(.plain)
-          .foregroundStyle(KagamiTheme.textSecondary)
+          .font(.system(size: 12.5, weight: .medium))
+          .foregroundStyle(KagamiTheme.inkSecondary)
           .padding(.horizontal, 14)
           .padding(.vertical, 7)
 
@@ -84,35 +93,46 @@ struct HostEditorSheet: View {
           dismiss()
         }
         .buttonStyle(.plain)
-        .font(.system(size: 13, weight: .semibold))
+        .font(.system(size: 12.5, weight: .medium))
         .foregroundStyle(.white)
         .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding(.vertical, 7)
         .background(
-          KagamiTheme.sakuraGradient, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+          KagamiTheme.inkPrimary,
+          in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
       }
     }
     .padding(22)
-    .frame(width: 440)
-    .background(KagamiTheme.bgMid)
-    .preferredColorScheme(.dark)
+    .frame(width: 420)
+    .background(KagamiTheme.canvas)
+    .preferredColorScheme(.light)
   }
 
   private func fieldRow(
-    _ label: String, placeholder: String, text: Binding<String>, mono: Bool = false
+    _ label: String,
+    placeholder: String,
+    text: Binding<String>,
+    mono: Bool = false
   ) -> some View {
     VStack(alignment: .leading, spacing: 5) {
       Text(label)
-        .font(.system(size: 11, weight: .semibold))
-        .foregroundStyle(KagamiTheme.textSecondary)
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(KagamiTheme.inkSecondary)
       TextField(placeholder, text: text)
         .textFieldStyle(.plain)
-        .font(mono ? .system(size: 12, design: .monospaced) : .system(size: 13))
-        .foregroundStyle(KagamiTheme.textPrimary)
+        .font(mono ? .system(size: 11.5, design: .monospaced) : .system(size: 12.5))
+        .foregroundStyle(KagamiTheme.inkPrimary)
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(KagamiTheme.inputBg, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.14)))
+        .padding(.vertical, 7)
+        .background(
+          KagamiTheme.surface,
+          in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .strokeBorder(KagamiTheme.hairline, lineWidth: 1)
+        )
     }
   }
 }

@@ -56,37 +56,49 @@ for (name, px) in sizes {
     let card = rect.insetBy(dx: inset, dy: inset)
     let radius = CGFloat(px) * 0.22
 
-    // Rounded squircle glass background
+    // Warm Japanese Washi paper squircle
     let path = NSBezierPath(roundedRect: card, xRadius: radius, yRadius: radius)
     let grad = NSGradient(colors: [
-        NSColor(calibratedRed: 0.14, green: 0.10, blue: 0.28, alpha: 1.0),
-        NSColor(calibratedRed: 0.36, green: 0.22, blue: 0.68, alpha: 1.0),
-        NSColor(calibratedRed: 0.20, green: 0.56, blue: 0.84, alpha: 1.0),
+        NSColor(calibratedRed: 0.980, green: 0.976, blue: 0.960, alpha: 1.0),
+        NSColor(calibratedRed: 0.945, green: 0.935, blue: 0.910, alpha: 1.0),
     ])!
-    grad.draw(in: path, angle: -45)
+    grad.draw(in: path, angle: -90)
 
-    // Subtle glass sheen border
-    NSColor.white.withAlphaComponent(0.32).setStroke()
-    path.lineWidth = max(1.0, CGFloat(px) * 0.022)
+    // Delicate stone hairline border
+    NSColor(calibratedRed: 0.82, green: 0.80, blue: 0.76, alpha: 1.0).setStroke()
+    path.lineWidth = max(1.0, CGFloat(px) * 0.018)
     path.stroke()
 
-    // Inner floating mirror pane
-    let pane = card.insetBy(dx: CGFloat(px) * 0.16, dy: CGFloat(px) * 0.18)
-    let panePath = NSBezierPath(roundedRect: pane, xRadius: radius * 0.45, yRadius: radius * 0.45)
-    NSColor.white.withAlphaComponent(0.16).setFill()
-    panePath.fill()
-    NSColor.white.withAlphaComponent(0.65).setStroke()
-    panePath.lineWidth = max(1.0, CGFloat(px) * 0.025)
-    panePath.stroke()
+    // Crisp Sumi-ink serif calligraphy "鏡"
+    let font = NSFont(name: "Hiragino Mincho ProN W6", size: CGFloat(px) * 0.44)
+        ?? NSFont.systemFont(ofSize: CGFloat(px) * 0.44, weight: .semibold)
+    let attrs: [NSAttributedString.Key: Any] = [
+        .font: font,
+        .foregroundColor: NSColor(calibratedRed: 0.114, green: 0.110, blue: 0.102, alpha: 1.0),
+    ]
+    let glyph = NSAttributedString(string: "鏡", attributes: attrs)
+    let textSize = glyph.size()
+    let textOrigin = NSPoint(
+        x: card.midX - textSize.width / 2.0 - CGFloat(px) * 0.025,
+        y: card.midY - textSize.height / 2.0 + CGFloat(px) * 0.03
+    )
+    glyph.draw(at: textOrigin)
 
-    // Diagonal light reflection across mirror
-    let glint = NSBezierPath()
-    glint.move(to: NSPoint(x: pane.minX + pane.width * 0.18, y: pane.maxY - pane.height * 0.18))
-    glint.line(to: NSPoint(x: pane.minX + pane.width * 0.52, y: pane.maxY - pane.height * 0.52))
-    NSColor.white.withAlphaComponent(0.85).setStroke()
-    glint.lineWidth = max(1.2, CGFloat(px) * 0.032)
-    glint.lineCapStyle = .round
-    glint.stroke()
+    // Miniature traditional Vermilion Hanko seal in bottom-right margin (non-overlapping)
+    let sealSize = CGFloat(px) * 0.125
+    let sealRect = NSRect(
+        x: card.maxX - sealSize - CGFloat(px) * 0.115,
+        y: card.minY + CGFloat(px) * 0.115,
+        width: sealSize,
+        height: sealSize
+    )
+    let sealPath = NSBezierPath(
+        roundedRect: sealRect,
+        xRadius: sealSize * 0.22,
+        yRadius: sealSize * 0.22
+    )
+    NSColor(calibratedRed: 0.784, green: 0.243, blue: 0.169, alpha: 1.0).setFill()
+    sealPath.fill()
 
     NSGraphicsContext.restoreGraphicsState()
     if let png = rep.representation(using: .png, properties: [:]) {

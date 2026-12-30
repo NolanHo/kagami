@@ -4,189 +4,95 @@
 import AppKit
 import SwiftUI
 
-/// High-contrast "Sakura Twilight (桜宵)" palette designed strictly for dark glass legibility.
+/// Restrained "Washi & Ink (和紙と墨)" palette inspired by Japanese stationery and native macOS craft.
 enum KagamiTheme {
-  static let bgTop = Color(red: 0.045, green: 0.038, blue: 0.095)
-  static let bgMid = Color(red: 0.085, green: 0.058, blue: 0.155)
-  static let bgBottom = Color(red: 0.050, green: 0.068, blue: 0.135)
+  // MARK: - Light Washi Console Surfaces
 
-  static let sidebarBg = Color(red: 0.062, green: 0.050, blue: 0.125).opacity(0.92)
-  static let cardBg = Color(red: 0.105, green: 0.085, blue: 0.185).opacity(0.88)
-  static let cardHoverBg = Color(red: 0.145, green: 0.115, blue: 0.245).opacity(0.94)
-  static let inputBg = Color(red: 0.075, green: 0.062, blue: 0.140)
+  static let canvas = Color(red: 0.969, green: 0.965, blue: 0.949)
+  static let sidebarWash = Color(red: 0.937, green: 0.929, blue: 0.910)
+  static let surface = Color(red: 0.996, green: 0.994, blue: 0.988)
+  static let surfaceHover = Color(red: 0.980, green: 0.976, blue: 0.964)
+  static let chipFill = Color(red: 0.933, green: 0.925, blue: 0.906)
+  static let iconWell = Color(red: 0.945, green: 0.937, blue: 0.918)
 
-  static let textPrimary = Color(red: 0.98, green: 0.96, blue: 1.00)
-  static let textSecondary = Color(red: 0.78, green: 0.74, blue: 0.89)
-  static let textMuted = Color(red: 0.56, green: 0.52, blue: 0.70)
+  static let hairline = Color(red: 0.875, green: 0.863, blue: 0.839)
+  static let hairlineSubtle = Color(red: 0.918, green: 0.910, blue: 0.890)
 
-  static let sakura = Color(red: 0.98, green: 0.48, blue: 0.76)
-  static let lavender = Color(red: 0.69, green: 0.54, blue: 1.00)
-  static let sky = Color(red: 0.32, green: 0.78, blue: 1.00)
-  static let mint = Color(red: 0.25, green: 0.90, blue: 0.66)
-  static let amber = Color(red: 1.00, green: 0.70, blue: 0.32)
+  // MARK: - Sumi Ink Typography
 
-  static let sakuraGradient = LinearGradient(
-    colors: [sakura, lavender],
-    startPoint: .topLeading,
-    endPoint: .bottomTrailing
-  )
+  static let inkPrimary = Color(red: 0.114, green: 0.110, blue: 0.102)
+  static let inkSecondary = Color(red: 0.392, green: 0.380, blue: 0.353)
+  static let inkMuted = Color(red: 0.569, green: 0.553, blue: 0.518)
 
-  static let borderGradient = LinearGradient(
-    colors: [
-      sakura.opacity(0.38),
-      lavender.opacity(0.28),
-      sky.opacity(0.22),
-    ],
-    startPoint: .topLeading,
-    endPoint: .bottomTrailing
-  )
+  // MARK: - Restrained Natural Pigments
 
-  static func accent(for category: String) -> Color {
-    switch category.lowercased() {
-    case "desktop": return sky
-    case "galgame": return sakura
-    case "fps": return amber
-    case "launcher": return lavender
-    default: return mint
-    }
-  }
+  /// Traditional vermilion seal accent (朱色 / Shu-iro).
+  static let vermilion = Color(red: 0.784, green: 0.243, blue: 0.169)
+  /// Kyoto matcha green for live/connected status.
+  static let matcha = Color(red: 0.176, green: 0.486, blue: 0.341)
+  /// Warm ochre for connecting or warning banners.
+  static let ochre = Color(red: 0.718, green: 0.447, blue: 0.125)
+
+  // MARK: - Dark Neutral Glass (Exclusively for Game Player & HUD Overlays)
+
+  static let overlaySurface = Color(red: 0.086, green: 0.086, blue: 0.090).opacity(0.86)
+  static let overlayBorder = Color.white.opacity(0.14)
+  static let overlayTextPrimary = Color(white: 0.96)
+  static let overlayTextSecondary = Color(white: 0.70)
+  static let overlayTextMuted = Color(white: 0.50)
+  static let overlayLive = Color(red: 0.34, green: 0.82, blue: 0.56)
+  static let overlayWarn = Color(red: 0.95, green: 0.72, blue: 0.32)
 
   static func icon(for category: String) -> String {
     switch category.lowercased() {
-    case "desktop": return "macwindow.on.rectangle"
-    case "galgame": return "sparkles.rectangle.stack.fill"
+    case "all": return "square.grid.2x2"
+    case "desktop": return "macwindow"
+    case "galgame": return "book.closed"
     case "fps": return "scope"
-    case "launcher": return "gamecontroller.fill"
-    default: return "waveform.path.ecg.rectangle"
+    case "launcher": return "gamecontroller"
+    case "diagnostic": return "waveform.path.ecg"
+    default: return "app"
+    }
+  }
+
+  static func categoryLabel(_ raw: String) -> String {
+    switch raw.lowercased() {
+    case "all": return "全部"
+    case "desktop": return "桌面"
+    case "galgame": return "Galgame"
+    case "launcher": return "平台"
+    case "diagnostic": return "测试"
+    case "fps": return "FPS"
+    default: return raw
     }
   }
 }
 
-/// Manages optional user-chosen anime hero backdrop stored in `~/Library/Application Support/Kagami/backdrop.png`.
-final class BackdropStore: ObservableObject {
-  @Published var image: NSImage?
-
-  private var backdropURL: URL {
-    let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
-      .first!
-      .appendingPathComponent("Kagami", isDirectory: true)
-    try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-    return base.appendingPathComponent("backdrop.png")
+/// Native macOS frosted vibrancy backdrop for the sidebar rail.
+struct NativeSidebarBackdrop: NSViewRepresentable {
+  func makeNSView(context: Context) -> NSVisualEffectView {
+    let view = NSVisualEffectView()
+    view.material = .sidebar
+    view.blendingMode = .behindWindow
+    view.state = .active
+    return view
   }
 
-  init() {
-    reload()
-  }
-
-  func reload() {
-    if FileManager.default.fileExists(atPath: backdropURL.path),
-      let img = NSImage(contentsOf: backdropURL)
-    {
-      self.image = img
-    } else {
-      self.image = nil
-    }
-  }
-
-  func pickCustomBackdrop() {
-    let panel = NSOpenPanel()
-    panel.title = "选择 Kagami 二次元背景图"
-    panel.allowedContentTypes = [.png, .jpeg, .webP, .heic]
-    panel.allowsMultipleSelection = false
-    panel.canChooseDirectories = false
-    if panel.runModal() == .OK, let src = panel.url, let img = NSImage(contentsOf: src) {
-      if let tiff = img.tiffRepresentation,
-        let rep = NSBitmapImageRep(data: tiff),
-        let png = rep.representation(using: .png, properties: [:])
-      {
-        try? png.write(to: backdropURL)
-        self.image = NSImage(data: png)
-      }
-    }
-  }
-
-  func clearBackdrop() {
-    try? FileManager.default.removeItem(at: backdropURL)
-    self.image = nil
-  }
+  func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
 }
 
-/// Procedural anime twilight sky with soft sakura-moon glow and gently drifting cherry blossom petals.
-struct SakuraAtmosphereView: View {
-  var paused: Bool = false
-
-  private struct Petal {
-    let xPhase: Double
-    let yPhase: Double
-    let speed: Double
-    let size: CGFloat
-    let sway: Double
-    let opacity: Double
-    let isPink: Bool
-  }
-
-  private let petals: [Petal] = (0..<18).map { i in
-    let d = Double(i)
-    return Petal(
-      xPhase: (d * 0.173).truncatingRemainder(dividingBy: 1.0),
-      yPhase: (d * 0.291).truncatingRemainder(dividingBy: 1.0),
-      speed: 0.018 + Double(i % 5) * 0.005,
-      size: CGFloat(5 + (i % 4) * 2),
-      sway: 14.0 + Double(i % 3) * 8.0,
-      opacity: 0.16 + Double(i % 4) * 0.07,
-      isPink: i % 3 != 0
-    )
-  }
+/// Miniature traditional Japanese Hanko seal stamp (`鏡`).
+struct KagamiHankoSeal: View {
+  var size: CGFloat = 24
 
   var body: some View {
     ZStack {
-      LinearGradient(
-        colors: [KagamiTheme.bgTop, KagamiTheme.bgMid, KagamiTheme.bgBottom],
-        startPoint: .topLeading,
-        endPoint: .bottomTrailing
-      )
-
-      // Soft moonlight & sakura radial halos
-      RadialGradient(
-        colors: [KagamiTheme.sakura.opacity(0.16), .clear],
-        center: .topTrailing,
-        startRadius: 20,
-        endRadius: 420
-      )
-      RadialGradient(
-        colors: [KagamiTheme.lavender.opacity(0.14), .clear],
-        center: .bottomLeading,
-        startRadius: 20,
-        endRadius: 460
-      )
-
-      if !paused {
-        TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { timeline in
-          let t = timeline.date.timeIntervalSinceReferenceDate
-          Canvas { ctx, size in
-            for p in petals {
-              let progress = (p.yPhase + t * p.speed).truncatingRemainder(dividingBy: 1.0)
-              let y = progress * Double(size.height + 30) - 15
-              let x = p.xPhase * Double(size.width) + sin(t * 0.9 + p.xPhase * 12) * p.sway
-              let rect = CGRect(
-                x: x, y: y, width: Double(p.size * 1.45), height: Double(p.size * 0.85))
-              var path = Path(ellipseIn: rect)
-              let angle = Angle(radians: sin(t + p.yPhase * 8) * 0.7 + 0.5)
-              let center = CGPoint(x: rect.midX, y: rect.midY)
-              let transform = CGAffineTransform(translationX: center.x, y: center.y)
-                .rotated(by: CGFloat(angle.radians))
-                .translatedBy(x: -center.x, y: -center.y)
-              path = path.applying(transform)
-              let col =
-                p.isPink
-                ? KagamiTheme.sakura.opacity(p.opacity)
-                : KagamiTheme.lavender.opacity(p.opacity)
-              ctx.fill(path, with: .color(col))
-            }
-          }
-        }
-        .allowsHitTesting(false)
-      }
+      RoundedRectangle(cornerRadius: size * 0.18, style: .continuous)
+        .fill(KagamiTheme.vermilion)
+        .frame(width: size, height: size)
+      Text("鏡")
+        .font(.system(size: size * 0.56, weight: .bold, design: .serif))
+        .foregroundStyle(Color(red: 0.99, green: 0.98, blue: 0.96))
     }
   }
 }
