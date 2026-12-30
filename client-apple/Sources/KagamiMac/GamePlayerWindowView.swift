@@ -14,35 +14,63 @@ struct GamePlayerWindowView: View {
       MetalVideoRepresentable(session: session)
         .background(Color.black)
 
-      if !session.hasVisibleFrame {
+      if !session.hasVisibleFrame || session.stallMessage != nil || session.isReconnecting {
         VStack(spacing: 12) {
           ProgressView()
             .controlSize(.small)
             .tint(KagamiTheme.overlayTextPrimary)
-          Text("正在启动 \(session.windowTitle)…")
-            .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(KagamiTheme.overlayTextPrimary)
+          Text(
+            session.isReconnecting
+              ? "正在重新连接 \(session.hostName)…"
+              : (!session.hasVisibleFrame ? "正在启动 \(session.windowTitle)…" : "画面传输异常")
+          )
+          .font(.system(size: 14, weight: .semibold))
+          .foregroundStyle(KagamiTheme.overlayTextPrimary)
+
+          if let msg = session.stallMessage {
+            Text(msg)
+              .font(.system(size: 12))
+              .foregroundStyle(KagamiTheme.overlayWarn)
+              .multilineTextAlignment(.center)
+              .frame(maxWidth: 380)
+          }
+
           let dbg = session.debugStats
           Text(
-            "已收 \(dbg.videoReceived) 帧 · 已解码 \(dbg.decodedOk) 帧 · \(session.telemetry.resolution)"
+            "已收 \(dbg.videoReceived) 帧 · 已解码 \(dbg.decodedOk) 帧 · 失败 \(dbg.decodeFailed) · \(session.telemetry.resolution)"
           )
           .font(.system(size: 11, design: .monospaced))
           .foregroundStyle(KagamiTheme.overlayTextSecondary)
-          Text("Wine / Steam 首次拉起通常需 2~5 秒；若长时间无画面可点下方刷新")
-            .font(.system(size: 11))
-            .foregroundStyle(KagamiTheme.overlayTextMuted)
-          Button("刷新关键帧") {
-            session.requestKeyframe(reason: "user_refresh")
+
+          HStack(spacing: 10) {
+            Button("刷新画面") {
+              session.requestKeyframe(reason: "user_refresh")
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(KagamiTheme.overlayTextPrimary)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 6)
+            .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
+            .overlay(
+              RoundedRectangle(cornerRadius: 7).strokeBorder(
+                KagamiTheme.overlayBorder, lineWidth: 1)
+            )
+
+            Button("重新连接") {
+              session.reconnectNow()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(KagamiTheme.overlayTextSecondary)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 6)
+            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+            .overlay(
+              RoundedRectangle(cornerRadius: 7).strokeBorder(
+                KagamiTheme.overlayBorder, lineWidth: 1)
+            )
           }
-          .buttonStyle(.plain)
-          .font(.system(size: 11.5, weight: .medium))
-          .foregroundStyle(KagamiTheme.overlayTextPrimary)
-          .padding(.horizontal, 13)
-          .padding(.vertical, 6)
-          .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
-          .overlay(
-            RoundedRectangle(cornerRadius: 7).strokeBorder(KagamiTheme.overlayBorder, lineWidth: 1)
-          )
         }
         .padding(22)
         .background(

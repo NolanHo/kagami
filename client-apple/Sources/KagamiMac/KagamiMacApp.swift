@@ -146,6 +146,23 @@ struct KagamiMacApp: App {
         }
         .keyboardShortcut("f", modifiers: .command)
 
+        Button(session.fillScreenMode ? "恢复原始比例" : "铺满全屏画面") {
+          session.fillScreenMode.toggle()
+        }
+        .keyboardShortcut("0", modifiers: .command)
+
+        Divider()
+
+        Button("刷新当前画面") {
+          session.requestKeyframe(reason: "menu_refresh")
+        }
+        .keyboardShortcut("r", modifiers: .command)
+
+        Button("重新连接主机") {
+          session.reconnectNow()
+        }
+        .keyboardShortcut("r", modifiers: [.command, .shift])
+
         Divider()
 
         Button("停止远端运行") {

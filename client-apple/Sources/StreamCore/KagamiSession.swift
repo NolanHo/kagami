@@ -5,6 +5,10 @@ import Combine
 import CoreVideo
 import Foundation
 
+#if os(macOS)
+  import AppKit
+#endif
+
 /// Lightweight rolling file logger (`~/Library/Logs/Kagami/client.log`) for diagnosing
 /// live GUI streaming sessions without needing Console.app privileges.
 public enum KagamiDiagLog {
@@ -45,11 +49,14 @@ public enum KagamiDiagLog {
 }
 
 /// High-level observable Kagami streaming session shared across macOS, iOS, and iPadOS.
-/// Manages connection to `kagami-host` daemon, App Library browsing, remote launch/stop,
-/// hardware VideoToolbox decoding, Progressive Lossless refinement, and native Opus audio.
+/// Manages connection to `kagami-host` daemon, auto-reconnect, bidirectional clipboard sync,
+/// App Library browsing, hardware VideoToolbox decoding, Progressive Lossless refinement,
+/// video stall watchdog, and native Opus audio.
 public final class KagamiSession: ObservableObject {
   @Published public private(set) var statusText: String = "Disconnected"
   @Published public private(set) var isConnected: Bool = false
+  @Published public private(set) var isReconnecting: Bool = false
+  @Published public private(set) var reconnectAttempt: Int = 0
   @Published public private(set) var hostName: String = ""
   @Published public private(set) var headlessCapable: Bool = false
   @Published public private(set) var peerFingerprint: String = ""
@@ -58,18 +65,20 @@ public final class KagamiSession: ObservableObject {
   @Published public private(set) var runningSessionOnHost: ActiveSessionInfo?
   @Published public private(set) var isStreaming: Bool = false
   @Published public private(set) var isLaunching: Bool = false
+  @Published public private(set) var sessionOpenNonce: UInt64 = 0
   @Published public private(set) var errorBanner: String?
+  @Published public private(set) var stallMessage: String?
   @Published public private(set) var windowTitle: String = "Kagami (鏡)"
 
   @Published public private(set) var telemetry = TelemetrySnapshot()
   @Published public private(set) var hasVisibleFrame: Bool = false
   @Published public var losslessRefinementEnabled: Bool = true
+  @Published public var clipboardSyncEnabled: Bool = true
+  @Published public var fillScreenMode: Bool = false
   @Published public var showHud: Bool = false
   @Published public var fpsPointerLock: Bool = false {
     didSet {
       guard fpsPointerLock != oldValue else { return }
-      // When Mac hides local cursor for FPS lock (⌘G), enable host software cursor so
-      // in-game pause/Esc menus still render the game's cursor seamlessly!
       transport?.setCursorOverlay(visible: fpsPointerLock)
     }
   }
@@ -104,6 +113,7 @@ public final class KagamiSession: ObservableObject {
   }
 
   public var onDecodedPixelBuffer: ((CVPixelBuffer) -> Void)?
+  public var onForceRedrawRequested: (() -> Void)?
 
   private let bufferLock = NSLock()
   private var _latestPixelBuffer: CVPixelBuffer?
@@ -118,6 +128,8 @@ public final class KagamiSession: ObservableObject {
   private let audioPlayer = KagamiAudioPlayer()
   private let tracker = TelemetryTracker()
   private let decodeQueue = DispatchQueue(label: "dev.kagami.decode", qos: .userInteractive)
+
+  private var sessionGeneration: UInt64 = 0
   private var lastFrameId: UInt64 = 0
   private var waitingForKeyframe: Bool = true
   private var lastPliTime: CFAbsoluteTime = 0
@@ -130,25 +142,118 @@ public final class KagamiSession: ObservableObject {
   private var framesInFeedbackWindow: UInt64 = 0
   private var enableAudioPlayback: Bool
 
+  // Auto-reconnect & sleep/wake recovery state
+  private var lastConfig: ConnectionConfig?
+  private var userInitiatedDisconnect: Bool = false
+  private var reconnectWorkItem: DispatchWorkItem?
+  private var shouldAutoReattach: Bool = false
+  private var lastLaunchedApp:
+    (appId: String, width: UInt16, height: UInt16, codec: String, audio: Bool)?
+
+  // Video stall & black-screen watchdog state
+  private var watchdogTimer: DispatchSourceTimer?
+  private var sessionStartTime: CFAbsoluteTime = 0
+  private var lastDecodedTime: CFAbsoluteTime = 0
+  private var videoStreamClosedReason: String?
+
+  // Bidirectional clipboard sync state (macOS)
+  #if os(macOS)
+    private var clipboardTimer: DispatchSourceTimer?
+    private var lastPasteboardChangeCount: Int = NSPasteboard.general.changeCount
+    private var lastSyncedClipboard: String = ""
+    private var wakeObserver: NSObjectProtocol?
+  #endif
+
   public init(enableAudioPlayback: Bool = true) {
     self.enableAudioPlayback = enableAudioPlayback
+    #if os(macOS)
+      wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        forName: NSWorkspace.didWakeNotification,
+        object: nil,
+        queue: .main
+      ) { [weak self] _ in
+        guard let self, !self.userInitiatedDisconnect, self.lastConfig != nil else { return }
+        KagamiDiagLog.write("System woke from sleep -> triggering QUIC reconnect")
+        self.reconnectNow()
+      }
+      startClipboardTimer()
+    #endif
+    startWatchdogTimer()
+  }
+
+  deinit {
+    reconnectWorkItem?.cancel()
+    watchdogTimer?.cancel()
+    #if os(macOS)
+      clipboardTimer?.cancel()
+      if let obs = wakeObserver {
+        NSWorkspace.shared.notificationCenter.removeObserver(obs)
+      }
+    #endif
   }
 
   public func connect(config: ConnectionConfig) {
-    disconnect()
-    decoder.reset()
-    lastFrameId = 0
+    reconnectWorkItem?.cancel()
+    reconnectWorkItem = nil
+    lastConfig = config
+    userInitiatedDisconnect = false
+    shouldAutoReattach = false
+    reconnectAttempt = 0
+    DispatchQueue.main.async {
+      self.isReconnecting = false
+      self.reconnectAttempt = 0
+      self.stallMessage = nil
+    }
+    establishConnection(config: config, preserveStreamingWindow: false)
+  }
+
+  public func reconnectNow() {
+    guard let cfg = lastConfig else { return }
+    reconnectWorkItem?.cancel()
+    reconnectWorkItem = nil
+    userInitiatedDisconnect = false
+    let keepWindow = isStreaming || shouldAutoReattach
+    shouldAutoReattach = keepWindow
+    establishConnection(config: cfg, preserveStreamingWindow: keepWindow)
+  }
+
+  private func establishConnection(config: ConnectionConfig, preserveStreamingWindow: Bool) {
+    tearDownTransport(preserveStreamingWindow: preserveStreamingWindow)
+    decodeQueue.async {
+      self.sessionGeneration &+= 1
+      self.decoder.reset()
+      self.lastFrameId = 0
+      self.waitingForKeyframe = true
+    }
 
     let t = QuicTransport(config: config)
     self.transport = t
 
     t.onStateChange = { [weak self] text, connected in
       DispatchQueue.main.async {
-        self?.statusText = text
-        self?.isConnected = connected
-        if !connected {
-          self?.isStreaming = false
-          self?.isLaunching = false
+        guard let self, self.transport === t else { return }
+        self.statusText = text
+        self.isConnected = connected
+        if connected {
+          self.reconnectWorkItem?.cancel()
+          self.reconnectWorkItem = nil
+          self.isReconnecting = false
+          self.reconnectAttempt = 0
+          if self.stallMessage?.contains("重连") == true {
+            self.stallMessage = nil
+          }
+        } else {
+          self.isLaunching = false
+          if !self.userInitiatedDisconnect,
+            text.hasPrefix("Failed:") || text.hasPrefix("Waiting:")
+          {
+            if self.isStreaming {
+              self.shouldAutoReattach = true
+            }
+            self.scheduleReconnect(reason: text)
+          } else if !self.shouldAutoReattach {
+            self.isStreaming = false
+          }
         }
       }
     }
@@ -161,13 +266,40 @@ public final class KagamiSession: ObservableObject {
 
     t.onWelcome = { [weak self] welcome in
       DispatchQueue.main.async {
-        guard let self else { return }
+        guard let self, self.transport === t else { return }
         self.hostName = welcome.hostName
         self.headlessCapable = welcome.headlessCapable
         self.apps = welcome.apps
         self.runningSessionOnHost = welcome.activeSession
-        self.windowTitle = "Kagami (鏡) — \(welcome.hostName)"
+        if !self.isStreaming {
+          self.windowTitle = "Kagami (鏡) — \(welcome.hostName)"
+        }
         self.errorBanner = nil
+
+        if self.shouldAutoReattach {
+          self.shouldAutoReattach = false
+          if let active = welcome.activeSession {
+            KagamiDiagLog.write("Auto-reattaching to active host session app=\(active.appId)")
+            self.launchAppById(
+              active.appId,
+              width: active.width,
+              height: active.height,
+              codec: active.codec,
+              audio: active.audioEnabled
+            )
+          } else if let prev = self.lastLaunchedApp {
+            KagamiDiagLog.write("Auto-relaunching previous app after reconnect app=\(prev.appId)")
+            self.launchAppById(
+              prev.appId,
+              width: prev.width,
+              height: prev.height,
+              codec: prev.codec,
+              audio: prev.audio
+            )
+          } else {
+            self.isStreaming = false
+          }
+        }
       }
     }
 
@@ -178,12 +310,30 @@ public final class KagamiSession: ObservableObject {
       }
     }
 
+    t.onClipboardSync = { [weak self] text in
+      self?.applyRemoteClipboard(text)
+    }
+
+    t.onVideoStreamClosed = { [weak self] reason in
+      guard let self else { return }
+      KagamiDiagLog.write("VideoStreamClosed reason=\(reason)")
+      self.decodeQueue.async {
+        self.waitingForKeyframe = true
+      }
+      DispatchQueue.main.async {
+        guard self.isStreaming else { return }
+        self.videoStreamClosedReason = reason
+        self.transport?.requestKeyframe(reason: "video_stream_closed")
+      }
+    }
+
     t.onSessionStarted = { [weak self] started in
       guard let self else { return }
       KagamiDiagLog.write(
         "SessionStarted id=\(started.sessionId) app=\(started.appId) \(started.width)x\(started.height)@\(started.fps) enc=\(started.encoderName)"
       )
       self.decodeQueue.async {
+        self.sessionGeneration &+= 1
         self.decoder.reset()
         self.lastFrameId = 0
         self.waitingForKeyframe = true
@@ -200,12 +350,21 @@ public final class KagamiSession: ObservableObject {
         self.tracker.setSession(started)
         let snap = self.tracker.snapshot
         DispatchQueue.main.async {
+          let now = CFAbsoluteTimeGetCurrent()
+          self.sessionStartTime = now
+          self.lastDecodedTime = 0
+          self.videoStreamClosedReason = nil
+          self.stallMessage = nil
           self.runningSessionOnHost = started.asActiveInfo
+          self.lastLaunchedApp = (
+            started.appId, started.width, started.height, started.codec, started.audioEnabled
+          )
           self.windowTitle = started.windowTitle
           self.losslessRefinementEnabled = started.losslessRefinement
           self.hasVisibleFrame = false
           self.isLaunching = false
           self.isStreaming = true
+          self.sessionOpenNonce &+= 1
           self.errorBanner = nil
           self.telemetry = snap
         }
@@ -217,6 +376,7 @@ public final class KagamiSession: ObservableObject {
       KagamiDiagLog.write("SessionStopped reason=\(msg.reason)")
       self.audioPlayer.stop()
       self.decodeQueue.async {
+        self.sessionGeneration &+= 1
         self.decoder.reset()
         self.lastFrameId = 0
         self.waitingForKeyframe = true
@@ -231,9 +391,12 @@ public final class KagamiSession: ObservableObject {
         self.bufferLock.unlock()
       }
       DispatchQueue.main.async {
+        self.shouldAutoReattach = false
         self.isStreaming = false
         self.isLaunching = false
         self.hasVisibleFrame = false
+        self.stallMessage = nil
+        self.videoStreamClosedReason = nil
         self.fpsPointerLock = false
         if msg.reason != "detached" {
           self.runningSessionOnHost = nil
@@ -247,6 +410,7 @@ public final class KagamiSession: ObservableObject {
       DispatchQueue.main.async {
         self?.isLaunching = false
         self?.errorBanner = err.message
+        self?.stallMessage = err.message
       }
     }
 
@@ -286,7 +450,6 @@ public final class KagamiSession: ObservableObject {
       if self.enableAudioPlayback {
         self.audioPlayer.enqueueOpusPacket(opus)
       }
-      // Do NOT fire @Published 50x/sec — avoids forcing SwiftUI to re-diff the entire app at 50Hz!
       self.audioCountLock.lock()
       self._audioPacketsReceived += 1
       self.audioCountLock.unlock()
@@ -295,6 +458,7 @@ public final class KagamiSession: ObservableObject {
     t.onVideoFrame = { [weak self] header, payload in
       guard let self else { return }
       self.decodeQueue.async {
+        let gen = self.sessionGeneration
         let recvNow = CFAbsoluteTimeGetCurrent()
         let isKeyframe = header.flags.contains(.keyframe)
         let isLossless = (header.frameKind == .losslessPNG)
@@ -362,6 +526,7 @@ public final class KagamiSession: ObservableObject {
         self.lastFrameId = max(self.lastFrameId, header.frameId)
 
         if let (pixelBuffer, decodeMs) = self.decoder.decode(header: header, payload: payload) {
+          guard gen == self.sessionGeneration else { return }
           self.statsLock.lock()
           self._debugStats.decodedOk += 1
           let decodedCount = self._debugStats.decodedOk
@@ -379,7 +544,6 @@ public final class KagamiSession: ObservableObject {
             )
           }
 
-          // Detect first non-black frame so the loading overlay hides the instant the game paints
           let shouldCheckVis = !self.hasVisibleFrame && (decodedCount <= 5 || decodedCount % 5 == 0)
           let becameVisible = shouldCheckVis && Self.pixelBufferHasVisibleContent(pixelBuffer)
 
@@ -387,10 +551,16 @@ public final class KagamiSession: ObservableObject {
           self.onDecodedPixelBuffer?(pixelBuffer)
 
           let now = CFAbsoluteTimeGetCurrent()
-          if becameVisible || now - self.lastUiUpdate >= 0.15 || isLossless {
+          if becameVisible || now - self.lastUiUpdate >= 0.15 || isLossless || decodedCount == 1 {
             self.lastUiUpdate = now
             let snap = self.tracker.snapshot
             DispatchQueue.main.async {
+              guard gen == self.sessionGeneration else { return }
+              self.lastDecodedTime = now
+              self.videoStreamClosedReason = nil
+              if self.stallMessage != nil {
+                self.stallMessage = nil
+              }
               if becameVisible && !self.hasVisibleFrame {
                 self.hasVisibleFrame = true
                 KagamiDiagLog.write(
@@ -407,7 +577,7 @@ public final class KagamiSession: ObservableObject {
           self.statsLock.unlock()
           if failCount <= 3 || failCount % 30 == 0 {
             KagamiDiagLog.write(
-              "DecodeFailed count=\(failCount) frameId=\(header.frameId) isKF=\(isKeyframe) bytes=\(payload.count)"
+              "DecodeFailed count=\(failCount) frameId=\(header.frameId) isKF=\(isKeyframe) bytes=\(payload.count) err=\(self.decoder.lastErrorReason)"
             )
           }
           self.waitingForKeyframe = true
@@ -423,18 +593,156 @@ public final class KagamiSession: ObservableObject {
     t.connect()
   }
 
-  public func disconnect() {
+  private func scheduleReconnect(reason: String) {
+    guard !userInitiatedDisconnect, let cfg = lastConfig else { return }
+    reconnectWorkItem?.cancel()
+    reconnectAttempt += 1
+    let attempt = reconnectAttempt
+    let delaySec = min(5.0, 0.8 * pow(1.6, Double(min(attempt - 1, 5))))
+    isReconnecting = true
+    if isStreaming || shouldAutoReattach {
+      stallMessage = "连接已断开，正在自动重连（第 \(attempt) 次）…"
+    }
+    KagamiDiagLog.write(
+      "Scheduling auto-reconnect attempt=\(attempt) delay=\(String(format: "%.1f", delaySec))s reason=\(reason)"
+    )
+
+    let item = DispatchWorkItem { [weak self] in
+      guard let self, !self.userInitiatedDisconnect else { return }
+      self.establishConnection(
+        config: cfg,
+        preserveStreamingWindow: self.isStreaming || self.shouldAutoReattach
+      )
+    }
+    reconnectWorkItem = item
+    DispatchQueue.main.asyncAfter(deadline: .now() + delaySec, execute: item)
+  }
+
+  private func tearDownTransport(preserveStreamingWindow: Bool) {
     audioPlayer.stop()
     transport?.disconnect()
     transport = nil
     DispatchQueue.main.async {
       self.isConnected = false
-      self.isStreaming = false
       self.isLaunching = false
-      self.fpsPointerLock = false
+      if !preserveStreamingWindow {
+        self.isStreaming = false
+        self.fpsPointerLock = false
+      }
+    }
+  }
+
+  public func disconnect() {
+    userInitiatedDisconnect = true
+    shouldAutoReattach = false
+    reconnectWorkItem?.cancel()
+    reconnectWorkItem = nil
+    tearDownTransport(preserveStreamingWindow: false)
+    DispatchQueue.main.async {
+      self.isReconnecting = false
+      self.reconnectAttempt = 0
+      self.stallMessage = nil
       self.statusText = "Disconnected"
     }
   }
+
+  // MARK: - Video Stall & Black-Screen Watchdog
+
+  private func startWatchdogTimer() {
+    let timer = DispatchSource.makeTimerSource(queue: .main)
+    timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
+    timer.setEventHandler { [weak self] in
+      self?.evaluateStreamHealth()
+    }
+    timer.resume()
+    watchdogTimer = timer
+  }
+
+  private func evaluateStreamHealth() {
+    guard isStreaming else { return }
+    if isReconnecting {
+      stallMessage = "网络中断，正在自动重连主机（第 \(max(reconnectAttempt, 1)) 次）…"
+      return
+    }
+    guard isConnected else { return }
+
+    let now = CFAbsoluteTimeGetCurrent()
+    let sinceStart = sessionStartTime > 0 ? (now - sessionStartTime) : 0
+    let dbg = debugStats
+
+    if !hasVisibleFrame {
+      if sinceStart >= 2.5 {
+        transport?.requestKeyframe(reason: "watchdog_no_visible_frame")
+        if latestPixelBuffer != nil {
+          onForceRedrawRequested?()
+        }
+      }
+      if sinceStart >= 5.0 {
+        if dbg.videoReceived == 0 {
+          stallMessage = "已等待 \(Int(sinceStart))s 尚未收到主机视频帧（若为实时桌面请检查主机是否息屏/锁屏）"
+        } else if dbg.decodeFailed > 0 && dbg.decodedOk == 0 {
+          let err = decoder.lastErrorReason.isEmpty ? "未知解码错误" : decoder.lastErrorReason
+          stallMessage = "收到 \(dbg.videoReceived) 帧但解码失败（\(err)），正在请求新关键帧"
+        } else if dbg.decodedOk > 0 {
+          stallMessage = "已解码 \(dbg.decodedOk) 帧但画面仍为纯黑（应用可能正在初始化）"
+        } else if let closed = videoStreamClosedReason {
+          stallMessage = closed
+        }
+      }
+      return
+    }
+
+    // Already visible previously, but video stream dropped unexpectedly
+    if let closed = videoStreamClosedReason {
+      let sinceDecode = lastDecodedTime > 0 ? (now - lastDecodedTime) : sinceStart
+      if sinceDecode >= 3.0 {
+        stallMessage = closed
+        transport?.requestKeyframe(reason: "watchdog_stream_closed")
+      }
+    }
+  }
+
+  // MARK: - Bidirectional Clipboard Sync (macOS)
+
+  #if os(macOS)
+    private func startClipboardTimer() {
+      let timer = DispatchSource.makeTimerSource(queue: .main)
+      timer.schedule(deadline: .now() + 0.5, repeating: 0.45)
+      timer.setEventHandler { [weak self] in
+        self?.pollLocalClipboard()
+      }
+      timer.resume()
+      clipboardTimer = timer
+    }
+
+    private func pollLocalClipboard() {
+      guard isConnected, clipboardSyncEnabled else { return }
+      let pb = NSPasteboard.general
+      guard pb.changeCount != lastPasteboardChangeCount else { return }
+      lastPasteboardChangeCount = pb.changeCount
+      guard let text = pb.string(forType: .string), !text.isEmpty else { return }
+      guard text.utf8.count <= 256 * 1024, text != lastSyncedClipboard else { return }
+      lastSyncedClipboard = text
+      transport?.sendClipboard(text: text)
+    }
+
+    private func applyRemoteClipboard(_ text: String) {
+      DispatchQueue.main.async {
+        guard self.clipboardSyncEnabled, !text.isEmpty, text != self.lastSyncedClipboard else {
+          return
+        }
+        self.lastSyncedClipboard = text
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        self.lastPasteboardChangeCount = pb.changeCount
+      }
+    }
+  #else
+    private func applyRemoteClipboard(_ text: String) {}
+  #endif
+
+  // MARK: - Session Actions
 
   public func refreshApps() {
     transport?.listApps()
@@ -447,14 +755,18 @@ public final class KagamiSession: ObservableObject {
     codec: String = "hevc",
     audio: Bool = true
   ) {
+    let w = width ?? app.defaultWidth
+    let h = height ?? app.defaultHeight
+    lastLaunchedApp = (app.id, w, h, codec, audio)
     DispatchQueue.main.async {
       self.isLaunching = true
       self.errorBanner = nil
+      self.stallMessage = nil
     }
     transport?.launchApp(
       appId: app.id,
-      width: width ?? app.defaultWidth,
-      height: height ?? app.defaultHeight,
+      width: w,
+      height: h,
       fps: 60,
       codec: codec,
       audio: audio
@@ -468,9 +780,11 @@ public final class KagamiSession: ObservableObject {
     codec: String = "hevc",
     audio: Bool = true
   ) {
+    lastLaunchedApp = (appId, width, height, codec, audio)
     DispatchQueue.main.async {
       self.isLaunching = true
       self.errorBanner = nil
+      self.stallMessage = nil
     }
     transport?.launchApp(
       appId: appId,
@@ -483,12 +797,14 @@ public final class KagamiSession: ObservableObject {
   }
 
   public func detachToLibrary() {
+    shouldAutoReattach = false
     audioPlayer.stop()
     fpsPointerLock = false
     transport?.detachSession()
   }
 
   public func stopRemoteApp() {
+    shouldAutoReattach = false
     audioPlayer.stop()
     fpsPointerLock = false
     transport?.stopSession()
@@ -505,6 +821,7 @@ public final class KagamiSession: ObservableObject {
 
   public func requestKeyframe(reason: String = "manual") {
     transport?.requestKeyframe(reason: reason)
+    onForceRedrawRequested?()
   }
 
   public func resizeRemoteSession(width: UInt16, height: UInt16) {

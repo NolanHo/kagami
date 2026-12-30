@@ -80,6 +80,21 @@ struct HudOverlayView: View {
       .help("切换 FPS 相对鼠标锁定 (⌘G)")
 
       Button {
+        session.fillScreenMode.toggle()
+      } label: {
+        Text(session.fillScreenMode ? "铺满" : "适应")
+          .font(.system(size: 10, weight: .medium))
+          .foregroundStyle(
+            session.fillScreenMode ? KagamiTheme.overlayTextPrimary : KagamiTheme.overlayTextMuted
+          )
+          .padding(.horizontal, 7)
+          .padding(.vertical, 3)
+          .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+      }
+      .buttonStyle(.plain)
+      .help("切换适应比例 / 铺满屏幕 (⌘0)")
+
+      Button {
         NSApp.keyWindow?.toggleFullScreen(nil)
       } label: {
         Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -89,7 +104,7 @@ struct HudOverlayView: View {
           .padding(.vertical, 3)
       }
       .buttonStyle(.plain)
-      .help("切换全屏模式 (⌘F)")
+      .help("切换全屏模式 (⌘F / ⌃⌘F)")
 
       Button {
         session.showHud = false

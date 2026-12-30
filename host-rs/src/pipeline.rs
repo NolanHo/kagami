@@ -17,12 +17,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::algo::tile_hybrid::{encode_tile_patch_png, TileHybridTracker, TileRect};
 use crate::protocol::{
     VideoFramePacket, FLAG_FULL_FRAME, FLAG_KEYFRAME, FLAG_STILL_REFINEMENT,
     FRAME_KIND_H264_ANNEXB, FRAME_KIND_HEVC_ANNEXB, FRAME_KIND_LOSSLESS_PNG,
 };
-use crate::refiner::{encode_bgra_to_png, StillnessDecision, StillnessRefiner};
 use crate::test_source::{InteractiveTestState, TestPatternGenerator};
+
+/// Cap single lossless PNG refinement bursts on high-res streams so QUIC RTT stays flat.
+const MAX_LOSSLESS_PATCH_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoCodec {
@@ -163,7 +166,6 @@ impl MediaPipeline {
 
         let start_epoch = Instant::now();
         let frame_counter = cfg.frame_counter.clone();
-        let is_still_refined = Arc::new(AtomicBool::new(false));
 
         // Callback 1: Encoded H.264 / HEVC hardware video stream
         {
@@ -219,8 +221,8 @@ impl MediaPipeline {
             );
         }
 
-        // Callback 2: Stillness detection + Progressive Lossless PNG (for TestPattern & PipeWire;
-        // ExternalBgra / Headless handles damage-driven stillness directly in headless.rs!)
+        // Callback 2: 64x64 dirty-tile hybrid lossless PNG refinement for TestPattern & PipeWire.
+        // ExternalBgra / Headless handles damage-driven 64x64 hybrid tiles directly in headless.rs.
         if has_raw_sink {
             let raw_sink = pipeline
                 .by_name("raw_sink")
@@ -230,9 +232,9 @@ impl MediaPipeline {
 
             let tx = frame_tx.clone();
             let counter = frame_counter.clone();
-            let still_flag = is_still_refined.clone();
             let lossless_enabled = cfg.lossless_enabled.clone();
-            let refiner = Arc::new(Mutex::new(StillnessRefiner::new(cfg.still_delay_ms)));
+            let still_ms = cfg.still_delay_ms.max(220);
+            let tracker = Arc::new(Mutex::new(TileHybridTracker::new(still_ms)));
             let last_sample_check = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
 
             raw_sink.set_callbacks(
@@ -241,10 +243,14 @@ impl MediaPipeline {
                         let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                         {
                             let mut last = last_sample_check.lock().unwrap();
-                            if last.elapsed() < Duration::from_millis(60) {
+                            if last.elapsed() < Duration::from_millis(80) {
                                 return Ok(gst::FlowSuccess::Ok);
                             }
                             *last = Instant::now();
+                        }
+
+                        if !lossless_enabled.load(Ordering::Relaxed) {
+                            return Ok(gst::FlowSuccess::Ok);
                         }
 
                         let caps = match sample.caps() {
@@ -266,48 +272,61 @@ impl MediaPipeline {
 
                         let w = info.width();
                         let h = info.height();
-                        let enabled = lossless_enabled.load(Ordering::Relaxed);
-                        let decision =
-                            refiner
-                                .lock()
-                                .unwrap()
-                                .observe(map.as_slice(), w, h, enabled);
+                        let stride = (w * 4) as usize;
+                        if map.as_slice().len() < stride * (h as usize) {
+                            return Ok(gst::FlowSuccess::Ok);
+                        }
 
-                        match decision {
-                            StillnessDecision::Moving => {
-                                still_flag.store(false, Ordering::Relaxed);
+                        let rects: Vec<TileRect> = {
+                            let mut tr = tracker.lock().unwrap();
+                            tr.observe_frame(map.as_slice(), w, h, &[], Instant::now())
+                        };
+
+                        let total_area = u64::from(w) * u64::from(h);
+                        for rect in rects {
+                            let patch_area = u64::from(rect.w) * u64::from(rect.h);
+                            // On >1080p live desktops, skip near-full-screen PNG bursts to avoid
+                            // multi-megabyte QUIC congestion spikes; cropped UI/text tiles pass.
+                            if total_area > 1920 * 1080 && patch_area * 100 > total_area * 40 {
+                                continue;
                             }
-                            StillnessDecision::TriggerLosslessRefinement => {
-                                let t0 = Instant::now();
-                                match encode_bgra_to_png(map.as_slice(), w, h) {
-                                    Ok(png_bytes) => {
-                                        let enc_us = t0.elapsed().as_micros() as u32;
-                                        still_flag.store(true, Ordering::Relaxed);
-                                        let pkt = VideoFramePacket {
-                                            frame_kind: FRAME_KIND_LOSSLESS_PNG,
-                                            flags: FLAG_KEYFRAME
-                                                | FLAG_FULL_FRAME
-                                                | FLAG_STILL_REFINEMENT,
-                                            frame_id: counter.fetch_add(1, Ordering::Relaxed),
-                                            capture_ts_us: start_epoch.elapsed().as_micros() as u64,
-                                            encode_us: enc_us,
-                                            width: w as u16,
-                                            height: h as u16,
-                                            rect_x: 0,
-                                            rect_y: 0,
-                                            rect_w: w as u16,
-                                            rect_h: h as u16,
-                                            payload: png_bytes,
-                                        };
-                                        let _ = tx.try_send(pkt);
-                                    }
-                                    Err(e) => {
-                                        warn!(error = %e, "lossless PNG refinement encode failed")
-                                    }
+                            let t0 = Instant::now();
+                            match encode_tile_patch_png(map.as_slice(), w, h, "BGRA", rect) {
+                                Ok(png_bytes) if png_bytes.len() <= MAX_LOSSLESS_PATCH_BYTES => {
+                                    let enc_us = t0.elapsed().as_micros() as u32;
+                                    let is_full =
+                                        rect.x == 0 && rect.y == 0 && rect.w == w && rect.h == h;
+                                    let flags = FLAG_KEYFRAME
+                                        | FLAG_STILL_REFINEMENT
+                                        | if is_full { FLAG_FULL_FRAME } else { 0 };
+                                    let pkt = VideoFramePacket {
+                                        frame_kind: FRAME_KIND_LOSSLESS_PNG,
+                                        flags,
+                                        frame_id: counter.fetch_add(1, Ordering::Relaxed),
+                                        capture_ts_us: start_epoch.elapsed().as_micros() as u64,
+                                        encode_us: enc_us,
+                                        width: w as u16,
+                                        height: h as u16,
+                                        rect_x: rect.x as u16,
+                                        rect_y: rect.y as u16,
+                                        rect_w: rect.w as u16,
+                                        rect_h: rect.h as u16,
+                                        payload: png_bytes,
+                                    };
+                                    let _ = tx.try_send(pkt);
+                                }
+                                Ok(png_bytes) => {
+                                    debug!(
+                                        bytes = png_bytes.len(),
+                                        rect_w = rect.w,
+                                        rect_h = rect.h,
+                                        "Skipped oversized lossless PNG patch to protect QUIC RTT"
+                                    );
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "lossless tile PNG refinement encode failed")
                                 }
                             }
-                            StillnessDecision::StillPending
-                            | StillnessDecision::StillAlreadyRefined => {}
                         }
 
                         Ok(gst::FlowSuccess::Ok)

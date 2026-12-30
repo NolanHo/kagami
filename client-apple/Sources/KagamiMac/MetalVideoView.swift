@@ -84,12 +84,22 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
       applyPointerLock(fpsPointerLock)
     }
   }
+  public var fillScreenMode: Bool = false {
+    didSet {
+      guard fillScreenMode != oldValue else { return }
+      forceRedraw()
+    }
+  }
 
   public var onInput: ((InputPacket) -> Void)?
   public var onToggleHud: (() -> Void)?
   public var onToggleLossless: (() -> Void)?
   public var onTogglePointerLock: (() -> Void)?
   public var onToggleFullScreen: (() -> Void)?
+  public var onToggleFillMode: (() -> Void)?
+  public var onWindowResized: ((CGSize) -> Void)?
+
+  private var windowObservers: [NSObjectProtocol] = []
 
   public init() {
     let dev = MTLCreateSystemDefaultDevice()
@@ -114,6 +124,9 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
   }
 
   deinit {
+    for obs in windowObservers {
+      NotificationCenter.default.removeObserver(obs)
+    }
     if cursorHiddenForLock {
       CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
       NSCursor.unhide()
@@ -203,17 +216,43 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
 
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
-      self.needsDisplay = true
+      // Drive draw() directly when attached to a live window so macOS MTKView never
+      // silently drops needsDisplay across fullscreen Space transitions or static desktops.
+      if self.window != nil && self.bounds.width > 0 && self.bounds.height > 0 {
+        self.draw()
+      } else {
+        self.needsDisplay = true
+      }
     }
   }
 
   public override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
+    for obs in windowObservers {
+      NotificationCenter.default.removeObserver(obs)
+    }
+    windowObservers.removeAll()
+
     if let win = window {
       win.collectionBehavior.insert(.fullScreenPrimary)
       win.acceptsMouseMovedEvents = true
       win.makeFirstResponder(self)
-      needsDisplay = true
+      let nc = NotificationCenter.default
+      let names: [Notification.Name] = [
+        NSWindow.didEnterFullScreenNotification,
+        NSWindow.didExitFullScreenNotification,
+        NSWindow.didBecomeKeyNotification,
+        NSWindow.didEndLiveResizeNotification,
+      ]
+      for name in names {
+        let obs = nc.addObserver(forName: name, object: win, queue: .main) { [weak self] _ in
+          guard let self else { return }
+          self.forceRedraw()
+          self.onWindowResized?(self.bounds.size)
+        }
+        windowObservers.append(obs)
+      }
+      forceRedraw()
     }
   }
 
@@ -274,10 +313,12 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
         let videoAspect = Float(vw / max(vh, 1))
         let viewAspect = viewW / viewH
         var scale = SIMD2<Float>(1, 1)
-        if viewAspect > videoAspect {
-          scale.x = videoAspect / viewAspect
-        } else {
-          scale.y = viewAspect / videoAspect
+        if !fillScreenMode {
+          if viewAspect > videoAspect {
+            scale.x = videoAspect / viewAspect
+          } else {
+            scale.y = viewAspect / videoAspect
+          }
         }
         var uniforms = Uniforms(scale: scale)
 
@@ -397,7 +438,9 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     let videoAspect = vw / vh
     let viewAspect = bw / bh
     let contentRect: CGRect
-    if viewAspect > videoAspect {
+    if fillScreenMode {
+      contentRect = CGRect(x: 0, y: 0, width: bw, height: bh)
+    } else if viewAspect > videoAspect {
       let drawW = bh * videoAspect
       contentRect = CGRect(x: (bw - drawW) * 0.5, y: 0, width: drawW, height: bh)
     } else {
@@ -466,7 +509,8 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
 
   public override func keyDown(with event: NSEvent) {
     if event.modifierFlags.contains(.command) {
-      switch event.charactersIgnoringModifiers?.lowercased() {
+      let ch = event.charactersIgnoringModifiers?.lowercased()
+      switch ch {
       case "i":
         onToggleHud?()
         return
@@ -479,6 +523,18 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
       case "f":
         onToggleFullScreen?()
         return
+      case "0":
+        onToggleFillMode?()
+        return
+      // Map macOS Cmd+C/V/X/A/Z -> Linux Ctrl+C/V/X/A/Z in desktop/non-FPS mode for natural RDP UX
+      case "c", "v", "x", "a", "z":
+        if !fpsPointerLock, let evdev = KeycodeMap.macToEvdev(event.keyCode) {
+          onInput?(.keyEvent(evdevCode: 29, pressed: true))
+          onInput?(.keyEvent(evdevCode: evdev, pressed: true))
+          onInput?(.keyEvent(evdevCode: evdev, pressed: false))
+          onInput?(.keyEvent(evdevCode: 29, pressed: false))
+          return
+        }
       default:
         super.keyDown(with: event)
         return
@@ -535,8 +591,26 @@ public struct MetalVideoRepresentable: NSViewRepresentable {
     view.onToggleFullScreen = { [weak view] in
       DispatchQueue.main.async { view?.window?.toggleFullScreen(nil) }
     }
+    view.onToggleFillMode = { [weak session] in
+      DispatchQueue.main.async { session?.fillScreenMode.toggle() }
+    }
+    view.onWindowResized = { [weak session] size in
+      guard let session,
+        session.runningSessionOnHost?.appId == "desktop",
+        size.width >= 640, size.height >= 400
+      else {
+        return
+      }
+      // Align headless Wayland desktop output to the Mac window/fullscreen dimensions (even ints)
+      let w = UInt16(min(2560, max(640, (Int(size.width) / 2) * 2)))
+      let h = UInt16(min(1600, max(400, (Int(size.height) / 2) * 2)))
+      session.resizeRemoteSession(width: w, height: h)
+    }
     session.onDecodedPixelBuffer = { [weak view] pb in
       view?.updatePixelBuffer(pb)
+    }
+    session.onForceRedrawRequested = { [weak view] in
+      view?.forceRedraw()
     }
     if let existing = session.latestPixelBuffer {
       view.updatePixelBuffer(existing)
@@ -552,6 +626,7 @@ public struct MetalVideoRepresentable: NSViewRepresentable {
 
   public func updateNSView(_ nsView: KagamiMetalNSView, context: Context) {
     nsView.fpsPointerLock = session.fpsPointerLock
+    nsView.fillScreenMode = session.fillScreenMode
     // Always ensure active view stays wired even if SwiftUI reuses/reopens the Window scene!
     if KagamiMetalNSView.activeViewForDiag !== nsView {
       KagamiDiagLog.write("MetalVideoRepresentable.rebindView")

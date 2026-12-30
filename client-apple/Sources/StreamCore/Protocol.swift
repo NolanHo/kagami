@@ -281,6 +281,16 @@ public struct RateUpdateMessage: Codable, Sendable {
   }
 }
 
+public struct ClipboardSyncMessage: Codable, Sendable {
+  public let type: String
+  public let text: String
+
+  public init(text: String) {
+    self.type = "clipboard_sync"
+    self.text = text
+  }
+}
+
 public struct ControlEnvelope: Codable, Sendable {
   public let type: String
   public let clientTsUs: UInt64?

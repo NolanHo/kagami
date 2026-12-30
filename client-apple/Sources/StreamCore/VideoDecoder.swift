@@ -20,6 +20,8 @@ public final class KagamiVideoDecoder {
   private var pps: Data?
   private var vps: Data?
   private var lastBaseBuffer: CVPixelBuffer?
+  public private(set) var lastErrorStatus: OSStatus = noErr
+  public private(set) var lastErrorReason: String = ""
 
   public init() {}
 
@@ -38,6 +40,8 @@ public final class KagamiVideoDecoder {
     pps = nil
     vps = nil
     lastBaseBuffer = nil
+    lastErrorStatus = noErr
+    lastErrorReason = ""
   }
 
   /// Decodes a received video frame or 64×64 hybrid lossless PNG patch into a Metal-ready BGRA `CVPixelBuffer`.
@@ -51,7 +55,8 @@ public final class KagamiVideoDecoder {
         && header.rectW > 0
         && header.rectH > 0
         && (header.rectW < header.width || header.rectH < header.height)
-      if isPartial, let base = lastBaseBuffer {
+      if isPartial {
+        guard let base = lastBaseBuffer else { return nil }
         pixelBuffer = compositePatchPNG(payload, onto: base, header: header)
       } else {
         pixelBuffer = decodePNGToPixelBuffer(payload)
@@ -63,6 +68,8 @@ public final class KagamiVideoDecoder {
     }
     guard let pb = pixelBuffer else { return nil }
     lastBaseBuffer = pb
+    lastErrorStatus = noErr
+    lastErrorReason = ""
     let decodeMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
     return (pb, decodeMs)
   }
@@ -298,6 +305,7 @@ public final class KagamiVideoDecoder {
     guard sbStatus == noErr, let sampleBuf else { return nil }
 
     var decoded: CVPixelBuffer?
+    var callbackStatus: OSStatus = noErr
     var infoFlags = VTDecodeInfoFlags()
     let decodeStatus = VTDecompressionSessionDecodeFrame(
       session,
@@ -305,11 +313,21 @@ public final class KagamiVideoDecoder {
       flags: [],
       infoFlagsOut: &infoFlags
     ) { status, _, imageBuffer, _, _ in
+      callbackStatus = status
       if status == noErr, let img = imageBuffer {
         decoded = img
       }
     }
-    guard decodeStatus == noErr else { return nil }
+    if decodeStatus != noErr {
+      lastErrorStatus = decodeStatus
+      lastErrorReason = "VTDecompressionSessionDecodeFrame failed (\(decodeStatus))"
+      return nil
+    }
+    if callbackStatus != noErr {
+      lastErrorStatus = callbackStatus
+      lastErrorReason = "VideoToolbox callback error (\(callbackStatus))"
+      return nil
+    }
     return decoded
   }
 

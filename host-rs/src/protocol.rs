@@ -148,6 +148,10 @@ pub enum ControlMessage {
         #[serde(default)]
         fec_overhead_pct: u8,
     },
+    /// Bidirectional UTF-8 clipboard synchronization (client <-> host).
+    ClipboardSync {
+        text: String,
+    },
     Ping {
         client_ts_us: u64,
     },

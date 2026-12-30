@@ -101,6 +101,11 @@ struct StreamCoreTests {
     let helloText = String(decoding: helloData, as: UTF8.self)
     #expect(helloText.contains("\"protocol_version\":1"))
     #expect(helloText.contains("\"supports_lossless_patch\":true"))
+
+    let clipData = try JSONEncoder().encode(ClipboardSyncMessage(text: "hello kagami 鏡"))
+    let clipDecoded = try JSONDecoder().decode(ClipboardSyncMessage.self, from: clipData)
+    #expect(clipDecoded.type == "clipboard_sync")
+    #expect(clipDecoded.text == "hello kagami 鏡")
   }
 
   @Test("Cauchy GF(2^8) Reed-Solomon FEC recovers lost systematic data shards byte-for-byte")

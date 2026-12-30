@@ -101,8 +101,13 @@ struct ConsoleView: View {
     .onChange(of: session.isStreaming) { _, streaming in
       if streaming {
         openWindow(id: "game-player")
-      } else {
+      } else if !session.isReconnecting {
         dismissWindow(id: "game-player")
+      }
+    }
+    .onChange(of: session.sessionOpenNonce) { _, _ in
+      if session.isStreaming {
+        openWindow(id: "game-player")
       }
     }
   }
@@ -305,10 +310,14 @@ struct ConsoleView: View {
         Circle()
           .fill(session.isConnected ? KagamiTheme.matcha : KagamiTheme.ochre)
           .frame(width: 6, height: 6)
-        Text(session.isConnected ? session.hostName : "未连接")
-          .font(.system(size: 11.5, weight: .medium))
-          .foregroundStyle(KagamiTheme.inkPrimary)
-          .lineLimit(1)
+        Text(
+          session.isConnected
+            ? session.hostName
+            : (session.isReconnecting ? "重连中 (\(session.reconnectAttempt))" : "未连接")
+        )
+        .font(.system(size: 11.5, weight: .medium))
+        .foregroundStyle(KagamiTheme.inkPrimary)
+        .lineLimit(1)
         Spacer()
         if session.isConnected && session.telemetry.rttMs > 0 {
           Text(String(format: "%.1f ms", session.telemetry.rttMs))
@@ -497,15 +506,32 @@ struct ConsoleView: View {
           .controlSize(.small)
       }
 
+      HStack {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("双向剪贴板同步")
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(KagamiTheme.inkPrimary)
+          Text("macOS ↔ KDE 自动同步，支持 ⌘C / ⌘V")
+            .font(.system(size: 10.5))
+            .foregroundStyle(KagamiTheme.inkMuted)
+        }
+        Spacer()
+        Toggle("", isOn: $session.clipboardSyncEnabled)
+          .labelsHidden()
+          .toggleStyle(.switch)
+          .tint(KagamiTheme.vermilion)
+          .controlSize(.small)
+      }
+
       Rectangle()
         .fill(KagamiTheme.hairlineSubtle)
         .frame(height: 1)
 
       VStack(alignment: .leading, spacing: 4) {
-        Text("游戏内快捷键")
+        Text("快捷键")
           .font(.system(size: 11, weight: .medium))
           .foregroundStyle(KagamiTheme.inkSecondary)
-        Text("⌘I 指示条  ·  ⌘F 全屏  ·  ⌘G 锁鼠  ·  ⌘L 无损锐化")
+        Text("⌘F 全屏 · ⌘0 铺满 · ⌘I 指示条 · ⌘G 锁鼠 · ⌘R 刷新")
           .font(.system(size: 10.5, design: .monospaced))
           .foregroundStyle(KagamiTheme.inkMuted)
       }

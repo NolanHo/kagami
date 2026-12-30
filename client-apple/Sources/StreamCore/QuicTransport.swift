@@ -57,6 +57,8 @@ public final class QuicTransport {
   public var onSessionStopped: ((SessionStoppedMessage) -> Void)?
   public var onSessionError: ((SessionErrorMessage) -> Void)?
   public var onRateUpdate: ((RateUpdateMessage) -> Void)?
+  public var onClipboardSync: ((String) -> Void)?
+  public var onVideoStreamClosed: ((String) -> Void)?
   public var onRttSampleMs: ((Double) -> Void)?
   public var onVideoFrame: ((VideoFrameHeader, Data) -> Void)?
   public var onAudioHeader: ((AudioStreamHeader) -> Void)?
@@ -348,6 +350,10 @@ public final class QuicTransport {
     sendControl(Msg(useDatagramFec: useDatagramFec, fecOverheadPct: fecOverheadPct))
   }
 
+  public func sendClipboard(text: String) {
+    sendControl(ClipboardSyncMessage(text: text))
+  }
+
   private func sendControl<T: Encodable>(_ msg: T) {
     guard let framed = try? frameControlJSON(msg) else { return }
     queue.async { [weak self] in
@@ -443,6 +449,10 @@ public final class QuicTransport {
       if let u = try? decoder.decode(RateUpdateMessage.self, from: body) {
         onRateUpdate?(u)
       }
+    case "clipboard_sync":
+      if let clip = try? decoder.decode(ClipboardSyncMessage.self, from: body) {
+        onClipboardSync?(clip.text)
+      }
     case "pong":
       if let sentUs = env.clientTsUs {
         let nowUs = UInt64(Date().timeIntervalSince1970 * 1_000_000.0)
@@ -480,6 +490,9 @@ public final class QuicTransport {
     readExact(on: conn, count: KagamiProtocol.videoHeaderLen - 1) { [weak self] restHdr in
       guard let self, let restHdr else {
         conn.cancel()
+        if self?.videoConn === conn {
+          self?.onVideoStreamClosed?("视频流首帧头读取中断")
+        }
         return
       }
       var fullHdr = prefix
@@ -489,15 +502,21 @@ public final class QuicTransport {
         header.payloadLen <= 16 * 1024 * 1024
       else {
         conn.cancel()
+        if self.videoConn === conn {
+          self.onVideoStreamClosed?("视频流帧头异常")
+        }
         return
       }
       self.readExact(on: conn, count: Int(header.payloadLen)) { [weak self] payload in
         guard let self, let payload else {
           conn.cancel()
+          if self?.videoConn === conn {
+            self?.onVideoStreamClosed?("视频帧载荷读取中断")
+          }
           return
         }
         self.onVideoFrame?(header, payload)
-        // Continue reading subsequent P-frames on this GOP uni-stream until FIN
+        // Continue reading subsequent P-frames on this persistent uni-stream until FIN
         self.readNextVideoFrameOnStream(conn)
       }
     }
@@ -511,11 +530,17 @@ public final class QuicTransport {
         header.payloadLen <= 16 * 1024 * 1024
       else {
         conn.cancel()
+        if self?.videoConn === conn {
+          self?.onVideoStreamClosed?("视频流意外关闭，正在请求恢复")
+        }
         return
       }
       self.readExact(on: conn, count: Int(header.payloadLen)) { [weak self] payload in
         guard let self, let payload else {
           conn.cancel()
+          if self?.videoConn === conn {
+            self?.onVideoStreamClosed?("视频流传输中断，正在请求恢复")
+          }
           return
         }
         self.onVideoFrame?(header, payload)

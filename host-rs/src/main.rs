@@ -12,11 +12,11 @@ mod algo;
 mod apps;
 mod audio;
 mod cert;
+mod clipboard;
 mod headless;
 mod pipeline;
 mod portal;
 mod protocol;
-mod refiner;
 mod test_source;
 
 use anyhow::{anyhow, Context, Result};
@@ -35,6 +35,7 @@ use crate::algo::fec::{encode_frame_fec, run_fec_benchmark, DEFAULT_MAX_SHARD_BY
 use crate::algo::gcc::{MiniGccController, NetworkFeedbackSample};
 use crate::apps::{discover_apps, AppLaunchKind, AppSpec};
 use crate::audio::AudioSession;
+use crate::clipboard::{read_host_clipboard, write_host_clipboard, MAX_CLIPBOARD_BYTES};
 use crate::headless::{HeadlessInputHandle, HeadlessLaunchSpec, HeadlessRunner};
 use crate::pipeline::{
     detect_best_encoder_name, CaptureConfig, MediaPipeline, PipelineConfig, VideoCodec,
@@ -160,6 +161,7 @@ struct RunningSession {
     use_datagram_fec: Arc<AtomicBool>,
     fec_overhead_pct: Arc<AtomicU8>,
     gcc: Mutex<MiniGccController>,
+    last_keyframe: Arc<Mutex<Option<Arc<VideoFramePacket>>>>,
     video_bcast: broadcast::Sender<Arc<VideoFramePacket>>,
     audio_bcast: broadcast::Sender<AudioPacket>,
     forward_task: tokio::task::JoinHandle<()>,
@@ -305,6 +307,18 @@ impl DaemonState {
                 let node_id = portal.stream_node_id;
                 let pw = portal.width;
                 let ph = portal.height;
+                let audio_session = if audio_requested {
+                    match AudioSession::start_system_monitor(audio_bcast.clone()) {
+                        Ok(a) => Some(a),
+                        Err(e) => {
+                            warn!(error = %e, "Failed starting desktop system audio monitor");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let audio_ok = audio_session.is_some();
                 (
                     CaptureConfig::PipeWire {
                         fd,
@@ -314,9 +328,9 @@ impl DaemonState {
                     },
                     None,
                     Some(portal),
+                    audio_session,
                     None,
-                    None, // wired after MediaPipeline creates StreamDimensions
-                    false,
+                    audio_ok,
                     pw as u16,
                     ph as u16,
                 )
@@ -469,10 +483,20 @@ impl DaemonState {
             ),
         };
 
+        let last_keyframe: Arc<Mutex<Option<Arc<VideoFramePacket>>>> = Arc::new(Mutex::new(None));
         let vb = video_bcast.clone();
+        let kf_cache = last_keyframe.clone();
         let forward_task = tokio::spawn(async move {
             while let Some(pkt) = frame_rx.recv().await {
-                let _ = vb.send(Arc::new(pkt));
+                let arc_pkt = Arc::new(pkt);
+                let is_video_kf = arc_pkt.frame_kind != FRAME_KIND_LOSSLESS_PNG
+                    && (arc_pkt.flags & FLAG_KEYFRAME) != 0;
+                if is_video_kf {
+                    if let Ok(mut guard) = kf_cache.lock() {
+                        *guard = Some(arc_pkt.clone());
+                    }
+                }
+                let _ = vb.send(arc_pkt);
             }
         });
 
@@ -510,6 +534,7 @@ impl DaemonState {
             use_datagram_fec,
             fec_overhead_pct,
             gcc,
+            last_keyframe,
             video_bcast,
             audio_bcast,
             forward_task,
@@ -655,6 +680,29 @@ impl ClientStreams {
         let v_sess = session.clone();
         let v_task = tokio::spawn(async move {
             let mut video_stream: Option<quinn::SendStream> = None;
+
+            // Replay the latest cached IDR keyframe immediately (<1ms) so newly attached or
+            // reconnected clients paint immediately even on a static desktop or after a missed
+            // startup IDR frame.
+            let cached_kf = v_sess.last_keyframe.lock().ok().and_then(|g| g.clone());
+            if let Some(kf) = cached_kf {
+                if let Ok(Ok(mut uni)) =
+                    tokio::time::timeout(Duration::from_secs(3), v_conn.open_uni()).await
+                {
+                    let _ = uni.set_priority(0);
+                    let hdr = kf.encode_header();
+                    if uni.write_all(&hdr).await.is_ok() && uni.write_all(&kf.payload).await.is_ok()
+                    {
+                        debug!(
+                            frame_id = kf.frame_id,
+                            bytes = kf.payload.len(),
+                            "Replayed cached IDR keyframe on client attach"
+                        );
+                        video_stream = Some(uni);
+                    }
+                }
+            }
+
             loop {
                 let pkt = match v_rx.recv().await {
                     Ok(p) => p,
@@ -702,8 +750,9 @@ impl ClientStreams {
                 }
 
                 if video_stream.is_none() {
-                    if !is_keyframe && !is_lossless {
-                        // Wait for first IDR keyframe before opening the persistent video stream
+                    if !is_keyframe || is_lossless {
+                        // Always open a fresh video uni-stream on a video IDR keyframe so the
+                        // client initializes VideoToolbox before any partial tile PNG arrives.
                         v_sess.request_keyframe_and_refresh();
                         continue;
                     }
@@ -791,7 +840,7 @@ async fn handle_client(
     }));
 
     loop {
-        let (mut send, mut recv) = match conn.accept_bi().await {
+        let (send, mut recv) = match conn.accept_bi().await {
             Ok(pair) => pair,
             Err(_) => break,
         };
@@ -808,7 +857,44 @@ async fn handle_client(
             }
             match kind[0] {
                 STREAM_CONTROL => {
-                    let _ = send.set_priority(10);
+                    // Prioritize control + ping/pong + clipboard well ahead of video bursts.
+                    let _ = send.set_priority(100);
+                    let send_shared = Arc::new(AsyncMutex::new(send));
+                    let last_clip: Arc<Mutex<String>> =
+                        Arc::new(Mutex::new(read_host_clipboard().await.unwrap_or_default()));
+
+                    // Background watcher syncing Host (KDE Klipper / Wayland) -> Client clipboard.
+                    let clip_send = send_shared.clone();
+                    let clip_last = last_clip.clone();
+                    let clip_conn = c.clone();
+                    let clip_task = tokio::spawn(async move {
+                        let mut tick = tokio::time::interval(Duration::from_millis(600));
+                        loop {
+                            tick.tick().await;
+                            if clip_conn.close_reason().is_some() {
+                                break;
+                            }
+                            if let Some(text) = read_host_clipboard().await {
+                                let changed = {
+                                    let mut guard = clip_last.lock().unwrap();
+                                    if *guard != text {
+                                        *guard = text.clone();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if changed {
+                                    let msg = ControlMessage::ClipboardSync { text };
+                                    let mut s = clip_send.lock().await;
+                                    if write_control_msg(&mut s, &msg).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+
                     while let Ok(Some(msg)) = read_control_msg(&mut recv).await {
                         match msg {
                             ControlMessage::Hello { client_name, .. } => {
@@ -823,7 +909,8 @@ async fn handle_client(
                                     apps,
                                     active_session,
                                 };
-                                if write_control_msg(&mut send, &welcome).await.is_err() {
+                                let mut s = send_shared.lock().await;
+                                if write_control_msg(&mut s, &welcome).await.is_err() {
                                     break;
                                 }
                             }
@@ -834,7 +921,8 @@ async fn handle_client(
                                     apps,
                                     active_session,
                                 };
-                                if write_control_msg(&mut send, &resp).await.is_err() {
+                                let mut s = send_shared.lock().await;
+                                if write_control_msg(&mut s, &resp).await.is_err() {
                                     break;
                                 }
                             }
@@ -867,8 +955,11 @@ async fn handle_client(
                                         };
                                         // Send SessionStarted BEFORE attaching video stream so the client
                                         // resets its decoder before frame #0 (IDR) arrives on QUIC uni-stream!
-                                        if write_control_msg(&mut send, &started).await.is_err() {
-                                            break;
+                                        {
+                                            let mut s = send_shared.lock().await;
+                                            if write_control_msg(&mut s, &started).await.is_err() {
+                                                break;
+                                            }
                                         }
                                         att.lock().await.attach(c.clone(), sess);
                                     }
@@ -877,7 +968,8 @@ async fn handle_client(
                                         let err_msg = ControlMessage::SessionError {
                                             message: format!("{e:#}"),
                                         };
-                                        if write_control_msg(&mut send, &err_msg).await.is_err() {
+                                        let mut s = send_shared.lock().await;
+                                        if write_control_msg(&mut s, &err_msg).await.is_err() {
                                             break;
                                         }
                                     }
@@ -885,8 +977,9 @@ async fn handle_client(
                             }
                             ControlMessage::DetachSession {} => {
                                 att.lock().await.detach();
+                                let mut s = send_shared.lock().await;
                                 let _ = write_control_msg(
-                                    &mut send,
+                                    &mut s,
                                     &ControlMessage::SessionStopped {
                                         reason: "detached".into(),
                                     },
@@ -896,8 +989,9 @@ async fn handle_client(
                             ControlMessage::StopSession {} => {
                                 att.lock().await.detach();
                                 d.stop_session().await;
+                                let mut s = send_shared.lock().await;
                                 let _ = write_control_msg(
-                                    &mut send,
+                                    &mut s,
                                     &ControlMessage::SessionStopped {
                                         reason: "stopped_by_client".into(),
                                     },
@@ -957,7 +1051,8 @@ async fn handle_client(
                                         congestion_state: dec.state.as_str().to_string(),
                                         fec_overhead_pct: dec.recommended_fec_pct,
                                     };
-                                    if write_control_msg(&mut send, &upd).await.is_err() {
+                                    let mut s = send_shared.lock().await;
+                                    if write_control_msg(&mut s, &upd).await.is_err() {
                                         break;
                                     }
                                 }
@@ -992,18 +1087,29 @@ async fn handle_client(
                                     s.request_keyframe_and_refresh();
                                 }
                             }
+                            ControlMessage::ClipboardSync { text } => {
+                                if !text.is_empty() && text.len() <= MAX_CLIPBOARD_BYTES {
+                                    {
+                                        let mut guard = last_clip.lock().unwrap();
+                                        *guard = text.clone();
+                                    }
+                                    let _ = write_host_clipboard(&text).await;
+                                }
+                            }
                             ControlMessage::Ping { client_ts_us } => {
                                 let pong = ControlMessage::Pong {
                                     client_ts_us,
                                     host_ts_us: host_start.elapsed().as_micros() as u64,
                                 };
-                                if write_control_msg(&mut send, &pong).await.is_err() {
+                                let mut s = send_shared.lock().await;
+                                if write_control_msg(&mut s, &pong).await.is_err() {
                                     break;
                                 }
                             }
                             _ => {}
                         }
                     }
+                    clip_task.abort();
                 }
                 STREAM_INPUT => {
                     while let Ok(Some(ev)) = read_input_event(&mut recv).await {

@@ -50,6 +50,36 @@ impl AudioSession {
         info!(sink = %sink_name, module_id = %module_id, "Created isolated PipeWire virtual audio sink");
 
         let monitor_dev = format!("{sink_name}.monitor");
+        Self::start_from_monitor(sink_name, Some(module_id), &monitor_dev, audio_tx)
+    }
+
+    /// Captures audio from the host's default PipeWire/PulseAudio output monitor
+    /// (used for live physical desktop streaming without creating a separate null-sink).
+    pub fn start_system_monitor(audio_tx: broadcast::Sender<AudioPacket>) -> Result<Self> {
+        gst::init().context("initialize GStreamer for system audio")?;
+
+        let out = Command::new("pactl")
+            .args(["get-default-sink"])
+            .output()
+            .context("run pactl get-default-sink")?;
+        if !out.status.success() {
+            return Err(anyhow!("pactl get-default-sink failed"));
+        }
+        let default_sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if default_sink.is_empty() {
+            return Err(anyhow!("no default PipeWire audio sink found"));
+        }
+        let monitor_dev = format!("{default_sink}.monitor");
+        info!(monitor = %monitor_dev, "Attaching Opus audio capture to system desktop monitor");
+        Self::start_from_monitor(default_sink, None, &monitor_dev, audio_tx)
+    }
+
+    fn start_from_monitor(
+        sink_name: String,
+        module_id: Option<String>,
+        monitor_dev: &str,
+        audio_tx: broadcast::Sender<AudioPacket>,
+    ) -> Result<Self> {
         let pipeline_str = format!(
             "pulsesrc device={monitor_dev} buffer-time=20000 latency-time=10000 \
              ! audioconvert ! audioresample \
@@ -112,7 +142,7 @@ impl AudioSession {
 
         Ok(Self {
             sink_name,
-            module_id: Some(module_id),
+            module_id,
             pipeline,
             running,
         })
