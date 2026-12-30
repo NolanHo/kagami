@@ -47,6 +47,7 @@ pub struct HeadlessLaunchSpec {
     pub pulse_sink: Option<String>,
     pub still_delay_ms: u64,
     pub lossless_enabled: Arc<AtomicBool>,
+    pub is_desktop: bool,
 }
 
 #[derive(Clone)]
@@ -110,8 +111,36 @@ impl HeadlessRunner {
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir)?;
 
-        // Minimal borderless labwc config so the game fills 100% of HEADLESS-1 without a Linux titlebar
-        let rc_xml = r#"<?xml version="1.0"?>
+        let rc_xml = if spec.is_desktop {
+            r#"<?xml version="1.0"?>
+<labwc_config>
+  <core>
+    <decoration>server</decoration>
+  </core>
+  <theme>
+    <name>kagami-dark</name>
+    <cornerRadius>8</cornerRadius>
+  </theme>
+  <focus>
+    <followMouse>no</followMouse>
+    <raiseOnFocus>yes</raiseOnFocus>
+  </focus>
+  <placement>
+    <policy>automatic</policy>
+  </placement>
+  <keyboard>
+    <default />
+    <keybind key="A-Space">
+      <action name="Execute" command="fuzzel" />
+    </keybind>
+  </keyboard>
+  <mouse>
+    <default />
+  </mouse>
+</labwc_config>
+"#
+        } else {
+            r#"<?xml version="1.0"?>
 <labwc_config>
   <core>
     <decoration>client</decoration>
@@ -137,8 +166,28 @@ impl HeadlessRunner {
     </windowRule>
   </windowRules>
 </labwc_config>
-"#;
+"#
+        };
         fs::write(temp_dir.join("rc.xml"), rc_xml)?;
+
+        if spec.is_desktop {
+            let menu_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu>
+  <menu id="root-menu" label="Kagami Desktop">
+    <item label="应用启动器 (Alt+Space)"><action name="Execute" command="fuzzel" /></item>
+    <separator />
+    <item label="Dolphin 文件管理器"><action name="Execute" command="dolphin" /></item>
+    <item label="Kitty 终端"><action name="Execute" command="kitty" /></item>
+    <item label="Ardia 浏览器"><action name="Execute" command="ardia" /></item>
+    <separator />
+    <item label="Amatsutsumi (天津罪)"><action name="Execute" command="bash -lc '$HOME/galgame/Amatsutsumi/launch.sh'" /></item>
+    <item label="Steam"><action name="Execute" command="steam" /></item>
+    <item label="Waydroid 安卓"><action name="Execute" command="waydroid show-full-ui" /></item>
+  </menu>
+</openbox_menu>
+"#;
+            fs::write(temp_dir.join("menu.xml"), menu_xml)?;
+        }
 
         let env_file = temp_dir.join("wayland.env");
         let startup_sh = temp_dir.join("startup.sh");
@@ -156,6 +205,23 @@ impl HeadlessRunner {
         }
         for (k, v) in &spec.env {
             script.push_str(&format!("export {}={}\n", k, shell_quote(v)));
+        }
+        if spec.is_desktop {
+            // Draw anime wallpaper on headless desktop (if available) + open Dolphin ready for use
+            script.push_str(
+                r##"if command -v swaybg >/dev/null 2>&1; then
+  WP=""
+  for cand in "$HOME/Pictures/Wallpapers/hyprland_kath.png" "$HOME/Pictures/Wallpapers/purple_leaves.png" "$HOME/Pictures/Wallpapers/pixel_sakura_static.png"; do
+    if [ -f "$cand" ]; then WP="$cand"; break; fi
+  done
+  if [ -n "$WP" ]; then
+    swaybg -i "$WP" -m fill >/dev/null 2>&1 &
+  else
+    swaybg -c "#141022" >/dev/null 2>&1 &
+  fi
+fi
+"##,
+            );
         }
         if let Some(wd) = &spec.working_dir {
             script.push_str(&format!("cd {} || true\n", shell_quote(&wd.to_string_lossy())));

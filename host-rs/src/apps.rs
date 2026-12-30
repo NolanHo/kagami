@@ -9,6 +9,8 @@ use crate::protocol::AppEntry;
 #[derive(Debug, Clone)]
 pub enum AppLaunchKind {
     BuiltinTest,
+    HeadlessDesktop,
+    LiveDesktopPortal,
     HeadlessCommand {
         command: String,
         args: Vec<String>,
@@ -62,6 +64,34 @@ fn default_h() -> u16 {
 pub fn discover_apps(config_dir: &Path) -> Vec<AppSpec> {
     let mut specs: Vec<AppSpec> = Vec::new();
     let mut seen_ids = std::collections::HashSet::<String>::new();
+
+    // 0. Desktop streaming modes (Headless Linux Desktop + Live KDE Desktop)
+    if seen_ids.insert("desktop".to_string()) {
+        specs.push(AppSpec {
+            entry: AppEntry {
+                id: "desktop".to_string(),
+                name: "Linux 独立桌面".to_string(),
+                category: "Desktop".to_string(),
+                description: "零弹窗秒开无头桌面（右键打开 Dolphin / Kitty / Ardia / Alt+Space 启动器，合盖可用）".to_string(),
+                default_width: 1600,
+                default_height: 900,
+            },
+            launch: AppLaunchKind::HeadlessDesktop,
+        });
+    }
+    if seen_ids.insert("live-desktop".to_string()) {
+        specs.push(AppSpec {
+            entry: AppEntry {
+                id: "live-desktop".to_string(),
+                name: "KDE 实体桌面".to_string(),
+                category: "Desktop".to_string(),
+                description: "实时串流主机当前 KDE Plasma 屏幕（首次需在主机点一次授权，后续免弹窗自动记住）".to_string(),
+                default_width: 1920,
+                default_height: 1080,
+            },
+            launch: AppLaunchKind::LiveDesktopPortal,
+        });
+    }
 
     // 1. User-configured apps in ~/.config/kagami/apps.toml
     let apps_toml = config_dir.join("apps.toml");

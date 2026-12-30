@@ -11,6 +11,7 @@ mod test_source;
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, ValueEnum};
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -23,6 +24,7 @@ use crate::apps::{discover_apps, AppLaunchKind, AppSpec};
 use crate::audio::AudioSession;
 use crate::headless::{HeadlessInputHandle, HeadlessLaunchSpec, HeadlessRunner};
 use crate::pipeline::{detect_best_encoder_name, CaptureConfig, MediaPipeline, PipelineConfig, VideoCodec};
+use crate::portal::{PortalInput, PortalSession};
 use crate::protocol::{
     encode_audio_stream_header, read_control_msg, read_input_event, write_control_msg,
     ActiveSessionInfo, AudioPacket, ControlMessage, InputEvent, VideoFramePacket, ALPN_PROTOCOL,
@@ -75,13 +77,19 @@ struct Args {
 #[derive(Clone)]
 enum SessionInputSink {
     Headless(HeadlessInputHandle),
+    Portal(PortalInput, Arc<crate::pipeline::StreamDimensions>),
     Test(Arc<Mutex<InteractiveTestState>>),
 }
 
 impl SessionInputSink {
-    fn handle(&self, ev: InputEvent) {
+    async fn handle(&self, ev: InputEvent) {
         match self {
             SessionInputSink::Headless(h) => h.send(ev),
+            SessionInputSink::Portal(p, dims) => {
+                let w = dims.width.load(Ordering::Relaxed);
+                let h = dims.height.load(Ordering::Relaxed);
+                p.inject(ev, w, h).await;
+            }
             SessionInputSink::Test(state) => {
                 let mut st = state.lock().unwrap();
                 st.last_interaction = Some(Instant::now());
@@ -127,6 +135,7 @@ struct RunningSession {
     info: ActiveSessionInfo,
     media: Arc<MediaPipeline>,
     headless: Option<HeadlessRunner>,
+    _portal: Option<PortalSession>,
     _audio: Option<AudioSession>,
     input: SessionInputSink,
     lossless_enabled: Arc<AtomicBool>,
@@ -215,7 +224,7 @@ impl DaemonState {
         let (video_bcast, _) = broadcast::channel::<Arc<VideoFramePacket>>(16);
         let (audio_bcast, _) = broadcast::channel::<AudioPacket>(64);
 
-        let (capture_cfg, headless_guard, audio_guard, input_sink, audio_enabled) = match spec.launch {
+        let (capture_cfg, headless_guard, portal_guard, audio_guard, mut input_sink_opt, audio_enabled, eff_w, eff_h) = match spec.launch {
             AppLaunchKind::BuiltinTest => {
                 let st = Arc::new(Mutex::new(InteractiveTestState::default()));
                 (
@@ -226,8 +235,87 @@ impl DaemonState {
                     },
                     None,
                     None,
-                    SessionInputSink::Test(st),
+                    None,
+                    Some(SessionInputSink::Test(st)),
                     false,
+                    w,
+                    h,
+                )
+            }
+            AppLaunchKind::LiveDesktopPortal => {
+                let token_path = self.config_dir.join("portal-desktop.token");
+                let portal = PortalSession::start_live_desktop(&token_path).await?;
+                let fd = portal.pipewire_fd.as_raw_fd();
+                let node_id = portal.stream_node_id;
+                let pw = portal.width;
+                let ph = portal.height;
+                (
+                    CaptureConfig::PipeWire {
+                        fd,
+                        node_id,
+                        initial_width: pw,
+                        initial_height: ph,
+                    },
+                    None,
+                    Some(portal),
+                    None,
+                    None, // wired after MediaPipeline creates StreamDimensions
+                    false,
+                    pw as u16,
+                    ph as u16,
+                )
+            }
+            AppLaunchKind::HeadlessDesktop => {
+                let (audio_session, pulse_sink) = if audio_requested {
+                    match AudioSession::start(&session_id, audio_bcast.clone()) {
+                        Ok(a) => {
+                            let s = a.sink_name.clone();
+                            (Some(a), Some(s))
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "Failed starting isolated PipeWire Opus audio");
+                            (None, None)
+                        }
+                    }
+                } else {
+                    (None, None)
+                };
+
+                let (raw_tx, raw_rx) = std_mpsc::sync_channel::<(Vec<u8>, u32, u32)>(2);
+                let runner = HeadlessRunner::start(
+                    HeadlessLaunchSpec {
+                        session_tag: session_id.clone(),
+                        command: "dolphin".to_string(),
+                        args: vec![],
+                        working_dir: std::env::var("HOME").ok().map(PathBuf::from),
+                        env: std::collections::HashMap::new(),
+                        width: w as u32,
+                        height: h as u32,
+                        fps,
+                        pulse_sink,
+                        still_delay_ms: self.still_ms,
+                        lossless_enabled: lossless_enabled.clone(),
+                        is_desktop: true,
+                    },
+                    raw_tx,
+                    frame_tx.clone(),
+                    frame_counter.clone(),
+                )?;
+                let inp = SessionInputSink::Headless(runner.input.clone());
+                let audio_ok = audio_session.is_some();
+                (
+                    CaptureConfig::ExternalBgra {
+                        width: w as u32,
+                        height: h as u32,
+                        rx: raw_rx,
+                    },
+                    Some(runner),
+                    None,
+                    audio_session,
+                    Some(inp),
+                    audio_ok,
+                    w,
+                    h,
                 )
             }
             AppLaunchKind::HeadlessCommand {
@@ -265,6 +353,7 @@ impl DaemonState {
                         pulse_sink,
                         still_delay_ms: self.still_ms,
                         lossless_enabled: lossless_enabled.clone(),
+                        is_desktop: false,
                     },
                     raw_tx,
                     frame_tx.clone(),
@@ -279,9 +368,12 @@ impl DaemonState {
                         rx: raw_rx,
                     },
                     Some(runner),
+                    None,
                     audio_session,
-                    inp,
+                    Some(inp),
                     audio_ok,
+                    w,
+                    h,
                 )
             }
         };
@@ -299,6 +391,17 @@ impl DaemonState {
             frame_tx,
         )?);
 
+        let input_sink = match input_sink_opt.take() {
+            Some(s) => s,
+            None => SessionInputSink::Portal(
+                portal_guard
+                    .as_ref()
+                    .expect("portal_guard present")
+                    .input_handle(),
+                media.dims.clone(),
+            ),
+        };
+
         let vb = video_bcast.clone();
         let forward_task = tokio::spawn(async move {
             while let Some(pkt) = frame_rx.recv().await {
@@ -310,8 +413,8 @@ impl DaemonState {
             session_id: session_id.clone(),
             app_id: spec.entry.id,
             window_title: spec.entry.name,
-            width: w,
-            height: h,
+            width: eff_w,
+            height: eff_h,
             codec: codec.as_str().to_string(),
             fps,
             audio_enabled,
@@ -332,6 +435,7 @@ impl DaemonState {
             info,
             media,
             headless: headless_guard,
+            _portal: portal_guard,
             _audio: audio_guard,
             input: input_sink,
             lossless_enabled,
@@ -730,8 +834,9 @@ async fn handle_client(
                 },
                 STREAM_INPUT => {
                     while let Ok(Some(ev)) = read_input_event(&mut recv).await {
-                        if let Some(s) = att.lock().await.session.as_ref() {
-                            s.input.handle(ev);
+                        let sess = att.lock().await.session.clone();
+                        if let Some(s) = sess {
+                            s.input.handle(ev).await;
                         }
                     }
                 }

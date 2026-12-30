@@ -1,8 +1,9 @@
-#![allow(dead_code)]
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
 use std::collections::HashMap;
+use std::fs;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, info, warn};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
@@ -28,15 +29,17 @@ pub struct PortalSession {
 }
 
 impl PortalSession {
-    /// Opens a combined XDG Desktop Portal RemoteDesktop + ScreenCast session.
-    ///
-    /// On KDE Plasma / GNOME Wayland this pops up the native window/screen picker,
-    /// granting both a PipeWire stream FD/node for the chosen single window AND
-    /// window-relative absolute pointer + keyboard injection without root privileges.
-    pub async fn start_window_capture() -> Result<Self> {
+    /// Captures the live physical desktop monitor via XDG ScreenCast + RemoteDesktop Portal.
+    /// Persists the `restore_token` to `token_path` so KDE/GNOME only asks permission once.
+    pub async fn start_live_desktop(token_path: &Path) -> Result<Self> {
+        let saved_token = fs::read_to_string(token_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         let conn = Connection::session()
             .await
-            .context("connect to user session D-Bus (make sure DBUS_SESSION_BUS_ADDRESS is set)")?;
+            .context("connect to user session D-Bus (is KDE/GNOME session active?)")?;
 
         let unique_name = conn
             .unique_name()
@@ -67,14 +70,16 @@ impl PortalSession {
             .and_then(|v| String::try_from(v.clone()).ok())
             .ok_or_else(|| anyhow!("CreateSession response missing session_handle"))?;
         let session_handle = OwnedObjectPath::try_from(session_handle_str)?;
-        info!(session = %session_handle, "XDG RemoteDesktop session created");
 
-        // 2. SelectDevices (Keyboard=1 | Pointer=2 => 3)
+        // 2. SelectDevices (Keyboard=1 | Pointer=2 => 3, persist_mode=2 PersistUntilRevoked)
         let req_tok = next_token("devices");
         let mut dev_opts: HashMap<&str, Value<'_>> = HashMap::new();
         dev_opts.insert("handle_token", Value::from(req_tok.as_str()));
         dev_opts.insert("types", Value::from(3u32));
         dev_opts.insert("persist_mode", Value::from(2u32));
+        if let Some(tok) = saved_token.as_deref() {
+            dev_opts.insert("restore_token", Value::from(tok));
+        }
 
         let _ = call_portal_request(&conn, &unique_name, &req_tok, async {
             let _: OwnedObjectPath = rd_proxy
@@ -85,14 +90,17 @@ impl PortalSession {
         .await
         .context("RemoteDesktop.SelectDevices failed")?;
 
-        // 3. ScreenCast.SelectSources (Monitor=1 | Window=2 => 3, cursor_mode=1 Hidden)
+        // 3. ScreenCast.SelectSources (Monitor=1, cursor_mode=2 Embedded for live desktop)
         let req_tok = next_token("sources");
         let mut src_opts: HashMap<&str, Value<'_>> = HashMap::new();
         src_opts.insert("handle_token", Value::from(req_tok.as_str()));
-        src_opts.insert("types", Value::from(3u32));
+        src_opts.insert("types", Value::from(1u32));
         src_opts.insert("multiple", Value::from(false));
         src_opts.insert("cursor_mode", Value::from(1u32));
         src_opts.insert("persist_mode", Value::from(2u32));
+        if let Some(tok) = saved_token.as_deref() {
+            src_opts.insert("restore_token", Value::from(tok));
+        }
 
         let _ = call_portal_request(&conn, &unique_name, &req_tok, async {
             let _: OwnedObjectPath = sc_proxy
@@ -103,8 +111,8 @@ impl PortalSession {
         .await
         .context("ScreenCast.SelectSources failed")?;
 
-        // 4. RemoteDesktop.Start (shows native KDE/GNOME window picker)
-        info!("Waiting for user to pick a window or screen in the desktop portal dialog...");
+        // 4. Start (uses restore_token silently if previously approved; otherwise asks once on host)
+        info!(has_token = saved_token.is_some(), "Starting XDG Portal Live Desktop session");
         let req_tok = next_token("start");
         let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
         start_opts.insert("handle_token", Value::from(req_tok.as_str()));
@@ -116,9 +124,26 @@ impl PortalSession {
             Ok(())
         })
         .await
-        .context("RemoteDesktop.Start failed (cancelled or denied)")?;
+        .context("Live Desktop portal Start cancelled or timed out (approve once on host screen)")?;
 
-        // Parse streams: a(ua{sv})
+        // Persist restore_token so future connects skip the prompt
+        if let Some(tok_val) = start_resp.get("restore_token") {
+            if let Ok(tok_str) = String::try_from(tok_val.clone()) {
+                if !tok_str.is_empty() {
+                    if let Some(parent) = token_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::write(token_path, &tok_str);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(token_path, fs::Permissions::from_mode(0o600));
+                    }
+                    info!("Saved XDG Portal restore_token for future silent reconnects");
+                }
+            }
+        }
+
         let streams_val = start_resp
             .get("streams")
             .ok_or_else(|| anyhow!("Portal Start response contained no PipeWire streams"))?;
@@ -129,7 +154,7 @@ impl PortalSession {
             .next()
             .ok_or_else(|| anyhow!("Portal returned empty stream list"))?;
 
-        let (mut width, mut height) = (1280u32, 720u32);
+        let (mut width, mut height) = (1920u32, 1080u32);
         if let Some(size_val) = stream_props.get("size") {
             if let Ok((w, h)) = <(i32, i32)>::try_from(size_val.clone()) {
                 if w > 0 && h > 0 {
@@ -138,12 +163,8 @@ impl PortalSession {
                 }
             }
         }
-        info!(
-            node_id = stream_node_id,
-            width, height, "Portal stream granted"
-        );
+        info!(node_id = stream_node_id, width, height, "Live Desktop portal stream granted");
 
-        // 5. OpenPipeWireRemote -> OwnedFd
         let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
         let zfd: zbus::zvariant::OwnedFd = sc_proxy
             .call("OpenPipeWireRemote", &(&session_handle, empty_opts))
@@ -200,26 +221,36 @@ impl PortalInput {
                     )
                     .await
             }
+            InputEvent::MouseMoveRelative { dx, dy } => {
+                proxy
+                    .call(
+                        "NotifyPointerMotion",
+                        &(&self.session_handle, &empty, dx as f64, dy as f64),
+                    )
+                    .await
+            }
             InputEvent::MouseButton {
                 button,
                 pressed,
                 x_norm,
                 y_norm,
             } => {
-                let x = (x_norm as f64) * (width.max(1) as f64);
-                let y = (y_norm as f64) * (height.max(1) as f64);
-                let _ = proxy
-                    .call::<_, _, ()>(
-                        "NotifyPointerMotionAbsolute",
-                        &(&self.session_handle, &empty, self.stream_node_id, x, y),
-                    )
-                    .await;
+                if x_norm >= 0.0 && y_norm >= 0.0 {
+                    let x = (x_norm as f64) * (width.max(1) as f64);
+                    let y = (y_norm as f64) * (height.max(1) as f64);
+                    let _ = proxy
+                        .call::<_, _, ()>(
+                            "NotifyPointerMotionAbsolute",
+                            &(&self.session_handle, &empty, self.stream_node_id, x, y),
+                        )
+                        .await;
+                }
                 let btn_code: i32 = match button {
-                    1 => 0x110, // BTN_LEFT
-                    2 => 0x111, // BTN_RIGHT
-                    3 => 0x112, // BTN_MIDDLE
-                    4 => 0x113, // BTN_SIDE
-                    5 => 0x114, // BTN_EXTRA
+                    1 => 0x110,
+                    2 => 0x111,
+                    3 => 0x112,
+                    4 => 0x113,
+                    5 => 0x114,
                     _ => 0x110,
                 };
                 let state: u32 = if pressed { 1 } else { 0 };
@@ -234,14 +265,6 @@ impl PortalInput {
                 proxy
                     .call(
                         "NotifyPointerAxis",
-                        &(&self.session_handle, &empty, dx as f64, dy as f64),
-                    )
-                    .await
-            }
-            InputEvent::MouseMoveRelative { dx, dy } => {
-                proxy
-                    .call(
-                        "NotifyPointerMotion",
                         &(&self.session_handle, &empty, dx as f64, dy as f64),
                     )
                     .await
