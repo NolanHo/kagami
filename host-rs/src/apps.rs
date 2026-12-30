@@ -180,39 +180,33 @@ pub fn discover_apps(config_dir: &Path) -> Vec<AppSpec> {
         if hl2_sh.exists() && seen_ids.insert("l4d2".to_string()) {
             let scout_rt = PathBuf::from(&home)
                 .join(".local/share/Steam/steamapps/common/SteamLinuxRuntime/run-in-scout-on-soldier");
-            let mut game_args = vec![
-                hl2_sh.to_string_lossy().to_string(),
-                "-game".into(),
-                "left4dead2".into(),
-                "-steam".into(),
-                "-novid".into(),
-                "-vulkan".into(),
-                "-windowed".into(),
-                "-noborder".into(),
-                "-w".into(),
-                "{width}".into(),
-                "-h".into(),
-                "{height}".into(),
-                "+engine_no_focus_sleep".into(),
-                "0".into(),
-                "+snd_mute_losefocus".into(),
-                "0".into(),
-                "+snd_surround_speakers".into(),
-                "0".into(),
-                "+mat_vsync".into(),
-                "0".into(),
-                "+fps_max".into(),
-                "120".into(),
-                "+m_rawinput".into(),
-                "1".into(),
-            ];
-            let (command, args) = if scout_rt.exists() {
-                let mut a = vec!["--".into()];
-                a.append(&mut game_args);
-                (scout_rt.to_string_lossy().to_string(), a)
+            let launch_inner = if scout_rt.exists() {
+                format!(
+                    "exec {} -- {} -game left4dead2 -steam -novid -vulkan -windowed -noborder -w {{width}} -h {{height}} +engine_no_focus_sleep 0 +snd_mute_losefocus 0 +snd_surround_speakers 0 +mat_vsync 0 +fps_max 120 +m_rawinput 1",
+                    shell_quote_arg(&scout_rt.to_string_lossy()),
+                    shell_quote_arg(&hl2_sh.to_string_lossy()),
+                )
             } else {
-                (game_args.remove(0), game_args)
+                format!(
+                    "exec {} -game left4dead2 -steam -novid -vulkan -windowed -noborder -w {{width}} -h {{height}} +engine_no_focus_sleep 0 +snd_mute_losefocus 0 +snd_surround_speakers 0 +mat_vsync 0 +fps_max 120 +m_rawinput 1",
+                    shell_quote_arg(&hl2_sh.to_string_lossy()),
+                )
             };
+            // Ensure Steam IPC is available even if user closed Steam Big Picture or hasn't opened KDE Steam
+            let l4d2_wrapper = format!(
+                concat!(
+                    "if ! pgrep -u \"$USER\" -x steamwebhelper >/dev/null 2>&1; then ",
+                    "/usr/bin/steam -silent -nochatui -nofriendsui >/dev/null 2>&1 & ",
+                    "for _ in $(seq 1 60); do ",
+                    "pgrep -u \"$USER\" -x steamwebhelper >/dev/null 2>&1 && break; ",
+                    "sleep 0.25; ",
+                    "done; ",
+                    "sleep 2.5; ",
+                    "fi; ",
+                    "{}"
+                ),
+                launch_inner
+            );
             let mut env = HashMap::new();
             env.insert("SteamAppId".into(), "550".into());
             env.insert("SteamGameId".into(), "550".into());
@@ -222,13 +216,13 @@ pub fn discover_apps(config_dir: &Path) -> Vec<AppSpec> {
                     id: "l4d2".to_string(),
                     name: "Left 4 Dead 2".to_string(),
                     category: "FPS".to_string(),
-                    description: "原生 Linux Vulkan + 16Mbps 低延迟流（进游戏后按 ⌘G 锁定视角鼠标，⌘F 全屏，⌘I 状态条）".to_string(),
+                    description: "原生 Linux Vulkan + 16Mbps 低延迟流（自动保障 Steam 后台就绪；进游戏按 ⌘G 锁鼠，⌘F 全屏，⌘I 状态条）".to_string(),
                     default_width: 1600,
                     default_height: 900,
                 },
                 launch: AppLaunchKind::HeadlessCommand {
-                    command,
-                    args,
+                    command: "/usr/bin/bash".to_string(),
+                    args: vec!["-lc".to_string(), l4d2_wrapper],
                     working_dir: Some(l4d2_dir),
                     env,
                 },
@@ -313,6 +307,10 @@ fn ensure_sample_apps_toml(path: &Path) {
 # default_height = 1080
 "#;
     let _ = fs::write(path, sample);
+}
+
+fn shell_quote_arg(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
 
 fn expand_tilde(s: &str) -> String {
