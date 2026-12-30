@@ -9,6 +9,7 @@ public final class KagamiAudioPlayer {
     private let playerNode = AVAudioPlayerNode()
     private var converter: AudioConverterRef?
     private var pcmFormat: AVAudioFormat?
+    private var channelCount: UInt32 = 2
     private var framesPerPacket: UInt32 = 960
     private var started = false
     private let lock = NSLock()
@@ -28,7 +29,18 @@ public final class KagamiAudioPlayer {
         let sr = Double(sampleRate > 0 ? sampleRate : 48_000)
         let ch = UInt32(channels > 0 ? channels : 2)
         let fpp = UInt32(sr * Double(max(frameMs, 10)) / 1000.0)
+        self.channelCount = ch
         self.framesPerPacket = fpp
+
+        // AVAudioEngine mixer requires standard non-interleaved Float32 PCM
+        guard let fmt = AVAudioFormat(
+            standardFormatWithSampleRate: sr,
+            channels: AVAudioChannelCount(ch)
+        ) else {
+            NSLog("KagamiAudioPlayer: failed to create standard AVAudioFormat")
+            return
+        }
+        self.pcmFormat = fmt
 
         var inDesc = AudioStreamBasicDescription(
             mSampleRate: sr,
@@ -42,17 +54,7 @@ public final class KagamiAudioPlayer {
             mReserved: 0
         )
 
-        var outDesc = AudioStreamBasicDescription(
-            mSampleRate: sr,
-            mFormatID: kAudioFormatLinearPCM,
-            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
-            mBytesPerPacket: ch * 4,
-            mFramesPerPacket: 1,
-            mBytesPerFrame: ch * 4,
-            mChannelsPerFrame: ch,
-            mBitsPerChannel: 32,
-            mReserved: 0
-        )
+        var outDesc = fmt.streamDescription.pointee
 
         var conv: AudioConverterRef?
         let st = AudioConverterNew(&inDesc, &outDesc, &conv)
@@ -62,16 +64,6 @@ public final class KagamiAudioPlayer {
         }
         self.converter = conv
 
-        guard let fmt = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: sr,
-            channels: AVAudioChannelCount(ch),
-            interleaved: true
-        ) else {
-            return
-        }
-        self.pcmFormat = fmt
-
         engine.attach(playerNode)
         engine.connect(playerNode, to: engine.mainMixerNode, format: fmt)
         do {
@@ -80,6 +72,9 @@ public final class KagamiAudioPlayer {
             started = true
         } catch {
             NSLog("KagamiAudioPlayer: AVAudioEngine start failed: \(error)")
+            engine.detach(playerNode)
+            AudioConverterDispose(conv)
+            self.converter = nil
         }
     }
 
@@ -89,22 +84,25 @@ public final class KagamiAudioPlayer {
             lock.unlock()
             return
         }
-        // Keep latency tight (< 100ms): drop oldest excess if jitter builds up
+        // Keep latency tight (< 100ms): drop excess if Wi-Fi jitter bursts
         if queuedBuffers > 5 {
             lock.unlock()
             return
         }
         let fpp = framesPerPacket
+        let ch = channelCount
         lock.unlock()
 
         guard let pcmBuf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: fpp) else { return }
 
         final class DecodeCtx {
             let data: Data
+            let channels: UInt32
             var consumed = false
             var packetDesc: AudioStreamPacketDescription
-            init(data: Data, frames: UInt32) {
+            init(data: Data, channels: UInt32, frames: UInt32) {
                 self.data = data
+                self.channels = channels
                 self.packetDesc = AudioStreamPacketDescription(
                     mStartOffset: 0,
                     mVariableFramesInPacket: frames,
@@ -113,7 +111,7 @@ public final class KagamiAudioPlayer {
             }
         }
 
-        let ctx = DecodeCtx(data: opusData, frames: fpp)
+        let ctx = DecodeCtx(data: opusData, channels: ch, frames: fpp)
         let unmanaged = Unmanaged.passRetained(ctx)
         defer { unmanaged.release() }
 
@@ -129,7 +127,7 @@ public final class KagamiAudioPlayer {
             ioNumberDataPackets.pointee = 1
             c.data.withUnsafeBytes { raw in
                 ioData.pointee.mNumberBuffers = 1
-                ioData.pointee.mBuffers.mNumberChannels = 2
+                ioData.pointee.mBuffers.mNumberChannels = c.channels
                 ioData.pointee.mBuffers.mDataByteSize = UInt32(c.data.count)
                 ioData.pointee.mBuffers.mData = UnsafeMutableRawPointer(mutating: raw.baseAddress)
             }
@@ -152,6 +150,10 @@ public final class KagamiAudioPlayer {
         pcmBuf.frameLength = outPackets
 
         lock.lock()
+        guard started else {
+            lock.unlock()
+            return
+        }
         queuedBuffers += 1
         lock.unlock()
 

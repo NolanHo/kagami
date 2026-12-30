@@ -398,7 +398,7 @@ func runHeadlessSmoke(cli: CliArgs, duration: Double) -> Never {
         allowInsecure: cli.fingerprint == nil,
         clientName: "kagami-macos-smoke"
     )
-    let session = KagamiSession(enableAudioPlayback: false)
+    let session = KagamiSession(enableAudioPlayback: true)
     var decodedFrames = 0
     var launched = false
     let lock = NSLock()
