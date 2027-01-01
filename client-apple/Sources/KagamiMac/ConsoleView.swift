@@ -66,7 +66,7 @@ struct ConsoleView: View {
   }
 
   private var currentSectionTitle: String {
-    if selectedCategory == "All" { return "工作台" }
+    if selectedCategory == "All" { return "云 App" }
     return KagamiTheme.categoryLabel(selectedCategory)
   }
 
@@ -122,6 +122,13 @@ struct ConsoleView: View {
       if streaming {
         openWindow(id: "game-player")
       } else if !session.isReconnecting {
+        // If the window was in native macOS Full-Screen Space when the remote Cloud App quit,
+        // closing the NSWindow cleanly exits Full-Screen and returns smoothly to the Console.
+        if let win = KagamiMetalNSView.activeViewForDiag?.window,
+          win.styleMask.contains(.fullScreen)
+        {
+          win.close()
+        }
         dismissWindow(id: "game-player")
       }
     }
@@ -501,7 +508,7 @@ struct ConsoleView: View {
 
   private var streamSettingsPopover: some View {
     VStack(alignment: .leading, spacing: 14) {
-      Text("串流与桌面偏好")
+      Text("云 App 与桌面偏好")
         .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(KagamiTheme.inkPrimary)
 

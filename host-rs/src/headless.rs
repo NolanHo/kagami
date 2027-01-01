@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{debug, info, warn};
@@ -72,7 +72,7 @@ impl HeadlessInputHandle {
 }
 
 pub struct HeadlessRunner {
-    child: Child,
+    child: Mutex<Child>,
     temp_dir: PathBuf,
     xdg_runtime: String,
     wayland_display: String,
@@ -84,6 +84,15 @@ pub struct HeadlessRunner {
 }
 
 impl HeadlessRunner {
+    /// Returns `true` once the headless `labwc` compositor process has exited
+    /// (for non-desktop apps spawned with `labwc -S`, this fires as soon as the app quits).
+    pub fn has_exited(&self) -> bool {
+        matches!(
+            self.child.lock().ok().and_then(|mut c| c.try_wait().ok()),
+            Some(Some(_))
+        )
+    }
+
     /// Forces the headless capture thread to immediately re-emit the latest frame
     /// (ensures instant IDR keyframe on client attach / resume even on a static screen).
     pub fn trigger_refresh(&self) {
@@ -280,11 +289,15 @@ fi
         let log_err = log_file.try_clone()?;
 
         let mut labwc_cmd = Command::new("labwc");
+        // For projected apps/games, use `-S` (--session) so labwc exits automatically the instant
+        // the user quits the app from inside its UI, letting the client close the window natively!
+        // For persistent headless desktops, keep `-s` (--startup) so closing Dolphin keeps desktop alive.
+        let session_flag = if spec.is_desktop { "-s" } else { "-S" };
         labwc_cmd
             .args([
                 "-C",
                 &temp_dir.to_string_lossy(),
-                "-s",
+                session_flag,
                 &startup_sh.to_string_lossy(),
             ])
             .env("XDG_RUNTIME_DIR", &xdg_runtime)
@@ -392,7 +405,7 @@ fi
             })?;
 
         Ok(Self {
-            child,
+            child: Mutex::new(child),
             temp_dir,
             xdg_runtime,
             wayland_display,
@@ -416,21 +429,23 @@ impl Drop for HeadlessRunner {
                 std::mem::size_of::<u64>(),
             );
         }
-        let pid = self.child.id() as i32;
-        if pid > 0 {
-            unsafe {
-                libc::kill(-pid, libc::SIGTERM);
-            }
-            for _ in 0..20 {
-                if let Ok(Some(_)) = self.child.try_wait() {
-                    break;
+        if let Ok(mut child) = self.child.lock() {
+            let pid = child.id() as i32;
+            if pid > 0 {
+                unsafe {
+                    libc::kill(-pid, libc::SIGTERM);
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                for _ in 0..20 {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+                let _ = child.wait();
             }
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-            let _ = self.child.wait();
         }
         let _ = fs::remove_dir_all(&self.temp_dir);
         debug!("Cleaned up headless labwc session");

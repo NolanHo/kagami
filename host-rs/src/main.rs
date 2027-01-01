@@ -1,12 +1,12 @@
 // Copyright 2026 NolanHo
 // SPDX-License-Identifier: Apache-2.0
 
-//! Kagami v0.3 headless streaming daemon (`kagami-host`).
+//! Kagami v0.3 headless Cloud App projection daemon (`kagami-host`).
 //!
-//! Orchestrates IETF QUIC v1 sessions, headless Wayland compositing, GStreamer
-//! VA-API encoding, 64×64 dirty-tile hybrid refinement, mini-GCC adaptive rate
-//! control, optional RFC 9221 QUIC Datagram + RS-FEC transport, and isolated
-//! PipeWire Opus audio.
+//! Projects remote Linux apps, games, and desktops onto local clients with
+//! IETF QUIC v1, headless Wayland compositing, GStreamer VA-API encoding,
+//! 64×64 dirty-tile hybrid refinement, mini-GCC adaptive rate control,
+//! optional RFC 9221 QUIC Datagram + RS-FEC transport, and isolated PipeWire Opus audio.
 
 mod algo;
 mod apps;
@@ -58,7 +58,7 @@ enum CodecArg {
 #[command(
     name = "kagami-host",
     version,
-    about = "Kagami headless streaming daemon (on-demand game launcher + Wayland headless + VA-API + Opus + QUIC)"
+    about = "Kagami Cloud App projection daemon (on-demand Linux/Wayland Cloud Apps + VA-API + Opus + QUIC)"
 )]
 struct Args {
     /// UDP bind address for QUIC server
@@ -168,6 +168,12 @@ struct RunningSession {
 }
 
 impl RunningSession {
+    fn has_headless_exited(&self) -> bool {
+        self.headless
+            .as_ref()
+            .is_some_and(HeadlessRunner::has_exited)
+    }
+
     fn request_keyframe_and_refresh(&self) {
         self.media.request_keyframe();
         if let Some(h) = &self.headless {
@@ -192,6 +198,7 @@ struct DaemonState {
     headless_capable: bool,
     session_seq: AtomicU64,
     active: AsyncMutex<Option<Arc<RunningSession>>>,
+    session_events: broadcast::Sender<(String, String)>,
 }
 
 impl DaemonState {
@@ -205,7 +212,7 @@ impl DaemonState {
     }
 
     async fn launch_or_attach(
-        &self,
+        self: &Arc<Self>,
         app_id: &str,
         width: u16,
         height: u16,
@@ -541,6 +548,50 @@ impl DaemonState {
         });
 
         *guard = Some(running.clone());
+        drop(guard);
+
+        // Watch projected Cloud Apps so exiting from inside the app (e.g. "Quit Game")
+        // immediately tears down the GPU/audio pipeline and closes the native client window!
+        if running.headless.is_some() && running.info.app_id != "desktop" {
+            let daemon_watch = Arc::clone(self);
+            let watched = Arc::clone(&running);
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(250));
+                loop {
+                    tick.tick().await;
+                    if watched.has_headless_exited() {
+                        let mut active_guard = daemon_watch.active.lock().await;
+                        let is_still_active = active_guard
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &watched));
+                        if is_still_active {
+                            let sid = watched.info.session_id.clone();
+                            let app = watched.info.app_id.clone();
+                            info!(
+                                session_id = %sid,
+                                %app,
+                                "Projected Cloud App exited natively -> closing session and notifying client"
+                            );
+                            let _ = daemon_watch
+                                .session_events
+                                .send((sid, "app_exited".to_string()));
+                            *active_guard = None;
+                        }
+                        break;
+                    }
+                    let still_tracked = daemon_watch
+                        .active
+                        .lock()
+                        .await
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &watched));
+                    if !still_tracked {
+                        break;
+                    }
+                }
+            });
+        }
+
         Ok(running)
     }
 
@@ -580,6 +631,7 @@ async fn main() -> Result<()> {
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "kagami-host".to_string());
 
+    let (session_events, _) = broadcast::channel::<(String, String)>(16);
     let daemon = Arc::new(DaemonState {
         config_dir,
         host_name,
@@ -589,6 +641,7 @@ async fn main() -> Result<()> {
         headless_capable,
         session_seq: AtomicU64::new(0),
         active: AsyncMutex::new(None),
+        session_events,
     });
 
     // Configure QUIC server (IETF QUIC v1, ALPN = "kagami/1")
@@ -908,6 +961,37 @@ async fn handle_client(
                         }
                     });
 
+                    // Notify this client immediately when its attached Cloud App exits natively
+                    // so the macOS player window closes automatically without showing an error!
+                    let exit_send = send_shared.clone();
+                    let exit_att = att.clone();
+                    let exit_conn = c.clone();
+                    let mut ev_rx = d.session_events.subscribe();
+                    let exit_task = tokio::spawn(async move {
+                        while let Ok((ended_sid, reason)) = ev_rx.recv().await {
+                            if exit_conn.close_reason().is_some() {
+                                break;
+                            }
+                            let matches_attached = exit_att
+                                .lock()
+                                .await
+                                .session
+                                .as_ref()
+                                .is_some_and(|s| s.info.session_id == ended_sid);
+                            if matches_attached {
+                                {
+                                    let mut s = exit_send.lock().await;
+                                    let _ = write_control_msg(
+                                        &mut s,
+                                        &ControlMessage::SessionStopped { reason },
+                                    )
+                                    .await;
+                                }
+                                exit_att.lock().await.detach();
+                            }
+                        }
+                    });
+
                     while let Ok(Some(msg)) = read_control_msg(&mut recv).await {
                         match msg {
                             ControlMessage::Hello { client_name, .. } => {
@@ -1123,6 +1207,7 @@ async fn handle_client(
                         }
                     }
                     clip_task.abort();
+                    exit_task.abort();
                 }
                 STREAM_INPUT => {
                     while let Ok(Some(ev)) = read_input_event(&mut recv).await {

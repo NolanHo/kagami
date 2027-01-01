@@ -126,7 +126,7 @@ struct KagamiMacApp: App {
     .defaultSize(width: 1280, height: 748)
     .windowResizability(.contentMinSize)
     .commands {
-      CommandMenu("Stream") {
+      CommandMenu("云 App") {
         Button(session.showHud ? "取消常驻控制栏" : "常驻控制栏") {
           session.showHud.toggle()
         }

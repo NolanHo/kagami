@@ -3,7 +3,7 @@ name = "kagami-host"
 version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Kagami headless window-level low-latency streaming daemon (Linux Wayland + VA-API + Opus + QUIC)"
+description = "Kagami headless Cloud App projection daemon (Linux Wayland + VA-API + Opus + QUIC)"
 
 [dependencies]
 anyhow = "1"

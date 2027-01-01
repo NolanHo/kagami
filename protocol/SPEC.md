@@ -1,8 +1,8 @@
 # Kagami Wire Protocol Specification (`kagami/1`, v0.3)
 
-`kagami/1` is a language-agnostic, low-latency, window-centric streaming protocol built on **IETF QUIC v1 (RFC 9000)** with **TLS 1.3** and optional **QUIC Datagrams (RFC 9221)**.
+`kagami/1` is a language-agnostic, ultra-low-latency **Cloud App projection protocol** built on **IETF QUIC v1 (RFC 9000)** with **TLS 1.3** and optional **QUIC Datagrams (RFC 9221)**.
 
-It is strictly decoupled from any host or client implementation so that Linux/Windows hosts and macOS/iOS/iPadOS/Android/Web clients can interoperate cleanly.
+It is strictly decoupled from any host or client implementation so that Linux/Windows hosts can project remote desktop and game apps natively onto macOS/iOS/iPadOS/Android/Web clients.
 
 ---
 
