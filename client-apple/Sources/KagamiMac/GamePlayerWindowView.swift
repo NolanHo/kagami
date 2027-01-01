@@ -95,8 +95,21 @@ struct GamePlayerWindowView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
 
-      // Top-center Apple-style auto-hide floating control dock
-      if !session.fpsPointerLock {
+      // Top-center floating control dock when cursor is free;
+      // when FPS pointer lock (G) is active, keep HUD status (I) completely independent as a
+      // non-interactive click-through telemetry bar in the top-right corner!
+      if session.fpsPointerLock {
+        if session.showHud {
+          HStack {
+            Spacer()
+            CompactTelemetryHudView(session: session)
+          }
+          .padding(.top, 12)
+          .padding(.trailing, 14)
+          .allowsHitTesting(false)
+          .transition(.opacity)
+        }
+      } else {
         VStack(spacing: 0) {
           if isDockExpanded {
             HudOverlayView(

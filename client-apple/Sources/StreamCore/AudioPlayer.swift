@@ -25,11 +25,41 @@ public final class KagamiAudioPlayer {
   private var framesPerPacket: UInt32 = 960
   private var started = false
   private var loggedFirstNonSilent = false
+  private var configObserver: NSObjectProtocol?
 
-  public init() {}
+  public init() {
+    configObserver = NotificationCenter.default.addObserver(
+      forName: .AVAudioEngineConfigurationChange,
+      object: engine,
+      queue: nil
+    ) { [weak self] _ in
+      self?.handleAudioDeviceChange()
+    }
+  }
 
   deinit {
+    if let obs = configObserver {
+      NotificationCenter.default.removeObserver(obs)
+    }
     stop()
+  }
+
+  private func handleAudioDeviceChange() {
+    audioQueue.async { [weak self] in
+      guard let self, self.started, let fmt = self.pcmFormat else { return }
+      KagamiDiagLog.write("AudioEngine config changed (output device switch) -> restarting")
+      self.playerNode.stop()
+      self.engine.stop()
+      self.engine.disconnectNodeInput(self.engine.mainMixerNode)
+      self.engine.connect(self.playerNode, to: self.engine.mainMixerNode, format: fmt)
+      self.engine.mainMixerNode.outputVolume = 1.0
+      do {
+        try self.engine.start()
+        self.playerNode.play()
+      } catch {
+        KagamiDiagLog.write("AudioEngine restart failed: \(error.localizedDescription)")
+      }
+    }
   }
 
   public func configure(sampleRate: UInt32, channels: UInt8, frameMs: UInt16) {
@@ -89,7 +119,9 @@ public final class KagamiAudioPlayer {
       try engine.start()
       playerNode.play()
       started = true
+      KagamiDiagLog.write("AudioConfigured \(Int(sr))Hz \(ch)ch \(frameMs)ms")
     } catch {
+      KagamiDiagLog.write("AudioEngine start failed: \(error.localizedDescription)")
       NSLog("KagamiAudioPlayer: AVAudioEngine start failed: \(error)")
       engine.detach(playerNode)
       AudioConverterDispose(conv)
@@ -106,6 +138,16 @@ public final class KagamiAudioPlayer {
 
   private func enqueueOnQueue(_ opusData: Data) {
     guard started, let conv = converter, let fmt = pcmFormat else { return }
+    if !engine.isRunning {
+      do {
+        try engine.start()
+        playerNode.play()
+      } catch {
+        return
+      }
+    } else if !playerNode.isPlaying {
+      playerNode.play()
+    }
 
     countLock.lock()
     let pending = queuedBuffers
@@ -191,6 +233,9 @@ public final class KagamiAudioPlayer {
       }
       if peak > 0.001 {
         loggedFirstNonSilent = true
+        KagamiDiagLog.write(
+          String(format: "AudioLivePCM frames=%u peak=%.3f", outPackets, peak)
+        )
         NSLog("KagamiAudioPlayer: live PCM active (frames=%u, peak=%.3f)", outPackets, peak)
       }
     }

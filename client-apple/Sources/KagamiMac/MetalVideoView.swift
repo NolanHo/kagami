@@ -648,6 +648,27 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
         return
       }
 
+      // When FPS pointer lock is active, always let Cmd+I / Cmd+G work directly regardless of
+      // desktop vs game mode so players can toggle the telemetry HUD independently of pointer lock!
+      if fpsPointerLock {
+        switch ch {
+        case "i":
+          onToggleHud?()
+          return
+        case "g":
+          onTogglePointerLock?()
+          return
+        case "l":
+          onToggleLossless?()
+          return
+        case "f":
+          onToggleFullScreen?()
+          return
+        default:
+          break
+        }
+      }
+
       // In desktop modes, map common macOS Cmd+<key> editing/browser shortcuts directly to Linux
       // Ctrl+<key> (preserving Shift for Cmd+Shift+Z Redo / Cmd+Shift+T Reopen Tab), matching
       // Microsoft Windows App (RDP) ergonomics without colliding with Cmd+F in-app Find.

@@ -184,3 +184,75 @@ struct HudOverlayView: View {
       .frame(width: 1, height: 13)
   }
 }
+
+/// Compact non-interactive telemetry overlay shown during FPS pointer lock (`⌘G`)
+/// when the user enables the status HUD (`⌘I` / `⌃⌘I`). Never intercepts mouse or keyboard input.
+struct CompactTelemetryHudView: View {
+  @ObservedObject var session: KagamiSession
+
+  private var rttColor: Color {
+    let rtt = session.telemetry.rttMs
+    if rtt <= 0 { return KagamiTheme.overlayTextSecondary }
+    if rtt < 15 { return KagamiTheme.overlayLive }
+    if rtt < 45 { return KagamiTheme.overlayWarn }
+    return Color(red: 0.95, green: 0.42, blue: 0.36)
+  }
+
+  var body: some View {
+    HStack(spacing: 8) {
+      HStack(spacing: 5) {
+        Circle()
+          .fill(session.isConnected ? rttColor : KagamiTheme.overlayWarn)
+          .frame(width: 6, height: 6)
+        Text(session.telemetry.activeMode)
+          .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+          .foregroundStyle(KagamiTheme.overlayTextPrimary)
+      }
+
+      sep
+      metric(String(format: "%.0f fps", session.telemetry.fps))
+      sep
+      metric(String(format: "%.1f ms", session.telemetry.rttMs))
+      sep
+      metric(String(format: "%.1f Mbps", session.telemetry.bitrateMbps))
+
+      if session.telemetry.gccTargetKbps > 0 {
+        sep
+        metric(String(format: "GCC %.1fM", Double(session.telemetry.gccTargetKbps) / 1000.0))
+      }
+
+      sep
+      metric(String(format: "Dec %.1fms", session.telemetry.clientDecodeMs))
+
+      if session.fpsPointerLock {
+        sep
+        Text("锁鼠")
+          .font(.system(size: 10, weight: .semibold))
+          .foregroundStyle(KagamiTheme.overlayWarn)
+      }
+    }
+    .padding(.horizontal, 11)
+    .padding(.vertical, 5)
+    .background(
+      KagamiTheme.overlaySurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .strokeBorder(KagamiTheme.overlayBorder, lineWidth: 1)
+    )
+    .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
+    .preferredColorScheme(.dark)
+  }
+
+  private func metric(_ text: String) -> some View {
+    Text(text)
+      .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+      .foregroundStyle(KagamiTheme.overlayTextPrimary)
+  }
+
+  private var sep: some View {
+    Rectangle()
+      .fill(Color.white.opacity(0.14))
+      .frame(width: 1, height: 10)
+  }
+}

@@ -37,6 +37,8 @@ impl AudioSession {
                 "load-module",
                 "module-null-sink",
                 &format!("sink_name={sink_name}"),
+                "channels=2",
+                "channel_map=front-left,front-right",
                 "sink_properties=device.description=KagamiStreamAudio",
             ])
             .output()

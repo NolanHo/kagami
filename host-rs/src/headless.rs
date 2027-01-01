@@ -279,7 +279,8 @@ fi
         let log_file = File::create(temp_dir.join("labwc.log"))?;
         let log_err = log_file.try_clone()?;
 
-        let child = Command::new("labwc")
+        let mut labwc_cmd = Command::new("labwc");
+        labwc_cmd
             .args([
                 "-C",
                 &temp_dir.to_string_lossy(),
@@ -296,7 +297,13 @@ fi
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err))
-            .process_group(0)
+            .process_group(0);
+        // Propagate isolated virtual audio sink to labwc itself so any app launched via
+        // desktop menus or app launchers (fuzzel/ardia/kitty/steam) routes audio into Kagami!
+        if let Some(sink) = &spec.pulse_sink {
+            labwc_cmd.env("PULSE_SINK", sink);
+        }
+        let child = labwc_cmd
             .spawn()
             .context("spawn headless labwc compositor (is `labwc` installed?)")?;
 
