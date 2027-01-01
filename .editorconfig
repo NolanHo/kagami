@@ -17,6 +17,11 @@ indent_style = space
 indent_size = 2
 max_line_length = 100
 
-[*.{yml,yaml,toml,json,md}]
+[*.cs]
+indent_style = space
+indent_size = 4
+max_line_length = 120
+
+[*.{xaml,csproj,props,yml,yaml,toml,json,md}]
 indent_style = space
 indent_size = 2

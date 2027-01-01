@@ -43,3 +43,19 @@ jobs:
         run: swift build -c release
       - name: Unit tests
         run: swift test
+
+  client-win:
+    name: Windows Client (.NET 8 WPF build + test)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: client-win
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Restore & build release
+        run: dotnet build KagamiWin.sln -c Release
+      - name: Unit tests
+        run: dotnet test KagamiWin.sln -c Release --no-build --verbosity normal

@@ -33,11 +33,13 @@ struct HudOverlayView: View {
             session.telemetry.activeMode
           )
         )
-        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+        .font(.system(size: 11, weight: .medium))
+        .monospacedDigit()
         .foregroundStyle(KagamiTheme.overlayTextPrimary)
         if session.telemetry.bitrateMbps > 0.1 {
           Text(String(format: "%.1fM", session.telemetry.bitrateMbps))
-            .font(.system(size: 10, design: .monospaced))
+            .font(.system(size: 10.5))
+            .monospacedDigit()
             .foregroundStyle(KagamiTheme.overlayTextMuted)
         }
       }
@@ -278,7 +280,8 @@ struct CompactTelemetryHudView: View {
 
   private func metric(_ text: String) -> some View {
     Text(text)
-      .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+      .font(.system(size: 11, weight: .medium))
+      .monospacedDigit()
       .foregroundStyle(KagamiTheme.overlayTextPrimary)
   }
 

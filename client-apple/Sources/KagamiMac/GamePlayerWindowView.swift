@@ -50,7 +50,8 @@ struct GamePlayerWindowView: View {
           Text(
             "已收 \(dbg.videoReceived) 帧 · 已解码 \(dbg.decodedOk) 帧 · 失败 \(dbg.decodeFailed) · \(session.telemetry.resolution)"
           )
-          .font(.system(size: 11, design: .monospaced))
+          .font(.system(size: 11.5))
+          .monospacedDigit()
           .foregroundStyle(KagamiTheme.overlayTextSecondary)
 
           HStack(spacing: 10) {

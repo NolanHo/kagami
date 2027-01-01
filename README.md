@@ -8,7 +8,7 @@
   <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-> A **headless, window-level, ultra-low-latency Cloud App projection engine（原生云 App 引擎）** that projects Linux desktop apps, visual novels, strategy games, and 3D FPS titles directly onto your Mac as native windows — combining **Embedded `wlroots-0.20` Zero-Copy DMA-BUF**, **ST-444 Selective 4:4:4 Chroma Fusion + 32-Region VA-API Hardware ROI**, **AV1 Screen Content Coding & HEVC**, **0 ms Local 120 Hz Hardware Cursor**, **Cross-Host `CVDisplayLink` VSync PLL**, and **Gilbert-Elliott Burst-Loss Adaptive Reed-Solomon `GF(2^8)` FEC** over **IETF QUIC v1**.
+> A **headless, window-level, ultra-low-latency Cloud App projection engine（原生云 App 引擎）** that projects Linux desktop apps, visual novels, strategy games, and 3D FPS titles directly onto your **Mac (SwiftPM/Metal)** and **Windows 11 (.NET 8 WPF/D3D11VA)** as native windows — combining **Embedded `wlroots-0.20` Zero-Copy DMA-BUF**, **ST-444 Selective 4:4:4 Chroma Fusion + 32-Region VA-API Hardware ROI**, **AV1 Screen Content Coding & HEVC**, **0 ms Local Hardware Cursor**, **Cross-Host `CVDisplayLink` VSync PLL**, and **Gilbert-Elliott Burst-Loss Adaptive Reed-Solomon `GF(2^8)` FEC** over **IETF QUIC v1**.
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![Technical Report (EN PDF)](https://img.shields.io/badge/Report_EN-PDF-C84B31.svg)](docs/Kagami_Technical_Report_EN.pdf) [![技术报告 (中文 PDF)](https://img.shields.io/badge/中文报告-PDF-1F6F54.svg)](docs/Kagami_Technical_Report_ZH.pdf) [![Markdown Docs](https://img.shields.io/badge/Docs-EN_%7C_中文-374151.svg)](docs/TECHNICAL_REPORT.md)
 
@@ -60,7 +60,7 @@ Existing remote tools optimize for the wrong extremes:
 ```text
 kagami/
 ├── .editorconfig                  # Google Rust (4sp/100col) & Swift (2sp/100col) rules
-├── .github/workflows/ci.yml       # Automated Rust & Swift lint, format, build, and unit tests
+├── .github/workflows/ci.yml       # Automated Rust, Swift & .NET 8 Windows CI (lint, build & tests)
 ├── CONTRIBUTING.md                # Google style guide & Metal GPU visual testing workflow
 ├── docs/
 │   ├── TECHNICAL_REPORT.md             # Full English technical report (architecture, proofs & benchmarks)
@@ -107,6 +107,12 @@ kagami/
     ├── Sources/KagamiMac/              # Adaptive Clear Glass Console, Metal 4:4:4, Rootless WM
     ├── Tests/StreamCoreTests/          # Swift Testing unit suite (AV1 av1C, ST-444, Cursor, RS-FEC)
     └── scripts/bundle-mac-app.sh       # Builds & installs /Applications/Kagami.app with C1 .icns icon
+└── client-win/                    # Native Windows 11 .NET 8 WPF Cloud App client
+    ├── KagamiWin.sln                   # Solution: KagamiCore + KagamiWin + KagamiCore.Tests
+    ├── src/KagamiCore/                 # Native System.Net.Quic (MsQuic) + FFmpeg D3D11VA/libdav1d + ST-444 + Opus
+    ├── src/KagamiWin/                  # Adaptive Clear Glass Console, Win11 DWM, Raw Input FPS Lock, --smoke E2E
+    ├── tests/KagamiCore.Tests/         # xUnit wire protocol, KeycodeMap & ST-444 scroll/fusion unit suite
+    └── scripts/install-win.ps1         # Publishes %LOCALAPPDATA%\Kagami\KagamiWin.exe + Desktop shortcut
 ```
 
 ---
@@ -150,6 +156,26 @@ Shortcuts inside a Cloud App window:
 - **`⌘C / ⌘V / ⌘F / ⌘S / ⌘W / ⌘T`** — Seamless macOS → Linux `Ctrl+...` mapping + bidirectional clipboard sync in desktop sessions
 - **`⌥⌘R` / `⇧⌘R`** — Refresh keyframe / Reconnect host
 - **`⇧⌘D`** — Stop remote Cloud App cleanly
+
+### 3. Build, Test & Install Native Windows 11 Cloud App Client (`client-win` on Windows 11)
+
+Requirements: Windows 11 (built-in `msquic.dll`), .NET 8 Desktop SDK, and FFmpeg 7.x shared DLLs (`winget install Gyan.FFmpeg.Shared --version 7.1.1`).
+
+```powershell
+cd client-win
+dotnet test KagamiWin.sln -c Release
+.\scripts\install-win.ps1
+# Optional zero-human live E2E smoke test against a Linux host:
+& "$env:LOCALAPPDATA\Kagami\KagamiWin.exe" --smoke --host 192.168.5.11 --app test --codec hevc
+& "$env:LOCALAPPDATA\Kagami\KagamiWin.exe" --smoke --host 192.168.5.11 --app test --codec av1
+```
+
+Shortcuts inside a Windows Cloud App window:
+- **Top-center hover** — Reveal Smoked Midnight-Indigo Floating Control Dock
+- **`F11` / `Ctrl+Alt+F`** — Toggle borderless native Full-Screen
+- **`Ctrl+Alt+I`** — Toggle click-through Telemetry HUD (FPS, RTT, D3D11VA/libdav1d decode ms, ST-444 tiles)
+- **`Ctrl+Alt+G`** — Toggle Win32 Raw Mouse (`WM_INPUT`) FPS Relative Pointer Lock
+- **`Ctrl+Alt+L`** — Toggle Scroll-Aware ST-444 4:4:4 Chroma Refinement
 
 ---
 

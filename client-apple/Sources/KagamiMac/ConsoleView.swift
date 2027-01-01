@@ -152,12 +152,13 @@ struct ConsoleView: View {
         HStack(spacing: 9) {
           KagamiGlassMark(size: 24)
           Text("Kagami")
-            .font(.system(size: 15.5, weight: .semibold))
-            .tracking(-0.2)
+            .font(.system(size: 16, weight: .semibold))
+            .tracking(-0.3)
             .foregroundStyle(KagamiTheme.inkPrimary)
           Spacer()
           Text("1.0")
-            .font(.system(size: 10, weight: .medium, design: .monospaced))
+            .font(.system(size: 10, weight: .medium))
+            .monospacedDigit()
             .foregroundStyle(KagamiTheme.inkMuted)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
@@ -335,7 +336,7 @@ struct ConsoleView: View {
         Spacer()
 
         Text("\(count)")
-          .font(.system(size: 11, design: .monospaced))
+          .font(.system(size: 11, weight: .medium))
           .monospacedDigit()
           .foregroundStyle(KagamiTheme.inkMuted)
       }
@@ -367,7 +368,7 @@ struct ConsoleView: View {
         Spacer()
         if session.isConnected && session.telemetry.rttMs > 0 {
           Text(String(format: "%.1f ms", session.telemetry.rttMs))
-            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+            .font(.system(size: 11, weight: .medium))
             .monospacedDigit()
             .foregroundStyle(rttAccent)
         }
@@ -384,7 +385,11 @@ struct ConsoleView: View {
             Image(systemName: copiedFp ? "checkmark" : "lock")
               .font(.system(size: 9))
             Text(copiedFp ? "已复制 TLS 指纹" : "QUIC · \(session.peerFingerprint.prefix(14))…")
-              .font(.system(size: 10, design: .monospaced))
+              .font(
+                copiedFp
+                  ? .system(size: 10.5, weight: .medium)
+                  : .system(size: 10, design: .monospaced)
+              )
               .lineLimit(1)
           }
           .foregroundStyle(copiedFp ? KagamiTheme.live : KagamiTheme.inkMuted)
@@ -446,12 +451,14 @@ struct ConsoleView: View {
     HStack(spacing: 12) {
       HStack(alignment: .firstTextBaseline, spacing: 8) {
         Text(currentSectionTitle)
-          .font(.system(size: 17, weight: .semibold))
+          .font(.system(size: 19, weight: .semibold))
+          .tracking(-0.3)
           .foregroundStyle(KagamiTheme.inkPrimary)
 
         if session.isConnected {
           Text("\(filteredApps.count) 项")
-            .font(.system(size: 12, design: .monospaced))
+            .font(.system(size: 12, weight: .regular))
+            .monospacedDigit()
             .foregroundStyle(KagamiTheme.inkMuted)
         }
       }
@@ -466,7 +473,8 @@ struct ConsoleView: View {
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(KagamiTheme.inkSecondary)
           Text(streamSummaryLabel)
-            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+            .font(.system(size: 12, weight: .medium))
+            .monospacedDigit()
             .foregroundStyle(KagamiTheme.inkPrimary)
         }
         .padding(.horizontal, 10)
@@ -613,7 +621,7 @@ struct ConsoleView: View {
           .font(.system(size: 11, weight: .medium))
           .foregroundStyle(KagamiTheme.inkSecondary)
         Text("⌃⌘F 全屏 · ⌘0 铺满 · ⌃⌘I 常驻栏 · ⌃⌘G 锁鼠")
-          .font(.system(size: 10.5, design: .monospaced))
+          .font(.system(size: 11))
           .foregroundStyle(KagamiTheme.inkMuted)
       }
     }
@@ -628,12 +636,13 @@ struct ConsoleView: View {
     VStack(alignment: .leading, spacing: 10) {
       HStack {
         Text("远程桌面")
-          .font(.system(size: 12, weight: .semibold))
+          .font(.system(size: 12.5, weight: .semibold))
           .foregroundStyle(KagamiTheme.inkSecondary)
         Spacer()
         if session.telemetry.rttMs > 0 {
           Text(String(format: "局域网直连 · %.1f ms", session.telemetry.rttMs))
-            .font(.system(size: 11, design: .monospaced))
+            .font(.system(size: 11.5))
+            .monospacedDigit()
             .foregroundStyle(KagamiTheme.inkMuted)
         }
       }
@@ -710,10 +719,11 @@ struct ConsoleView: View {
         HStack(spacing: 6) {
           Text(
             isLivePhysical
-              ? "KDE Plasma · 60fps"
+              ? "KDE Plasma · 60 fps"
               : "\(app.defaultWidth)×\(app.defaultHeight) · 自适应"
           )
-          .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+          .font(.system(size: 11, weight: .medium))
+          .monospacedDigit()
           .foregroundStyle(thumb == nil ? KagamiTheme.inkSecondary : .white)
         }
         .padding(.horizontal, 8)
@@ -925,7 +935,7 @@ struct ConsoleView: View {
       Spacer(minLength: 12)
 
       Text("\(app.defaultWidth)×\(app.defaultHeight)")
-        .font(.system(size: 11.5, design: .monospaced))
+        .font(.system(size: 11.5, weight: .regular))
         .monospacedDigit()
         .foregroundStyle(KagamiTheme.inkMuted)
 
@@ -1020,9 +1030,10 @@ struct ConsoleView: View {
             .lineLimit(1)
         }
         Text(
-          "\(running.width)×\(running.height) · \(running.fps)fps · \(running.encoderName) · 音频\(running.audioEnabled ? "开" : "关")"
+          "\(running.width)×\(running.height) · \(running.fps) fps · \(running.encoderName) · 音频\(running.audioEnabled ? "开" : "关")"
         )
-        .font(.system(size: 11, design: .monospaced))
+        .font(.system(size: 11.5))
+        .monospacedDigit()
         .foregroundStyle(KagamiTheme.inkSecondary)
       }
 
@@ -1089,7 +1100,7 @@ struct ConsoleView: View {
       ProgressView()
         .controlSize(.small)
       Text(session.statusText)
-        .font(.system(size: 12.5, design: .monospaced))
+        .font(.system(size: 12.5))
         .foregroundStyle(KagamiTheme.inkSecondary)
       HStack(spacing: 10) {
         if let current = hostStore.selectedHost {
@@ -1127,13 +1138,13 @@ struct ConsoleView: View {
 
   private var bottomFootnoteBar: some View {
     HStack {
-      Text("鼠标移至画面顶部居中可滑出控制坞 · ⌃⌘F 全屏 · ⌘0 铺满 · ⌘C/⌘V 双向剪贴板")
-        .font(.system(size: 10.5, design: .monospaced))
+      Text("移至画面顶部居中呼出控制坞 · ⌃⌘F 全屏 · ⌘0 铺满 · ⌘C/⌘V 双向剪贴板")
+        .font(.system(size: 11))
         .foregroundStyle(KagamiTheme.inkMuted)
       Spacer()
       if session.isConnected && session.headlessCapable {
-        Text("Headless Wayland · 64×64 混合无损")
-          .font(.system(size: 10.5))
+        Text("Headless Wayland · ST-444 4:4:4")
+          .font(.system(size: 11))
           .foregroundStyle(KagamiTheme.inkMuted)
       }
     }

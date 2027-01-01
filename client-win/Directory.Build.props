@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <!-- Required on .NET 8 to use Microsoft's native System.Net.Quic (msquic.dll) APIs -->
+    <EnablePreviewFeatures>true</EnablePreviewFeatures>
+  </PropertyGroup>
+</Project>
