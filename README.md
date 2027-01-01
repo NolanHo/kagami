@@ -2,7 +2,16 @@
 
 > A **headless, window-level, ultra-low-latency Cloud App projection engine（原生云 App 引擎）** that projects Linux desktop apps, visual novels, strategy games, and 3D FPS titles directly onto your Mac as native windows — combining **Embedded `wlroots-0.20` Zero-Copy DMA-BUF**, **ST-444 Selective 4:4:4 Chroma Fusion + 32-Region VA-API Hardware ROI**, **AV1 Screen Content Coding & HEVC**, **0 ms Local 120 Hz Hardware Cursor**, **Cross-Host `CVDisplayLink` VSync PLL**, and **Gilbert-Elliott Burst-Loss Adaptive Reed-Solomon `GF(2^8)` FEC** over **IETF QUIC v1**.
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![Technical Report](https://img.shields.io/badge/Docs-Technical_Report-C84B31.svg)](docs/TECHNICAL_REPORT.md)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![Technical Report (EN PDF)](https://img.shields.io/badge/Report_EN-PDF-C84B31.svg)](docs/Kagami_Technical_Report_EN.pdf) [![技术报告 (中文 PDF)](https://img.shields.io/badge/中文报告-PDF-1F6F54.svg)](docs/Kagami_Technical_Report_ZH.pdf) [![Markdown Docs](https://img.shields.io/badge/Docs-EN_%7C_中文-374151.svg)](docs/TECHNICAL_REPORT.md)
+
+## Technical Reports (English & 中文)
+
+| Language | Vector PDF (GitHub Viewable / Print-Ready) | Markdown Source |
+|---|---|---|
+| **English** | **[Kagami_Technical_Report_EN.pdf](docs/Kagami_Technical_Report_EN.pdf)** (14 pp., embedded vector SVG figures & MathML) | [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md) |
+| **简体中文** | **[Kagami_Technical_Report_ZH.pdf](docs/Kagami_Technical_Report_ZH.pdf)** (13 页，内嵌矢量图与公式排版) | [docs/TECHNICAL_REPORT.zh-CN.md](docs/TECHNICAL_REPORT.zh-CN.md) |
+
+> Regenerate both PDFs locally from the Markdown sources & SVG benchmarks via `python3 docs/build_pdfs.py`.
 
 ## At-a-Glance: Kagami 1.0 vs. Sunshine & Microsoft RDP
 
@@ -17,7 +26,7 @@
 | **Wi-Fi 5% Burst Loss Stalls ($L_b = 3$)** | `9.3%` (Fixed FEC) / `87.3%` (PLI) | `50.0%` stall · `172 ms` P99 (TCP) | **`0.8%` stall · `12.4 ms` P99** | **`11.6× – 62.5×` fewer stalls** |
 | **1440p Hardware Encode Floor & Lifecycle** | `~5–6 ms` · hijacks desktop | H.264 only · full desktop | **`5.99 ms` DMA-BUF · `0%` idle GPU + Rootless** | **Matches 3D floor + Native Cloud App** |
 
-> Full methodology, dual-stream `AVC444v2` silicon benchmarks, and 14-system Related Work analysis live in [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md).
+> Full methodology, dual-stream `AVC444v2` silicon benchmarks, and 14-system Related Work analysis live in the [English Report (PDF)](docs/Kagami_Technical_Report_EN.pdf) / [中文技术报告 (PDF)](docs/Kagami_Technical_Report_ZH.pdf) ([EN Markdown](docs/TECHNICAL_REPORT.md) · [中文 Markdown](docs/TECHNICAL_REPORT.zh-CN.md)).
 
 ## Why Cloud Apps Instead of Traditional Streaming?
 
@@ -46,8 +55,12 @@ kagami/
 ├── .github/workflows/ci.yml       # Automated Rust & Swift lint, format, build, and unit tests
 ├── CONTRIBUTING.md                # Google style guide & Metal GPU visual testing workflow
 ├── docs/
-│   ├── TECHNICAL_REPORT.md        # Full architecture, proofs, ablations & benchmark report
-│   └── figures/                   # Publication-grade SVG figures generated from KagamiBench
+│   ├── TECHNICAL_REPORT.md             # Full English technical report (architecture, proofs & benchmarks)
+│   ├── TECHNICAL_REPORT.zh-CN.md       # 完整简体中文技术报告（1:1 同步架构、推导与实测数据）
+│   ├── Kagami_Technical_Report_EN.pdf  # Print-ready English vector PDF technical report
+│   ├── Kagami_Technical_Report_ZH.pdf  # 排版精修简体中文矢量 PDF 技术报告
+│   ├── build_pdfs.py                   # Reproducible Markdown + SVG + MathML -> PDF builder
+│   └── figures/                        # Publication-grade SVG figures (Fig 1-6) from KagamiBench
 ├── bench/
 │   ├── run_kagami_bench.py        # Reproducible VA-API bitstream PSNR/SSIM & silicon harness
 │   ├── generate_figures.py        # Deterministic SVG chart generator from results.json

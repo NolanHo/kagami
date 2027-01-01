@@ -86,9 +86,7 @@ def gen_fig1_text_psnr(data: dict):
         parts.append(f'<text x="{x0-8}" y="{yy+4:.1f}" text-anchor="end" class="tick">{tick}</text>')
 
     parts.append(f'<line x1="{x0}" y1="{y40:.1f}" x2="{x0+pw}" y2="{y40:.1f}" stroke="{C_KAGAMI_DARK}" stroke-dasharray="5,4" stroke-width="1.3"/>')
-    parts.append(f'<text x="{x0+pw-4}" y="{y40-5:.1f}" text-anchor="end" class="tick" style="fill:{C_KAGAMI_DARK};font-weight:700">40 dB Perceptually Lossless (Retina-Grade)</text>')
     parts.append(f'<line x1="{x0}" y1="{y30:.1f}" x2="{x0+pw}" y2="{y30:.1f}" stroke="#DC2626" stroke-dasharray="3,4" stroke-width="1.0" opacity="0.7"/>')
-    parts.append(f'<text x="{x0+6}" y="{y30+13:.1f}" class="tick" style="fill:#B91C1C;font-size:9.5px">YUV 4:2:0 Chroma Blur Zone (&lt;30 dB)</text>')
     parts.append(f'<text x="18" y="{y0+ph/2:.1f}" transform="rotate(-90 18 {y0+ph/2:.1f})" text-anchor="middle" class="axis">Text-Region RGB PSNR (dB, log scale)</text>')
     parts.append(f'<line x1="{x0}" y1="{y0+ph}" x2="{x0+pw}" y2="{y0+ph}" stroke="{C_AXIS}" stroke-width="1.2"/>')
 
@@ -118,6 +116,12 @@ def gen_fig1_text_psnr(data: dict):
         cx = x0 + gi * gw + gw / 2
         parts.append(f'<text x="{cx:.1f}" y="{y0+ph+18}" text-anchor="middle" class="axis">{lines[0]}</text>')
         parts.append(f'<text x="{cx:.1f}" y="{y0+ph+33}" text-anchor="middle" class="sub">{lines[1]}</text>')
+
+    # Non-overlapping pill labels placed in guaranteed open white space above short baseline bars
+    parts.append(f'<rect x="{x0+6}" y="{y40-17:.1f}" width="176" height="14" rx="3" fill="#FFFFFF" opacity="0.92"/>')
+    parts.append(f'<text x="{x0+10}" y="{y40-7:.1f}" class="tick" style="fill:{C_KAGAMI_DARK};font-weight:700;font-size:9.2px">40 dB Perceptually Lossless</text>')
+    parts.append(f'<rect x="{x0+pw*0.365:.1f}" y="{y30-15:.1f}" width="142" height="13" rx="3" fill="#FFFFFF" opacity="0.92"/>')
+    parts.append(f'<text x="{x0+pw*0.365+4:.1f}" y="{y30-5.5:.1f}" class="tick" style="fill:#B91C1C;font-size:9px">&lt;30 dB: 4:2:0 Blur Zone</text>')
 
     svg = svg_wrap(
         w, h,
@@ -153,7 +157,8 @@ def gen_fig2_dmabuf_speedup(data: dict):
         parts.append(f'<line x1="{x0}" y1="{yy:.1f}" x2="{x0+pw}" y2="{yy:.1f}" stroke="{C_GRID}" stroke-width="1"/>')
         parts.append(f'<text x="{x0-8}" y="{yy+4:.1f}" text-anchor="end" class="tick">{tick}</text>')
     parts.append(f'<line x1="{x0}" y1="{y120:.1f}" x2="{x0+pw}" y2="{y120:.1f}" stroke="{C_KAGAMI_DARK}" stroke-dasharray="5,4" stroke-width="1.3"/>')
-    parts.append(f'<text x="{x0+pw-4}" y="{y120-5:.1f}" text-anchor="end" class="tick" style="fill:{C_KAGAMI_DARK};font-weight:600">120 fps budget (8.33 ms)</text>')
+    parts.append(f'<rect x="{x0+6}" y="{y120-16:.1f}" width="152" height="13" rx="3" fill="#FFFFFF" opacity="0.92"/>')
+    parts.append(f'<text x="{x0+10}" y="{y120-6:.1f}" text-anchor="start" class="tick" style="fill:{C_KAGAMI_DARK};font-weight:600">120 fps budget (8.33 ms)</text>')
     parts.append(f'<line x1="{x0}" y1="{y0+ph}" x2="{x0+pw}" y2="{y0+ph}" stroke="{C_AXIS}" stroke-width="1.2"/>')
     parts.append(f'<text x="18" y="{y0+ph/2:.1f}" transform="rotate(-90 18 {y0+ph/2:.1f})" text-anchor="middle" class="axis">Host Capture + Encode Time (ms)</text>')
 
@@ -423,12 +428,13 @@ def gen_fig6_pareto_frontier(data: dict):
         parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{6.2 if is_hero else 4.8}" fill="{col}" stroke="#FFFFFF" stroke-width="1.5"/>')
         parts.append(f'<text x="{cx+dx:.1f}" y="{cy+dy:.1f}" style="font:{700 if is_hero else 500} 9.5px -apple-system,sans-serif;fill:{col if is_hero else C_AXIS}">{name}</text>')
 
-    # Vertical arrow showing 95x error gap from Sunshine -> Kagami
+    # Vertical arrow showing 95x error gap from Sunshine -> Kagami (label on right in open white space!)
     sx = px0 + (ide["sunshine_hevc_420"]["bitrate_mbps"] / max_x) * pw
     sy_bot = py0 + ph - ((ide["sunshine_hevc_420"]["text_psnr_db"] - min_y) / (max_y - min_y)) * ph
     sy_top = py0 + ph - ((ide["kagami_av1_st444"]["text_psnr_db"] - min_y) / (max_y - min_y)) * ph
     parts.append(f'<line x1="{sx:.1f}" y1="{sy_bot-8:.1f}" x2="{sx:.1f}" y2="{sy_top+8:.1f}" stroke="{C_KAGAMI}" stroke-dasharray="3,2" stroke-width="1.4"/>')
-    parts.append(f'<text x="{sx-4:.1f}" y="{(sy_bot+sy_top)/2+3:.1f}" text-anchor="end" style="font:700 9.5px -apple-system,sans-serif;fill:{C_KAGAMI}">+19.8 dB (95× less err)</text>')
+    parts.append(f'<rect x="{sx+5:.1f}" y="{(sy_bot+sy_top)/2-9:.1f}" width="114" height="15" rx="3" fill="#FFFFFF" opacity="0.92"/>')
+    parts.append(f'<text x="{sx+8:.1f}" y="{(sy_bot+sy_top)/2+2.5:.1f}" text-anchor="start" style="font:700 9.5px -apple-system,sans-serif;fill:{C_KAGAMI}">+19.8 dB (95× less err)</text>')
 
     # --- Right Panel: 6-Dimension Holistic Advantage Matrix (Kagami vs Sunshine & RDP) ---
     rx0, ry0, rw = 408, 88, 326

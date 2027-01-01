@@ -274,6 +274,19 @@ Measured via `kagami-host --bench-transport` (`60 fps`, `36 KiB/frame`, `RTT = 6
 
 Additionally, `kagami-host --bench-fec` confirms **100.0% byte-exact recovery** across 1%/5%/10% loss on 64 KiB frames at **`330.7 / 184.7 / 136.5 MB/s`** encode and **`1,438.2 / 433.4 / 252.8 MB/s`** decode throughput (sub-millisecond per frame).
 
+### 6.4 End-to-End Hardware LAN Validation (`nolan-arch` ↔ `nolan-mac`)
+
+![Fig 4. End-to-End Motion-to-Photon Pipeline Breakdown](figures/fig4_pipeline_breakdown.svg)
+
+Live measurements across the in-room 5 GHz Wi-Fi 6 link (`1200.9 Mbps` symmetric, `-19 dBm`):
+- **Kagami AV1 SCC (`vaav1enc palette-mode + intrabc` → Apple M5 VideoToolbox AV1)**: **`59.9 fps`**, **`3.33 ms` QUIC RTT**, **`1.56 ms` hardware decode**, `0` drops, `0` decode failures, `0.2 s` first visible frame (`100.0%` Metal GPU readback).
+- **Kagami HEVC + Live Retina 1:1 Resize (`2560×1440 @ 2.0×`)**: **`4.18 ms` QUIC RTT**, dynamic `ResizeSession(2560, 1440, 2.0)` completed live in `< 50 ms`, `0` decode failures, `100.0%` Metal GPU readback.
+- **Kagami 1.0 Live ST-444 Metal Fusion Verification (`nolan-arch` ↔ `nolan-mac`)**: Both **HEVC + 32-ROI + ST-444** (`4.84 ms` RTT, `2.60 ms` decode, `0.2 s` first visible) and **AV1 SCC + ST-444** (`5.57 ms` RTT, `2.50 ms` decode, `0.1 s` first visible) verified end-to-end with `0` drops, `0` decode failures, and `100.0%` Metal GPU non-black readback.
+- **Baseline Comparisons on Same Machines**:
+  - **KRDP 6.8.4**: `3.82 ms` TCP `:3389` RTT, VA-API H.264 only (no HEVC/AV1, no audio, no isolated per-app headless sandbox, TCP HoL vulnerable).
+  - **RustDesk 1.5.5**: `63 ms` TCP punch-hole via relay, `h265: false`, `ffmpeg_ram` H.264 capped at `30 fps`.
+- **Host Daemon Idle Efficiency**: `kagami-host.service` consumes **`20.7 MiB` RAM**, **`0%` GPU**, and `183 ms` total CPU over 104 s idle (`systemctl --user status`).
+
 ### 6.5 Zero-Human Full-Stack Automated E2E QA Suite (`kagami-host --qa-suite`)
 
 Manual GUI testing of interactive streaming pipelines is slow and misses cross-layer regressions (e.g., silent black frames, broken AV1 OBU headers, stuck resize transitions, or dropped audio streams). Inspired by systems testbeds (*Salsify*, MMSys MoQ, Wolf CI), [host-rs/src/qa_suite.rs](../host-rs/src/qa_suite.rs) embeds a self-contained IETF QUIC v1 verification client (`kagami-host --qa-suite`) that deterministically validates **8 full-stack invariants** against a live `kagami-host` daemon in **`7.33 s`** with zero human interaction:
@@ -292,18 +305,6 @@ Manual GUI testing of interactive streaming pipelines is slow and misses cross-l
 ```
 
 Every media scenario decodes the real QUIC-received hardware bitstreams with `ffmpeg` (verifying `>= 80%` non-black pixels and frame checksum mutations across injected `0x02` mouse/click events), round-trips live ST-444 QOI-CbCr wire payloads tile-by-tile, validates live Wayland `ResizeSession(1920, 1080, 2.0)` + 48 kHz Opus audio delivery, and asserts `< 500 ms` cached IDR reconnect and `0%` GPU session teardown.
-
-### 6.4 End-to-End Hardware LAN Validation (`nolan-arch` ↔ `nolan-mac`)
-
-![Fig 4. End-to-End Motion-to-Photon Pipeline Breakdown](figures/fig4_pipeline_breakdown.svg)
-
-Live measurements across the in-room 5 GHz Wi-Fi 6 link (`1200.9 Mbps` symmetric, `-19 dBm`):
-- **Kagami AV1 SCC (`vaav1enc palette-mode + intrabc` → Apple M5 VideoToolbox AV1)**: **`59.9 fps`**, **`3.33 ms` QUIC RTT**, **`1.56 ms` hardware decode**, `0` drops, `0` decode failures, `0.2 s` first visible frame (`100.0%` Metal GPU readback).
-- **Kagami HEVC + Live Retina 1:1 Resize (`2560×1440 @ 2.0×`)**: **`4.18 ms` QUIC RTT**, dynamic `ResizeSession(2560, 1440, 2.0)` completed live in `< 50 ms`, `0` decode failures, `100.0%` Metal GPU readback.
-- **Baseline Comparisons on Same Machines**:
-  - **KRDP 6.8.4**: `3.82 ms` TCP `:3389` RTT, VA-API H.264 only (no HEVC/AV1, no audio, no isolated per-app headless sandbox, TCP HoL vulnerable).
-  - **RustDesk 1.5.5**: `63 ms` TCP punch-hole via relay, `h265: false`, `ffmpeg_ram` H.264 capped at `30 fps`.
-- **Host Daemon Idle Efficiency**: `kagami-host.service` consumes **`20.7 MiB` RAM**, **`0%` GPU**, and `183 ms` total CPU over 104 s idle (`systemctl --user status`).
 
 ---
 
@@ -338,9 +339,10 @@ cargo build --release
 ./target/release/kagami-host --bench-transport
 ./target/release/kagami-host --qa-suite     # Runs all 8 zero-human full-stack E2E tests against live daemon
 
-# 2. Full KagamiBench bitstream PSNR/SSIM suite + SVG figure regeneration
+# 2. Full KagamiBench bitstream PSNR/SSIM suite, SVG charts & EN/ZH PDF reports
 python3 bench/run_kagami_bench.py host-rs/target/release/kagami-host bench/results.json
 python3 bench/generate_figures.py
+python3 docs/build_pdfs.py
 
 # 3. Native Apple client verification (macOS 14+, Swift 6+)
 cd client-apple
