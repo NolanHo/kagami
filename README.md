@@ -1,6 +1,6 @@
 # Kagami (鏡) — Native Cloud App Engine
 
-> A **headless, window-level, ultra-low-latency Cloud App projection engine（原生云 App 引擎）** that projects Linux desktop apps, visual novels, strategy games, and 3D FPS titles directly onto your local Apple client as native windows — powered by a **Rust** background daemon (`host-rs`), a **native Swift** client (`client-apple`, macOS / iOS-ready), isolated **Opus** audio, **64×64 Dirty-Tile Hybrid Lossless Coding**, **mini-GCC Adaptive Bitrate Control**, and **Reed-Solomon GF(2^8) FEC** over **IETF QUIC v1**.
+> A **headless, window-level, ultra-low-latency Cloud App projection engine（原生云 App 引擎）** that projects Linux desktop apps, visual novels, strategy games, and 3D FPS titles directly onto your Mac as native windows — powered by a **Rust** background daemon (`host-rs`), a **native Swift** macOS client (`client-apple`), isolated **Opus** audio, **64×64 Dirty-Tile Hybrid Lossless Coding**, **mini-GCC Adaptive Bitrate Control**, and **Reed-Solomon GF(2^8) FEC** over **IETF QUIC v1**.
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
@@ -13,9 +13,9 @@ Existing remote tools optimize for the wrong extremes:
 **Kagami** turns remote Linux apps and games into **first-class local Cloud Apps（云 App）**:
 1. **Native Cloud App Lifecycle (`kagami-host`)**: Runs silently via `systemd --user` + linger with **0% GPU usage when idle**. Clicking any Cloud App in the macOS Console spins up an isolated headless Wayland compositor (`labwc -S` + XWayland) on the host GPU render node with live dynamic output resize (`wlr-randr`), dedicated zero-contention Wayland input thread, and **native auto-close** — clicking "Quit" inside the projected app immediately shuts down the remote sandbox (0% GPU) and closes the local macOS window automatically.
 2. **Washi & Ink Native macOS Console + Auto-Hide Floating Control Dock**: Calm Japanese-minimalist macOS client featuring live cached desktop/app thumbnails, one-click **Window / Full-Screen Launch**, **single-cursor mode** for KDE desktops (zero double-cursor ghosting), **bidirectional macOS ↔ KDE Klipper clipboard sync** with native `⌘C/⌘V/⌘F/⌘S/⌘W/⌘T` → `Ctrl` mapping, silky trackpad & wheel scrolling, and exponential-backoff **auto-reconnect + sleep/wake recovery**.
-3. **64×64 Dirty-Tile Hybrid Coding (v0.3)**: Consumes compositor `zwlr_screencopy` `Event::Damage` rectangles directly, hashes only dirty 64×64 tiles, and projects tight cropped lossless PNG patches (`rect_x, rect_y, rect_w, rect_h`) strictly for settled static UI/text regions while moving areas continue at 60 fps hardware VA-API video.
-4. **Delay-Gradient Adaptive Bitrate Control (`mini-GCC`, v0.3)**: Client estimates inter-arrival one-way delay gradient + frame gaps and sends periodic `NetworkFeedback`; host runs a WebRTC-style AIMD overuse detector and live-updates VA-API hardware encoder bitrate in `PLAYING` state without restarting the pipeline.
-5. **Systematic Reed-Solomon GF(2^8) FEC + RFC 9221 QUIC Datagrams (v0.3)**: Zero-dependency Cauchy-matrix `RS(k, m)` codec implemented identically in Rust (`host-rs/src/algo/fec.rs`) and Swift (`StreamCore/FecDecoder.swift`), complete with `0x20` datagram framing and a built-in Wi-Fi packet-loss benchmark (`kagami-host --bench-fec`).
+3. **64×64 Dirty-Tile Hybrid Coding**: Consumes compositor `zwlr_screencopy` `Event::Damage` rectangles directly, hashes only dirty 64×64 tiles, and projects tight cropped lossless PNG patches (`rect_x, rect_y, rect_w, rect_h`) strictly for settled static UI/text regions while moving areas continue at 60 fps hardware VA-API video.
+4. **Delay-Gradient Adaptive Bitrate Control (`mini-GCC`)**: Client estimates inter-arrival one-way delay gradient + frame gaps and sends periodic `NetworkFeedback`; host runs a WebRTC-style AIMD overuse detector and live-updates VA-API hardware encoder bitrate in `PLAYING` state without restarting the pipeline.
+5. **Systematic Reed-Solomon GF(2^8) FEC + RFC 9221 QUIC Datagrams**: Zero-dependency Cauchy-matrix `RS(k, m)` codec implemented identically in Rust (`host-rs/src/algo/fec.rs`) and Swift (`StreamCore/FecDecoder.swift`), complete with `0x20` datagram framing and a built-in Wi-Fi packet-loss benchmark (`kagami-host --bench-fec`).
 6. **Isolated Per-App Opus Audio (`0x11`)**: Routes the projected Cloud App (and any child apps launched inside an independent desktop) into a private stereo PipeWire null-sink, encodes 48 kHz 20 ms Opus (`inband-fec`), and decodes natively via Apple **AudioToolbox (`kAudioFormatOpus`)** with automatic audio device switch recovery.
 7. **Independent Input Lock & Telemetry HUD**:
    - **Free Mouse (default)**: Non-capturing normalized absolute pointer with 250 Hz zero-initial-latency motion coalescing and reliable >=22 ms click hold timing.
@@ -31,8 +31,8 @@ kagami/
 ├── .github/workflows/ci.yml       # Automated Rust & Swift lint, format, build, and unit tests
 ├── CONTRIBUTING.md                # Google style guide & Metal GPU visual testing workflow
 ├── protocol/
-│   └── SPEC.md                    # Language-agnostic kagami/1 (v0.3) QUIC wire specification
-├── host-rs/                       # Rust headless Cloud App daemon (Linux, v0.3.0)
+│   └── SPEC.md                    # Language-agnostic kagami/1 QUIC wire specification
+├── host-rs/                       # Rust headless Cloud App daemon (Linux)
 │   ├── rustfmt.toml               # Google Rust formatting configuration
 │   ├── clippy.toml                # Strict clippy complexity thresholds
 │   └── src/
@@ -60,7 +60,7 @@ kagami/
 
 ---
 
-## Quick Start (v0.3)
+## Quick Start
 
 ### 1. Build, Test & Run Cloud App Host Daemon (`host-rs` on Linux)
 
@@ -95,21 +95,6 @@ Shortcuts inside a Cloud App window:
 - **`⌘C / ⌘V / ⌘F / ⌘S / ⌘W / ⌘T`** — Seamless macOS → Linux `Ctrl+...` mapping + bidirectional clipboard sync in desktop sessions
 - **`⌥⌘R` / `⇧⌘R`** — Refresh keyframe / Reconnect host
 - **`⇧⌘D`** — Stop remote Cloud App cleanly
-
----
-
-## Roadmap
-
-- [x] **v0.1 (MVP)**: Decoupled `kagami/1` QUIC protocol, AMD VA-API H.264/HEVC hardware encode, Progressive Lossless PNG refinement, native Swift `StreamCore` (`NWProtocolQUIC` + `VideoToolbox` + `Metal`), live telemetry HUD.
-- [x] **v0.2 (Headless Cloud App Daemon & Audio)**: Background daemon with remote App Library launch/stop/detach, zero-monitor headless Wayland (`labwc` + `zwlr_screencopy` + virtual pointer/keyboard), isolated PipeWire → 48 kHz Opus audio (`0x11`) with native Apple `AudioToolbox` decoding, FPS Relative Mouse (`0x05`), `/Applications/Kagami.app` installer.
-- [x] **v0.3 (Native Cloud App Experience & Adaptive Transport Algorithms)**:
-  - Direct compositor `zwlr_screencopy` `Event::Damage` ingestion, dedicated Wayland input thread, zero-CPU-swap `RGBx → vapostproc`, live `ResizeSession` via `wlr-randr`, and native app-exit auto-close (`labwc -S` → `SessionStopped(app_exited)`)
-  - Optional RFC 9221 QUIC Datagram transport with systematic **Cauchy Reed-Solomon GF(2^8) FEC** (`0x20`) + `--bench-fec` Wi-Fi packet-loss benchmark (both Rust & Swift)
-  - Live delay-gradient adaptive bitrate controller (**mini-GCC**) updating VA-API encoder bitrate in `PLAYING` state
-  - **64×64 dirty-tile hybrid coding** (live hardware video for motion + cropped lossless PNG patch compositing for static UI/text)
-  - Washi & Ink native macOS Cloud App Console with live desktop thumbnails, top-center auto-hide Floating Control Dock, KDE single-cursor mode, bidirectional clipboard sync, auto-reconnect, and decoupled click-through FPS telemetry HUD
-  - Full Google Rust & Swift style compliance (`rustfmt`, `clippy -D warnings`, `swift format lint --strict`, CI, unit tests, and `--verify-gui` Metal GPU pixel readback verifier)
-- [ ] **v0.4 (Mobile Cloud Apps)**: iOS / iPadOS app wrapping `StreamCore` with touch & controller input.
 
 ---
 

@@ -1,4 +1,4 @@
-# Kagami Wire Protocol Specification (`kagami/1`, v0.3)
+# Kagami Wire Protocol Specification (`kagami/1`)
 
 `kagami/1` is a language-agnostic, ultra-low-latency **Cloud App projection protocol** built on **IETF QUIC v1 (RFC 9000)** with **TLS 1.3** and optional **QUIC Datagrams (RFC 9221)**.
 
@@ -86,15 +86,16 @@ Maximum control message size: `1 MiB`.
   ```json
   {"type": "launch_app", "app_id": "l4d2", "width": 1600, "height": 900, "fps": 60, "codec": "hevc", "audio": true}
   ```
-- **Live Dynamic Resize (Client → Host, v0.3)**:
+- **Live Dynamic Resize (Client → Host)**:
   ```json
   {"type": "resize_session", "width": 1920, "height": 1080}
   ```
 - **Stop / Detach (Client → Host)**: `{"type": "stop_session"}` / `{"type": "detach_session"}`
 - **Host Notifications**: `session_started`, `session_stopped`, `session_error`
 
-### 3.3 Streaming Control, mini-GCC & Cursor Overlay (v0.3)
+### 3.3 Streaming Control, mini-GCC, Clipboard & Cursor Overlay
 
+- **Bidirectional Clipboard Sync (Client ↔ Host)**: `{"type": "clipboard_sync", "text": "..."}`
 - **Keyframe / PLI Request**: `{"type": "request_keyframe", "reason": "decode_miss"}`
 - **Toggle 64×64 Hybrid Lossless Sharpening**: `{"type": "set_lossless_refinement", "enabled": true}`
 - **Toggle Host Software Cursor Overlay (for FPS lock menus)**: `{"type": "set_cursor_overlay", "visible": true}`
@@ -150,7 +151,7 @@ When `frame_kind == 2` and `FLAG_FULL_FRAME` is clear, clients composite the dec
 
 ---
 
-## 5. Optional QUIC Datagram FEC Shard (`0x20`, v0.3)
+## 5. Optional QUIC Datagram FEC Shard (`0x20`)
 
 When `use_datagram_fec` is enabled, each serialized `[40-byte video header || payload]` frame is split into `data_shards` (`k`) systematic shards plus `parity_shards` (`m`) Cauchy Reed-Solomon parity shards over `GF(2^8)` (`0x11d`):
 
