@@ -67,6 +67,8 @@ struct AVRegionOfInterest {
 constexpr int AV_PIX_FMT_YUV420P = 0;
 constexpr int AV_PIX_FMT_NV12 = 23;
 constexpr int AV_PIX_FMT_BGRA = 28;
+constexpr int AV_PIX_FMT_D3D11 = 171;
+constexpr int AV_HWDEVICE_TYPE_D3D11VA = 7;
 constexpr int AV_SAMPLE_FMT_S16 = 1;
 constexpr int AV_SAMPLE_FMT_FLT = 3;
 constexpr int AV_SAMPLE_FMT_FLTP = 8;
@@ -114,7 +116,19 @@ constexpr size_t CTX_CH_LAYOUT      = 352;
 constexpr size_t CTX_FRAME_SIZE     = 376;
 constexpr size_t CTX_RC_BUF_SIZE    = 448;
 constexpr size_t CTX_RC_MAX_RATE    = 464;
+constexpr size_t CTX_HW_FRAMES_CTX  = 552;
+constexpr size_t CTX_HW_DEVICE_CTX  = 560;
 constexpr size_t CTX_THREAD_COUNT   = 656;
+
+// AVBufferRef / AVHWDeviceContext / AVHWFramesContext offsets (FFmpeg 7.1.1 x64 verified)
+constexpr size_t BUFREF_DATA        = 8;
+constexpr size_t HWDEV_HWCTX        = 16;
+constexpr size_t HWFRM_HWCTX        = 24;
+constexpr size_t HWFRM_POOL_SIZE    = 56;
+constexpr size_t HWFRM_FORMAT       = 60;
+constexpr size_t HWFRM_SW_FORMAT    = 64;
+constexpr size_t HWFRM_WIDTH        = 68;
+constexpr size_t HWFRM_HEIGHT       = 72;
 
 // AVFrame offsets
 constexpr size_t FRM_DATA           = 0;   // uint8_t*[8]
@@ -166,6 +180,14 @@ struct Api {
     int   (*av_dict_set)(void**, const char*, const char*, int) = nullptr;
     void  (*av_dict_free)(void**) = nullptr;
     void  (*av_log_set_level)(int) = nullptr;
+    void* (*av_buffer_ref)(void*) = nullptr;
+    void  (*av_buffer_unref)(void**) = nullptr;
+    void* (*av_hwdevice_ctx_alloc)(int) = nullptr;
+    int   (*av_hwdevice_ctx_init)(void*) = nullptr;
+    void* (*av_hwframe_ctx_alloc)(void*) = nullptr;
+    int   (*av_hwframe_ctx_init)(void*) = nullptr;
+    int   (*av_hwframe_get_buffer)(void*, void*, int) = nullptr;
+    void  (*av_frame_unref)(void*) = nullptr;
 
     void* (*sws_getContext)(int, int, int, int, int, int, int, void*, void*, const double*) = nullptr;
     void  (*sws_freeContext)(void*) = nullptr;
@@ -285,6 +307,14 @@ static BOOL CALLBACK load_ff7_once(PINIT_ONCE, PVOID, PVOID*) {
     ok &= load_sym(h_util, "av_dict_set", g_api.av_dict_set);
     ok &= load_sym(h_util, "av_dict_free", g_api.av_dict_free);
     load_sym(h_util, "av_log_set_level", g_api.av_log_set_level);
+    load_sym(h_util, "av_buffer_ref", g_api.av_buffer_ref);
+    load_sym(h_util, "av_buffer_unref", g_api.av_buffer_unref);
+    load_sym(h_util, "av_hwdevice_ctx_alloc", g_api.av_hwdevice_ctx_alloc);
+    load_sym(h_util, "av_hwdevice_ctx_init", g_api.av_hwdevice_ctx_init);
+    load_sym(h_util, "av_hwframe_ctx_alloc", g_api.av_hwframe_ctx_alloc);
+    load_sym(h_util, "av_hwframe_ctx_init", g_api.av_hwframe_ctx_init);
+    load_sym(h_util, "av_hwframe_get_buffer", g_api.av_hwframe_get_buffer);
+    load_sym(h_util, "av_frame_unref", g_api.av_frame_unref);
 
     ok &= load_sym(h_sws, "sws_getContext", g_api.sws_getContext);
     ok &= load_sym(h_sws, "sws_freeContext", g_api.sws_freeContext);
@@ -395,6 +425,7 @@ static void* try_open_encoder(const char* enc_name, int pix_fmt, int w, int h, i
     if (ename.find("_amf") != std::string::npos) {
         ff7::g_api.av_dict_set(&opts, "usage", "ultralowlatency", 0);
         ff7::g_api.av_dict_set(&opts, "quality", "speed", 0);
+        ff7::g_api.av_dict_set(&opts, "latency", "1", 0);
         ff7::g_api.av_dict_set(&opts, "rc", "cbr", 0);
         ff7::g_api.av_dict_set(&opts, "header_insertion_mode", "idr", 0);
         ff7::g_api.av_dict_set(&opts, "preanalysis", "0", 0);
@@ -647,8 +678,369 @@ void kagami_win_enc_destroy(KagamiWinEncoder* enc) {
 
 } // extern "C"
 
+struct KagamiWinRect {
+    int32_t x;
+    int32_t y;
+    int32_t w;
+    int32_t h;
+};
+
+// Zero-Copy D3D11 VideoProcessor (BGRA -> NV12 BT.709 in VRAM) + AV_PIX_FMT_D3D11 Hardware Encoder
+struct KagamiWinGpuEncoder {
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    ID3D11VideoDevice* vdev = nullptr;
+    ID3D11VideoContext* vctx = nullptr;
+    ID3D11VideoProcessorEnumerator* vpenum = nullptr;
+    ID3D11VideoProcessor* vproc = nullptr;
+
+    void* hw_dev_ctx = nullptr;
+    void* hw_frames_ctx = nullptr;
+    void* av_ctx = nullptr;
+    void* av_frame = nullptr;
+    void* av_pkt = nullptr;
+    int width = 0;
+    int height = 0;
+    int64_t pts = 0;
+    std::string name;
+};
+
+static const std::vector<const char*>& d3d11_gpu_encoder_candidates(int codec_id) {
+    static const std::vector<const char*> kH264 = {"h264_amf", "h264_nvenc", "h264_qsv"};
+    static const std::vector<const char*> kHevc = {"hevc_amf", "hevc_nvenc", "hevc_qsv"};
+    static const std::vector<const char*> kAv1  = {"av1_amf",  "av1_nvenc",  "av1_qsv"};
+    if (codec_id == 0) return kH264;
+    if (codec_id == 2) return kAv1;
+    return kHevc;
+}
+
+static KagamiWinGpuEncoder* create_gpu_d3d11_encoder(
+    ID3D11Device* dev,
+    ID3D11DeviceContext* ctx,
+    int width,
+    int height,
+    int fps,
+    int codec_id,
+    int bitrate_kbps,
+    char* out_name,
+    int out_cap)
+{
+    if (!dev || !ctx || !ff7::ensure_loaded()
+        || !ff7::g_api.av_hwdevice_ctx_alloc || !ff7::g_api.av_hwframe_ctx_alloc
+        || !ff7::g_api.av_hwframe_get_buffer || !ff7::g_api.av_frame_unref)
+    {
+        return nullptr;
+    }
+
+    int w = std::max(width & ~1, 64);
+    int h = std::max(height & ~1, 64);
+
+    ID3D10Multithread* mt = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D10Multithread), reinterpret_cast<void**>(&mt))) && mt) {
+        mt->SetMultithreadProtected(TRUE);
+        mt->Release();
+    }
+
+    ID3D11VideoDevice* vdev = nullptr;
+    ID3D11VideoContext* vctx = nullptr;
+    if (FAILED(dev->QueryInterface(__uuidof(ID3D11VideoDevice), reinterpret_cast<void**>(&vdev)))
+        || FAILED(ctx->QueryInterface(__uuidof(ID3D11VideoContext), reinterpret_cast<void**>(&vctx))))
+    {
+        if (vctx) vctx->Release();
+        if (vdev) vdev->Release();
+        return nullptr;
+    }
+
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC cdesc = {};
+    cdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    cdesc.InputFrameRate.Numerator = static_cast<UINT>(std::max(fps, 15));
+    cdesc.InputFrameRate.Denominator = 1;
+    cdesc.InputWidth = static_cast<UINT>(w);
+    cdesc.InputHeight = static_cast<UINT>(h);
+    cdesc.OutputFrameRate.Numerator = static_cast<UINT>(std::max(fps, 15));
+    cdesc.OutputFrameRate.Denominator = 1;
+    cdesc.OutputWidth = static_cast<UINT>(w);
+    cdesc.OutputHeight = static_cast<UINT>(h);
+    cdesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+
+    ID3D11VideoProcessorEnumerator* vpenum = nullptr;
+    ID3D11VideoProcessor* vproc = nullptr;
+    if (FAILED(vdev->CreateVideoProcessorEnumerator(&cdesc, &vpenum))
+        || FAILED(vdev->CreateVideoProcessor(vpenum, 0, &vproc)))
+    {
+        if (vproc) vproc->Release();
+        if (vpenum) vpenum->Release();
+        vctx->Release();
+        vdev->Release();
+        return nullptr;
+    }
+
+    // Configure exact BT.709 RGB Full -> YCbCr BT.709 Studio Range in hardware GPU VideoProcessor
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs = {};
+    in_cs.Usage = 0;
+    in_cs.RGB_Range = 0; // Full 0..255
+    in_cs.YCbCr_Matrix = 1; // BT.709
+    in_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+    vctx->VideoProcessorSetStreamColorSpace(vproc, 0, &in_cs);
+
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs = {};
+    out_cs.Usage = 0;
+    out_cs.RGB_Range = 1;
+    out_cs.YCbCr_Matrix = 1; // BT.709
+    out_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+    vctx->VideoProcessorSetOutputColorSpace(vproc, &out_cs);
+
+    void* hw_dev = ff7::g_api.av_hwdevice_ctx_alloc(ff7::AV_HWDEVICE_TYPE_D3D11VA);
+    if (!hw_dev) {
+        vproc->Release(); vpenum->Release(); vctx->Release(); vdev->Release();
+        return nullptr;
+    }
+    void* hw_dev_data = ff7::field<void*>(hw_dev, ff7::BUFREF_DATA);
+    void* hw_dev_hwctx = ff7::field<void*>(hw_dev_data, ff7::HWDEV_HWCTX);
+    dev->AddRef();
+    *reinterpret_cast<ID3D11Device**>(hw_dev_hwctx) = dev;
+    if (ff7::g_api.av_hwdevice_ctx_init(hw_dev) < 0) {
+        ff7::g_api.av_buffer_unref(&hw_dev);
+        vproc->Release(); vpenum->Release(); vctx->Release(); vdev->Release();
+        return nullptr;
+    }
+
+    void* hw_frames = ff7::g_api.av_hwframe_ctx_alloc(hw_dev);
+    if (!hw_frames) {
+        ff7::g_api.av_buffer_unref(&hw_dev);
+        vproc->Release(); vpenum->Release(); vctx->Release(); vdev->Release();
+        return nullptr;
+    }
+    void* hfc_data = ff7::field<void*>(hw_frames, ff7::BUFREF_DATA);
+    ff7::field<int>(hfc_data, ff7::HWFRM_FORMAT) = ff7::AV_PIX_FMT_D3D11;
+    ff7::field<int>(hfc_data, ff7::HWFRM_SW_FORMAT) = ff7::AV_PIX_FMT_NV12;
+    ff7::field<int>(hfc_data, ff7::HWFRM_WIDTH) = w;
+    ff7::field<int>(hfc_data, ff7::HWFRM_HEIGHT) = h;
+    ff7::field<int>(hfc_data, ff7::HWFRM_POOL_SIZE) = 6;
+    // AVD3D11VAFramesContext.BindFlags is at offset 8 (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE)
+    void* hfc_hwctx = ff7::field<void*>(hfc_data, ff7::HWFRM_HWCTX);
+    ff7::field<UINT>(hfc_hwctx, 8) = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    if (ff7::g_api.av_hwframe_ctx_init(hw_frames) < 0) {
+        ff7::g_api.av_buffer_unref(&hw_frames);
+        ff7::g_api.av_buffer_unref(&hw_dev);
+        vproc->Release(); vpenum->Release(); vctx->Release(); vdev->Release();
+        return nullptr;
+    }
+
+    for (const char* enc_name : d3d11_gpu_encoder_candidates(codec_id)) {
+        void* codec = ff7::g_api.avcodec_find_encoder_by_name(enc_name);
+        if (!codec) continue;
+        void* av_ctx = ff7::g_api.avcodec_alloc_context3(codec);
+        if (!av_ctx) continue;
+
+        int64_t bps = static_cast<int64_t>(std::max(bitrate_kbps, 500)) * 1000LL;
+        ff7::field<int>(av_ctx, ff7::CTX_WIDTH) = w;
+        ff7::field<int>(av_ctx, ff7::CTX_HEIGHT) = h;
+        ff7::field<int>(av_ctx, ff7::CTX_PIX_FMT) = ff7::AV_PIX_FMT_D3D11;
+        ff7::field<ff7::AVRational>(av_ctx, ff7::CTX_TIME_BASE) = {1, std::max(fps, 15)};
+        ff7::field<ff7::AVRational>(av_ctx, ff7::CTX_FRAMERATE) = {std::max(fps, 15), 1};
+        ff7::field<int64_t>(av_ctx, ff7::CTX_BIT_RATE) = bps;
+        ff7::field<int64_t>(av_ctx, ff7::CTX_RC_MAX_RATE) = bps;
+        ff7::field<int>(av_ctx, ff7::CTX_RC_BUF_SIZE) = static_cast<int>(std::min<int64_t>(bps / 2, 16 * 1024 * 1024));
+        ff7::field<int>(av_ctx, ff7::CTX_GOP_SIZE) = std::max(fps * 2, 60);
+        ff7::field<int>(av_ctx, ff7::CTX_MAX_B_FRAMES) = 0;
+        ff7::field<int>(av_ctx, ff7::CTX_FLAGS) |= ff7::AV_CODEC_FLAG_LOW_DELAY;
+        ff7::field<int>(av_ctx, ff7::CTX_FLAGS2) |= ff7::AV_CODEC_FLAG2_FAST;
+        ff7::field<int>(av_ctx, ff7::CTX_COLOR_PRI) = ff7::AVCOL_PRI_BT709;
+        ff7::field<int>(av_ctx, ff7::CTX_COLOR_TRC) = ff7::AVCOL_TRC_BT709;
+        ff7::field<int>(av_ctx, ff7::CTX_COLORSPACE) = ff7::AVCOL_SPC_BT709;
+        ff7::field<int>(av_ctx, ff7::CTX_COLOR_RANGE) = ff7::AVCOL_RANGE_MPEG;
+        ff7::field<void*>(av_ctx, ff7::CTX_HW_FRAMES_CTX) = ff7::g_api.av_buffer_ref(hw_frames);
+
+        void* opts = nullptr;
+        std::string ename(enc_name);
+        if (ename.find("_amf") != std::string::npos) {
+            ff7::g_api.av_dict_set(&opts, "usage", "ultralowlatency", 0);
+            ff7::g_api.av_dict_set(&opts, "quality", "speed", 0);
+            ff7::g_api.av_dict_set(&opts, "latency", "1", 0);
+            ff7::g_api.av_dict_set(&opts, "rc", "cbr", 0);
+            ff7::g_api.av_dict_set(&opts, "header_insertion_mode", "idr", 0);
+            ff7::g_api.av_dict_set(&opts, "preanalysis", "0", 0);
+        } else if (ename.find("_nvenc") != std::string::npos) {
+            ff7::g_api.av_dict_set(&opts, "preset", "p1", 0);
+            ff7::g_api.av_dict_set(&opts, "tune", "ull", 0);
+            ff7::g_api.av_dict_set(&opts, "zerolatency", "1", 0);
+            ff7::g_api.av_dict_set(&opts, "rc", "cbr", 0);
+            ff7::g_api.av_dict_set(&opts, "repeat_headers", "1", 0);
+        } else if (ename.find("_qsv") != std::string::npos) {
+            ff7::g_api.av_dict_set(&opts, "preset", "veryfast", 0);
+            ff7::g_api.av_dict_set(&opts, "async_depth", "1", 0);
+        }
+
+        int rc = ff7::g_api.avcodec_open2(av_ctx, codec, &opts);
+        ff7::g_api.av_dict_free(&opts);
+        if (rc < 0) {
+            ff7::g_api.avcodec_free_context(&av_ctx);
+            continue;
+        }
+
+        auto* g = new KagamiWinGpuEncoder();
+        dev->AddRef();
+        ctx->AddRef();
+        g->dev = dev;
+        g->ctx = ctx;
+        g->vdev = vdev;
+        g->vctx = vctx;
+        g->vpenum = vpenum;
+        g->vproc = vproc;
+        g->hw_dev_ctx = hw_dev;
+        g->hw_frames_ctx = hw_frames;
+        g->av_ctx = av_ctx;
+        g->av_frame = ff7::g_api.av_frame_alloc();
+        g->av_pkt = ff7::g_api.av_packet_alloc();
+        g->width = w;
+        g->height = h;
+        g->name = std::string(enc_name) + "-d3d11-zerocopy";
+        if (out_name && out_cap > 0) std::snprintf(out_name, out_cap, "%s", g->name.c_str());
+        return g;
+    }
+
+    ff7::g_api.av_buffer_unref(&hw_frames);
+    ff7::g_api.av_buffer_unref(&hw_dev);
+    vproc->Release();
+    vpenum->Release();
+    vctx->Release();
+    vdev->Release();
+    return nullptr;
+}
+
+static int encode_gpu_d3d11_texture(
+    KagamiWinGpuEncoder* g,
+    ID3D11Texture2D* src_bgra_tex,
+    const KagamiWinRoiBox* rois,
+    int num_rois,
+    int force_idr,
+    uint8_t** out_data,
+    int* out_len,
+    int* out_is_kf)
+{
+    if (!g || !src_bgra_tex || !out_data || !out_len || !out_is_kf) return -1;
+    *out_data = nullptr;
+    *out_len = 0;
+    *out_is_kf = 0;
+
+    ff7::g_api.av_frame_unref(g->av_frame);
+    if (ff7::g_api.av_hwframe_get_buffer(g->hw_frames_ctx, g->av_frame, 0) < 0) return -2;
+
+    auto** fdata = &ff7::field<uint8_t*>(g->av_frame, ff7::FRM_DATA);
+    ID3D11Texture2D* dst_nv12_tex = reinterpret_cast<ID3D11Texture2D*>(fdata[0]);
+    UINT dst_slice = static_cast<UINT>(reinterpret_cast<uintptr_t>(fdata[1]));
+
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd = {};
+    ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    ivd.Texture2D.MipSlice = 0;
+    ivd.Texture2D.ArraySlice = 0;
+    ID3D11VideoProcessorInputView* in_view = nullptr;
+    HRESULT hr_iv = g->vdev->CreateVideoProcessorInputView(src_bgra_tex, g->vpenum, &ivd, &in_view);
+    if (FAILED(hr_iv)) return -3;
+
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd = {};
+    ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
+    ovd.Texture2DArray.MipSlice = 0;
+    ovd.Texture2DArray.FirstArraySlice = dst_slice;
+    ovd.Texture2DArray.ArraySize = 1;
+    ID3D11VideoProcessorOutputView* out_view = nullptr;
+    HRESULT hr_ov = g->vdev->CreateVideoProcessorOutputView(dst_nv12_tex, g->vpenum, &ovd, &out_view);
+    if (FAILED(hr_ov)) {
+        in_view->Release();
+        return -4;
+    }
+
+    RECT src_rect = {0, 0, g->width, g->height};
+    g->vctx->VideoProcessorSetStreamSourceRect(g->vproc, 0, TRUE, &src_rect);
+    g->vctx->VideoProcessorSetStreamDestRect(g->vproc, 0, TRUE, &src_rect);
+    g->vctx->VideoProcessorSetOutputTargetRect(g->vproc, TRUE, &src_rect);
+
+    D3D11_VIDEO_PROCESSOR_STREAM stream = {};
+    stream.Enable = TRUE;
+    stream.pInputSurface = in_view;
+
+    HRESULT hr = g->vctx->VideoProcessorBlt(g->vproc, out_view, 0, 1, &stream);
+    out_view->Release();
+    in_view->Release();
+    if (FAILED(hr)) return -5;
+
+    ff7::g_api.av_frame_remove_side_data(g->av_frame, ff7::AV_FRAME_DATA_REGIONS_OF_INTEREST);
+    if (rois && num_rois > 0) {
+        int n = std::min(num_rois, 32);
+        void* sd = ff7::g_api.av_frame_new_side_data(
+            g->av_frame,
+            ff7::AV_FRAME_DATA_REGIONS_OF_INTEREST,
+            static_cast<size_t>(n) * sizeof(ff7::AVRegionOfInterest));
+        if (sd) {
+            auto* dst = reinterpret_cast<ff7::AVRegionOfInterest*>(ff7::field<uint8_t*>(sd, ff7::SD_DATA));
+            for (int i = 0; i < n; ++i) {
+                dst[i].self_size = sizeof(ff7::AVRegionOfInterest);
+                dst[i].left = rois[i].left;
+                dst[i].top = rois[i].top;
+                dst[i].right = rois[i].right;
+                dst[i].bottom = rois[i].bottom;
+                dst[i].qoffset.num = rois[i].qoffset_num;
+                dst[i].qoffset.den = std::max(rois[i].qoffset_den, 1);
+            }
+        }
+    }
+
+    ff7::field<int64_t>(g->av_frame, ff7::FRM_PTS) = g->pts++;
+    if (force_idr) {
+        ff7::field<int>(g->av_frame, ff7::FRM_PICT_TYPE) = ff7::AV_PICTURE_TYPE_I;
+        ff7::field<int>(g->av_frame, ff7::FRM_FLAGS) |= ff7::AV_FRAME_FLAG_KEY;
+    } else {
+        ff7::field<int>(g->av_frame, ff7::FRM_PICT_TYPE) = ff7::AV_PICTURE_TYPE_NONE;
+        ff7::field<int>(g->av_frame, ff7::FRM_FLAGS) &= ~ff7::AV_FRAME_FLAG_KEY;
+    }
+
+    int sr = ff7::g_api.avcodec_send_frame(g->av_ctx, g->av_frame);
+    if (sr < 0) return -6;
+    ff7::g_api.av_packet_unref(g->av_pkt);
+    int rc = ff7::g_api.avcodec_receive_packet(g->av_ctx, g->av_pkt);
+    if (rc == ff7::AVERROR_EAGAIN) return 1;
+    if (rc < 0) return -7;
+
+    int pkt_sz = ff7::field<int>(g->av_pkt, ff7::PKT_SIZE);
+    uint8_t* pkt_data = ff7::field<uint8_t*>(g->av_pkt, ff7::PKT_DATA);
+    int pkt_flags = ff7::field<int>(g->av_pkt, ff7::PKT_FLAGS);
+    if (pkt_sz <= 0 || !pkt_data) {
+        ff7::g_api.av_packet_unref(g->av_pkt);
+        return 1;
+    }
+    auto* copy = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(pkt_sz)));
+    if (!copy) {
+        ff7::g_api.av_packet_unref(g->av_pkt);
+        return -8;
+    }
+    std::memcpy(copy, pkt_data, static_cast<size_t>(pkt_sz));
+    *out_data = copy;
+    *out_len = pkt_sz;
+    *out_is_kf = (pkt_flags & ff7::AV_PKT_FLAG_KEY) ? 1 : 0;
+    ff7::g_api.av_packet_unref(g->av_pkt);
+    return 0;
+}
+
+static void destroy_gpu_d3d11_encoder(KagamiWinGpuEncoder* g) {
+    if (!g) return;
+    if (g->av_frame) ff7::g_api.av_frame_free(&g->av_frame);
+    if (g->av_pkt) ff7::g_api.av_packet_free(&g->av_pkt);
+    if (g->av_ctx) ff7::g_api.avcodec_free_context(&g->av_ctx);
+    if (g->hw_frames_ctx) ff7::g_api.av_buffer_unref(&g->hw_frames_ctx);
+    if (g->hw_dev_ctx) ff7::g_api.av_buffer_unref(&g->hw_dev_ctx);
+    if (g->vproc) g->vproc->Release();
+    if (g->vpenum) g->vpenum->Release();
+    if (g->vctx) g->vctx->Release();
+    if (g->vdev) g->vdev->Release();
+    if (g->ctx) g->ctx->Release();
+    if (g->dev) g->dev->Release();
+    delete g;
+}
+
 // ============================================================================
-// 3. DXGI Desktop Duplication (IDXGIOutputDuplication) + Cursor + GDI Fallback
+// 3. DXGI Desktop Duplication (IDXGIOutputDuplication) + Dirty Rects + Zero-Copy GPU Encode
 // ============================================================================
 
 struct KagamiWinCapturer {
@@ -657,8 +1049,12 @@ struct KagamiWinCapturer {
     ID3D11DeviceContext* ctx = nullptr;
     IDXGIOutputDuplication* dupl = nullptr;
     ID3D11Texture2D* staging = nullptr;
+    ID3D11Texture2D* gpu_copy = nullptr;
+    KagamiWinGpuEncoder* gpu_enc = nullptr;
+    std::vector<uint8_t> dirty_meta_buf;
     int width = 1920;
     int height = 1080;
+    bool has_gpu_frame = false;
 
     // GDI fallback state
     HDC screen_dc = nullptr;
@@ -670,13 +1066,15 @@ struct KagamiWinCapturer {
 static bool init_dxgi_duplication(KagamiWinCapturer* cap) {
     if (cap->dupl) { cap->dupl->Release(); cap->dupl = nullptr; }
     if (cap->staging) { cap->staging->Release(); cap->staging = nullptr; }
+    if (cap->gpu_copy) { cap->gpu_copy->Release(); cap->gpu_copy = nullptr; }
+    cap->has_gpu_frame = false;
 
     if (!cap->dev) {
-        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        static const D3D_FEATURE_LEVEL kLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
         HRESULT hr = D3D11CreateDevice(
             nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            &fl, 1, D3D11_SDK_VERSION,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            kLevels, 2, D3D11_SDK_VERSION,
             &cap->dev, nullptr, &cap->ctx);
         if (FAILED(hr) || !cap->dev) return false;
     }
@@ -708,7 +1106,18 @@ static bool init_dxgi_duplication(KagamiWinCapturer* cap) {
             td.SampleDesc.Count = 1;
             td.Usage = D3D11_USAGE_STAGING;
             td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            if (SUCCEEDED(cap->dev->CreateTexture2D(&td, nullptr, &cap->staging))) {
+
+            D3D11_TEXTURE2D_DESC gd = td;
+            gd.Usage = D3D11_USAGE_DEFAULT;
+            gd.CPUAccessFlags = 0;
+            gd.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+            if (SUCCEEDED(cap->dev->CreateTexture2D(&td, nullptr, &cap->staging))
+                && SUCCEEDED(cap->dev->CreateTexture2D(&gd, nullptr, &cap->gpu_copy))) {
+                if (cap->gpu_enc && (cap->gpu_enc->width != (w & ~1) || cap->gpu_enc->height != (h & ~1))) {
+                    destroy_gpu_d3d11_encoder(cap->gpu_enc);
+                    cap->gpu_enc = nullptr;
+                }
                 ok = true;
             }
         }
@@ -786,20 +1195,63 @@ KagamiWinCapturer* kagami_win_cap_create(int* out_w, int* out_h) {
     return cap;
 }
 
+int kagami_win_cap_init_gpu_enc(
+    KagamiWinCapturer* cap,
+    int fps,
+    int codec_id,
+    int bitrate_kbps,
+    char* out_name,
+    int out_cap)
+{
+    if (!cap || !cap->use_dxgi || !cap->dev || !cap->ctx) return -1;
+    destroy_gpu_d3d11_encoder(cap->gpu_enc);
+    cap->gpu_enc = create_gpu_d3d11_encoder(
+        cap->dev, cap->ctx, cap->width, cap->height, fps, codec_id, bitrate_kbps, out_name, out_cap);
+    return cap->gpu_enc ? 0 : -2;
+}
+
+void kagami_win_cap_gpu_enc_set_bitrate(KagamiWinCapturer* cap, int bitrate_kbps) {
+    if (!cap || !cap->gpu_enc || !cap->gpu_enc->av_ctx) return;
+    int64_t bps = static_cast<int64_t>(std::max(bitrate_kbps, 500)) * 1000LL;
+    ff7::field<int64_t>(cap->gpu_enc->av_ctx, ff7::CTX_BIT_RATE) = bps;
+    ff7::field<int64_t>(cap->gpu_enc->av_ctx, ff7::CTX_RC_MAX_RATE) = bps;
+    ff7::field<int>(cap->gpu_enc->av_ctx, ff7::CTX_RC_BUF_SIZE) = static_cast<int>(std::min<int64_t>(bps / 2, 16 * 1024 * 1024));
+}
+
+int kagami_win_cap_encode_last_gpu(
+    KagamiWinCapturer* cap,
+    const KagamiWinRoiBox* rois,
+    int num_rois,
+    int force_idr,
+    uint8_t** out_data,
+    int* out_len,
+    int* out_is_kf)
+{
+    if (!cap || !cap->gpu_enc || !cap->gpu_copy) return -1;
+    if (!cap->has_gpu_frame) return 1;
+    return encode_gpu_d3d11_texture(
+        cap->gpu_enc, cap->gpu_copy, rois, num_rois, force_idr, out_data, out_len, out_is_kf);
+}
+
 int kagami_win_cap_grab(
     KagamiWinCapturer* cap,
     uint8_t* out_bgra,
     int buf_bytes,
+    int need_cpu_copy,
     int timeout_ms,
     int* out_w,
     int* out_h,
     int* out_changed,
     int* out_cursor_visible,
     char* out_cursor_name,
-    int cursor_name_cap)
+    int cursor_name_cap,
+    KagamiWinRect* out_dirty_rects,
+    int max_dirty_rects,
+    int* out_num_dirty)
 {
-    if (!cap || !out_bgra) return -1;
+    if (!cap) return -1;
     if (out_changed) *out_changed = 0;
+    if (out_num_dirty) *out_num_dirty = 0;
 
     // Extract 0 ms native Windows hardware cursor visibility & shape
     CURSORINFO ci = {};
@@ -822,30 +1274,67 @@ int kagami_win_cap_grab(
         }
         if (hr == DXGI_ERROR_ACCESS_LOST) {
             init_dxgi_duplication(cap);
+            if (out_w) *out_w = cap->width;
+            if (out_h) *out_h = cap->height;
             return 0;
         }
         if (FAILED(hr) || !res) {
             return -2;
         }
 
-        ID3D11Texture2D* tex = nullptr;
-        if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex)))) {
-            cap->ctx->CopyResource(cap->staging, tex);
-            D3D11_MAPPED_SUBRESOURCE map = {};
-            if (SUCCEEDED(cap->ctx->Map(cap->staging, 0, D3D11_MAP_READ, 0, &map))) {
-                int row_bytes = cap->width * 4;
-                if (buf_bytes >= row_bytes * cap->height) {
-                    for (int y = 0; y < cap->height; ++y) {
-                        std::memcpy(
-                            out_bgra + static_cast<size_t>(y) * row_bytes,
-                            static_cast<const uint8_t*>(map.pData) + static_cast<size_t>(y) * map.RowPitch,
-                            static_cast<size_t>(row_bytes));
-                    }
-                    if (out_changed) *out_changed = 1;
+        // Skip pointer-only updates with zero pixel changes (still emitted fresh cursor shape above!)
+        bool has_pixel_update = (info.LastPresentTime.QuadPart != 0) || (info.TotalMetadataBufferSize > 0) || !cap->has_gpu_frame;
+        if (has_pixel_update) {
+            // Query exact hardware DWM dirty rects so ST-444 only scans mutated UI regions!
+            if (out_dirty_rects && max_dirty_rects > 0 && info.TotalMetadataBufferSize > 0) {
+                if (cap->dirty_meta_buf.size() < info.TotalMetadataBufferSize) {
+                    cap->dirty_meta_buf.resize(info.TotalMetadataBufferSize);
                 }
-                cap->ctx->Unmap(cap->staging, 0);
+                UINT dirty_bytes = 0;
+                if (SUCCEEDED(cap->dupl->GetFrameDirtyRects(
+                        static_cast<UINT>(cap->dirty_meta_buf.size()),
+                        reinterpret_cast<RECT*>(cap->dirty_meta_buf.data()),
+                        &dirty_bytes)))
+                {
+                    int n = static_cast<int>(dirty_bytes / sizeof(RECT));
+                    int emit = std::min(n, max_dirty_rects);
+                    const RECT* r = reinterpret_cast<const RECT*>(cap->dirty_meta_buf.data());
+                    for (int i = 0; i < emit; ++i) {
+                        out_dirty_rects[i].x = r[i].left;
+                        out_dirty_rects[i].y = r[i].top;
+                        out_dirty_rects[i].w = std::max<int32_t>(r[i].right - r[i].left, 0);
+                        out_dirty_rects[i].h = std::max<int32_t>(r[i].bottom - r[i].top, 0);
+                    }
+                    if (out_num_dirty) *out_num_dirty = emit;
+                }
             }
-            tex->Release();
+
+            ID3D11Texture2D* tex = nullptr;
+            if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex)))) {
+                // VRAM -> VRAM DMA copy (<0.05 ms) for Zero-Copy D3D11VideoProcessor + AMF/NVENC encode!
+                if (cap->gpu_copy) {
+                    cap->ctx->CopyResource(cap->gpu_copy, tex);
+                    cap->has_gpu_frame = true;
+                }
+                if (need_cpu_copy && out_bgra) {
+                    cap->ctx->CopyResource(cap->staging, tex);
+                    D3D11_MAPPED_SUBRESOURCE map = {};
+                    if (SUCCEEDED(cap->ctx->Map(cap->staging, 0, D3D11_MAP_READ, 0, &map))) {
+                        int row_bytes = cap->width * 4;
+                        if (buf_bytes >= row_bytes * cap->height) {
+                            for (int y = 0; y < cap->height; ++y) {
+                                std::memcpy(
+                                    out_bgra + static_cast<size_t>(y) * row_bytes,
+                                    static_cast<const uint8_t*>(map.pData) + static_cast<size_t>(y) * map.RowPitch,
+                                    static_cast<size_t>(row_bytes));
+                            }
+                        }
+                        cap->ctx->Unmap(cap->staging, 0);
+                    }
+                }
+                if (out_changed) *out_changed = 1;
+                tex->Release();
+            }
         }
         res->Release();
         cap->dupl->ReleaseFrame();
@@ -854,8 +1343,16 @@ int kagami_win_cap_grab(
         return 0;
     }
 
-    // GDI fallback path
-    if (BitBlt(cap->mem_dc, 0, 0, cap->width, cap->height, cap->screen_dc, 0, 0, SRCCOPY)) {
+    // GDI fallback path (e.g., active RDP session or Session 0)
+    int cur_w = std::max(GetSystemMetrics(SM_CXSCREEN), 640);
+    int cur_h = std::max(GetSystemMetrics(SM_CYSCREEN), 480);
+    if (cur_w != cap->width || cur_h != cap->height) {
+        if (cap->bmp) { DeleteObject(cap->bmp); cap->bmp = nullptr; }
+        if (cap->mem_dc) { DeleteDC(cap->mem_dc); cap->mem_dc = nullptr; }
+        if (cap->screen_dc) { ReleaseDC(nullptr, cap->screen_dc); cap->screen_dc = nullptr; }
+        init_gdi_fallback(cap);
+    }
+    if (out_bgra && cap->mem_dc && BitBlt(cap->mem_dc, 0, 0, cap->width, cap->height, cap->screen_dc, 0, 0, SRCCOPY)) {
         int needed = cap->width * cap->height * 4;
         if (buf_bytes >= needed) {
             std::memcpy(out_bgra, cap->dib_bits, static_cast<size_t>(needed));
@@ -869,7 +1366,9 @@ int kagami_win_cap_grab(
 
 void kagami_win_cap_destroy(KagamiWinCapturer* cap) {
     if (!cap) return;
+    destroy_gpu_d3d11_encoder(cap->gpu_enc);
     if (cap->dupl) cap->dupl->Release();
+    if (cap->gpu_copy) cap->gpu_copy->Release();
     if (cap->staging) cap->staging->Release();
     if (cap->ctx) cap->ctx->Release();
     if (cap->dev) cap->dev->Release();
@@ -877,6 +1376,179 @@ void kagami_win_cap_destroy(KagamiWinCapturer* cap) {
     if (cap->mem_dc) DeleteDC(cap->mem_dc);
     if (cap->screen_dc) ReleaseDC(nullptr, cap->screen_dc);
     delete cap;
+}
+
+// Dynamic Client-Driven Windows Display Mode Switcher (ResizeSession -> RDP-style dynamic resolution!)
+static bool g_display_mode_modified = false;
+
+int kagami_win_set_display_mode(int target_w, int target_h, int target_fps, int* out_w, int* out_h) {
+    DEVMODEW cur = {};
+    cur.dmSize = sizeof(DEVMODEW);
+    if (!EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &cur)) return -1;
+
+    DEVMODEW best = {};
+    bool found = false;
+    double best_score = 1e18;
+    double target_aspect = static_cast<double>(std::max(target_w, 640)) / static_cast<double>(std::max(target_h, 480));
+
+    for (DWORD i = 0;; ++i) {
+        DEVMODEW dm = {};
+        dm.dmSize = sizeof(DEVMODEW);
+        if (!EnumDisplaySettingsW(nullptr, i, &dm)) break;
+        if (dm.dmBitsPerPel < 32 || dm.dmPelsWidth < 640 || dm.dmPelsHeight < 480) continue;
+        if (dm.dmDisplayFrequency < 59) continue;
+
+        double dw = static_cast<double>(dm.dmPelsWidth) - static_cast<double>(target_w);
+        double dh = static_cast<double>(dm.dmPelsHeight) - static_cast<double>(target_h);
+        double aspect = static_cast<double>(dm.dmPelsWidth) / static_cast<double>(dm.dmPelsHeight);
+        double aspect_pen = std::fabs(aspect - target_aspect) * 4000.0;
+        double fps_pen = std::fabs(static_cast<double>(dm.dmDisplayFrequency) - static_cast<double>(target_fps)) * 2.0;
+        double score = std::sqrt(dw * dw + dh * dh) + aspect_pen + fps_pen;
+        if (score < best_score) {
+            best_score = score;
+            best = dm;
+            found = true;
+        }
+    }
+    if (!found) return -2;
+
+    if (best.dmPelsWidth == cur.dmPelsWidth && best.dmPelsHeight == cur.dmPelsHeight
+        && best.dmDisplayFrequency == cur.dmDisplayFrequency)
+    {
+        if (out_w) *out_w = static_cast<int>(cur.dmPelsWidth);
+        if (out_h) *out_h = static_cast<int>(cur.dmPelsHeight);
+        return 0;
+    }
+
+    best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
+    LONG rc = ChangeDisplaySettingsExW(nullptr, &best, nullptr, CDS_FULLSCREEN, nullptr);
+    if (rc != DISP_CHANGE_SUCCESSFUL) return static_cast<int>(rc);
+
+    g_display_mode_modified = true;
+    if (out_w) *out_w = static_cast<int>(best.dmPelsWidth);
+    if (out_h) *out_h = static_cast<int>(best.dmPelsHeight);
+    return 0;
+}
+
+void kagami_win_restore_display_mode() {
+    if (g_display_mode_modified) {
+        ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+        g_display_mode_modified = false;
+    }
+}
+
+// Direct D3D11 Zero-Copy GPU Encode Benchmark (runs on standalone D3D11 device + VideoProcessor + AMF/NVENC/QSV)
+int kagami_win_bench_gpu_zerocopy(
+    int width,
+    int height,
+    int frames,
+    int codec_id,
+    double* out_gpu_ms_per_frame,
+    double* out_cpu_ms_per_frame,
+    char* out_gpu_enc_name,
+    int name_cap)
+{
+    if (!ff7::ensure_loaded()) return -1;
+    int w = std::max(width & ~1, 64);
+    int h = std::max(height & ~1, 64);
+
+    // 1. Create synthetic test BGRA frame (crisp colored UI + gradient)
+    std::vector<uint8_t> bgra(static_cast<size_t>(w) * h * 4);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            size_t off = (static_cast<size_t>(y) * w + x) * 4;
+            bgra[off + 0] = static_cast<uint8_t>((x * 255) / w);
+            bgra[off + 1] = static_cast<uint8_t>((y * 255) / h);
+            bgra[off + 2] = static_cast<uint8_t>(((x ^ y) & 0x3F) * 4);
+            bgra[off + 3] = 255;
+        }
+    }
+
+    LARGE_INTEGER freq = {};
+    QueryPerformanceFrequency(&freq);
+
+    // 2. Measure CPU-Copy path (sws_scale BGRA->NV12 + CPU->GPU AMF/NVENC upload)
+    char cpu_name[64] = {};
+    KagamiWinEncoder* cpu_enc = kagami_win_enc_create(w, h, 60, codec_id, 24000, cpu_name, sizeof(cpu_name));
+    if (cpu_enc && out_cpu_ms_per_frame) {
+        // Warmup 3 frames
+        for (int i = 0; i < 3; ++i) {
+            uint8_t* p = nullptr; int l = 0, kf = 0;
+            kagami_win_enc_encode(cpu_enc, bgra.data(), w * 4, nullptr, 0, i == 0 ? 1 : 0, &p, &l, &kf);
+            if (p) std::free(p);
+        }
+        LARGE_INTEGER t0 = {}, t1 = {};
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < frames; ++i) {
+            uint8_t* p = nullptr; int l = 0, kf = 0;
+            kagami_win_enc_encode(cpu_enc, bgra.data(), w * 4, nullptr, 0, 0, &p, &l, &kf);
+            if (p) std::free(p);
+        }
+        QueryPerformanceCounter(&t1);
+        *out_cpu_ms_per_frame = (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / freq.QuadPart) / frames;
+        kagami_win_enc_destroy(cpu_enc);
+    }
+
+    // 3. Measure TRUE Zero-Copy GPU path (VRAM BGRA Texture -> D3D11VideoProcessor NV12 -> AV_PIX_FMT_D3D11 AMF/NVENC)
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    static const D3D_FEATURE_LEVEL kLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    if (FAILED(D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            kLevels, 2, D3D11_SDK_VERSION, &dev, nullptr, &ctx)))
+    {
+        return -2;
+    }
+
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = static_cast<UINT>(w);
+    td.Height = static_cast<UINT>(h);
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    D3D11_SUBRESOURCE_DATA init_data = {bgra.data(), static_cast<UINT>(w * 4), 0};
+    ID3D11Texture2D* gpu_tex = nullptr;
+    if (FAILED(dev->CreateTexture2D(&td, &init_data, &gpu_tex))) {
+        ctx->Release(); dev->Release();
+        return -3;
+    }
+
+    KagamiWinGpuEncoder* gpu_enc = create_gpu_d3d11_encoder(dev, ctx, w, h, 60, codec_id, 24000, out_gpu_enc_name, name_cap);
+    if (!gpu_enc) {
+        gpu_tex->Release(); ctx->Release(); dev->Release();
+        return -4;
+    }
+
+    // Warmup 3 frames
+    for (int i = 0; i < 3; ++i) {
+        uint8_t* p = nullptr; int l = 0, kf = 0;
+        encode_gpu_d3d11_texture(gpu_enc, gpu_tex, nullptr, 0, i == 0 ? 1 : 0, &p, &l, &kf);
+        if (p) std::free(p);
+    }
+
+    LARGE_INTEGER gt0 = {}, gt1 = {};
+    QueryPerformanceCounter(&gt0);
+    int encoded = 0;
+    for (int i = 0; i < frames; ++i) {
+        uint8_t* p = nullptr; int l = 0, kf = 0;
+        int rc = encode_gpu_d3d11_texture(gpu_enc, gpu_tex, nullptr, 0, 0, &p, &l, &kf);
+        if (rc == 0 && p && l > 0) encoded++;
+        if (p) std::free(p);
+    }
+    QueryPerformanceCounter(&gt1);
+    if (out_gpu_ms_per_frame) {
+        *out_gpu_ms_per_frame = (static_cast<double>(gt1.QuadPart - gt0.QuadPart) * 1000.0 / freq.QuadPart) / std::max(encoded, 1);
+    }
+
+    destroy_gpu_d3d11_encoder(gpu_enc);
+    gpu_tex->Release();
+    ctx->Release();
+    dev->Release();
+    return encoded > 0 ? 0 : -5;
 }
 
 } // extern "C"

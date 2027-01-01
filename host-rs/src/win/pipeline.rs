@@ -108,14 +108,18 @@ impl MediaPipeline {
         let force_idr = Arc::new(AtomicBool::new(true));
         let target_bitrate_kbps = Arc::new(AtomicU32::new(cfg.bitrate_kbps));
 
-        // Probe desktop dimensions upfront for DXGI mode so SessionStarted reports real resolution
-        let (init_w, init_h, pre_cap) = match cfg.source {
+        // Probe desktop dimensions upfront for DXGI mode & try Zero-Copy GPU D3D11VideoProcessor + AMF/NVENC
+        let (init_w, init_h, mut pre_cap) = match cfg.source {
             CaptureConfig::TestPattern { width, height, .. } => (width, height, None),
             CaptureConfig::DxgiDesktop => {
                 let cap = WinCapturer::new()?;
                 (cap.width, cap.height, Some(cap))
             }
         };
+
+        let gpu_zero_copy_ok = pre_cap.as_mut().is_some_and(|c| {
+            c.try_init_gpu_encoder(cfg.fps, cfg.codec.codec_id(), cfg.bitrate_kbps)
+        });
 
         let enc = WinEncoder::new(
             init_w,
@@ -124,7 +128,14 @@ impl MediaPipeline {
             cfg.codec.codec_id(),
             cfg.bitrate_kbps,
         )?;
-        let encoder_name = enc.encoder_name.clone();
+        let encoder_name = if gpu_zero_copy_ok {
+            pre_cap
+                .as_ref()
+                .map(|c| c.gpu_enc_name.clone())
+                .unwrap_or_else(|| enc.encoder_name.clone())
+        } else {
+            enc.encoder_name.clone()
+        };
         let out_w = enc.width as u16;
         let out_h = enc.height as u16;
         let fps = cfg.fps;
@@ -168,6 +179,17 @@ impl MediaPipeline {
     pub fn request_keyframe(&self) {
         self.force_idr.store(true, Ordering::Relaxed);
     }
+
+    pub fn resize_display(&self, width: u32, height: u32, fps: u32) {
+        if let Ok((w, h)) = crate::win::set_display_mode(width, height, fps) {
+            info!(
+                width = w,
+                height = h,
+                "Switched Windows display mode dynamically"
+            );
+            self.force_idr.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Drop for MediaPipeline {
@@ -176,6 +198,7 @@ impl Drop for MediaPipeline {
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
+        crate::win::restore_display_mode();
     }
 }
 
@@ -211,17 +234,25 @@ fn run_win_pipeline_loop(
         let desired_br = target_bitrate_kbps.load(Ordering::Relaxed);
         if desired_br != last_bitrate {
             enc.set_bitrate_kbps(desired_br);
+            if let Some(c) = cap.as_mut() {
+                c.set_gpu_bitrate_kbps(desired_br);
+            }
             last_bitrate = desired_br;
         }
 
         let idr_now = force_idr.swap(false, Ordering::Relaxed);
+        let st444_on = cfg.lossless_enabled.load(Ordering::Relaxed);
+        let roi_on = cfg.roi_enabled.load(Ordering::Relaxed);
+        let use_gpu_enc = cap.as_ref().is_some_and(|c| c.gpu_enc_active);
+        let need_cpu_copy = !use_gpu_enc || st444_on || roi_on;
 
-        let (frame_w, _frame_h, got_new_frame) = if let Some(gen) = test_gen.as_mut() {
+        let (frame_w, _frame_h, got_new_frame, dirty_rects) = if let Some(gen) = test_gen.as_mut() {
             bgra_buf = gen.next_frame();
-            (enc.width, enc.height, true)
+            (enc.width, enc.height, true, Vec::new())
         } else if let Some(c) = cap.as_mut() {
             match c.grab(
                 &mut bgra_buf,
+                need_cpu_copy,
                 (frame_period.as_millis() as u32).clamp(4, 25),
             ) {
                 Ok(g) => {
@@ -234,6 +265,7 @@ fn run_win_pipeline_loop(
                     }
                     // Handle dynamic Windows resolution switch seamlessly
                     if (g.width & !1) != enc.width || (g.height & !1) != enc.height {
+                        let _ = c.try_init_gpu_encoder(cfg.fps, cfg.codec.codec_id(), last_bitrate);
                         if let Ok(new_enc) = WinEncoder::new(
                             g.width,
                             g.height,
@@ -246,7 +278,7 @@ fn run_win_pipeline_loop(
                             force_idr.store(true, Ordering::Relaxed);
                         }
                     }
-                    (g.width, g.height, g.changed)
+                    (g.width, g.height, g.changed, g.dirty_rects)
                 }
                 Err(e) => {
                     warn!(error = %e, "DXGI grab failed; retrying");
@@ -258,20 +290,23 @@ fn run_win_pipeline_loop(
             break;
         };
 
-        if bgra_buf.len() < (enc.width as usize) * (enc.height as usize) * 4 {
+        if need_cpu_copy && bgra_buf.len() < (enc.width as usize) * (enc.height as usize) * 4 {
             thread::sleep(Duration::from_millis(5));
             continue;
         }
 
         let stride = (frame_w as usize) * 4;
-        let st444_on = cfg.lossless_enabled.load(Ordering::Relaxed);
-        let roi_on = cfg.roi_enabled.load(Ordering::Relaxed);
-
         if idr_now {
             analyzer.invalidate_all();
         }
-        let analysis = if got_new_frame || idr_now {
-            Some(analyzer.analyze(&bgra_buf, enc.width, enc.height, false, &[]))
+        let analysis = if need_cpu_copy && (got_new_frame || idr_now) {
+            Some(analyzer.analyze(
+                &bgra_buf,
+                enc.width,
+                enc.height,
+                false,
+                if idr_now { &[] } else { &dirty_rects },
+            ))
         } else {
             None
         };
@@ -298,7 +333,16 @@ fn run_win_pipeline_loop(
         };
 
         let enc_t0 = Instant::now();
-        match enc.encode_bgra(&bgra_buf, stride, rois, idr_now) {
+        let enc_res = if use_gpu_enc {
+            if let Some(c) = cap.as_mut() {
+                c.encode_last_gpu(rois, idr_now)
+            } else {
+                enc.encode_bgra(&bgra_buf, stride, rois, idr_now)
+            }
+        } else {
+            enc.encode_bgra(&bgra_buf, stride, rois, idr_now)
+        };
+        match enc_res {
             Ok(Some((payload, is_kf))) => {
                 last_encode_time = Instant::now();
                 let encode_us = enc_t0.elapsed().as_micros() as u32;

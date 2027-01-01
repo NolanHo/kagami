@@ -19,8 +19,18 @@ use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use tokio::sync::broadcast;
 
+use crate::algo::tile_hybrid::TileRect;
 use crate::protocol::{AudioPacket, InputEvent};
 use crate::va_enc::VaRoiBox;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KagamiWinRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
 
 /// Maximum clipboard text payload synced across the control stream (256 KiB).
 pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
@@ -69,10 +79,29 @@ extern "C" {
     fn kagami_win_enc_destroy(enc: *mut KagamiWinEncoder);
 
     fn kagami_win_cap_create(out_w: *mut i32, out_h: *mut i32) -> *mut KagamiWinCapturer;
+    fn kagami_win_cap_init_gpu_enc(
+        cap: *mut KagamiWinCapturer,
+        fps: i32,
+        codec_id: i32,
+        bitrate_kbps: i32,
+        out_name: *mut c_char,
+        out_cap: i32,
+    ) -> i32;
+    fn kagami_win_cap_gpu_enc_set_bitrate(cap: *mut KagamiWinCapturer, bitrate_kbps: i32);
+    fn kagami_win_cap_encode_last_gpu(
+        cap: *mut KagamiWinCapturer,
+        rois: *const VaRoiBox,
+        num_rois: i32,
+        force_idr: i32,
+        out_data: *mut *mut u8,
+        out_len: *mut i32,
+        out_is_kf: *mut i32,
+    ) -> i32;
     fn kagami_win_cap_grab(
         cap: *mut KagamiWinCapturer,
         out_bgra: *mut u8,
         buf_bytes: i32,
+        need_cpu_copy: i32,
         timeout_ms: i32,
         out_w: *mut i32,
         out_h: *mut i32,
@@ -80,8 +109,30 @@ extern "C" {
         out_cursor_visible: *mut i32,
         out_cursor_name: *mut c_char,
         cursor_name_cap: i32,
+        out_dirty_rects: *mut KagamiWinRect,
+        max_dirty_rects: i32,
+        out_num_dirty: *mut i32,
     ) -> i32;
     fn kagami_win_cap_destroy(cap: *mut KagamiWinCapturer);
+
+    fn kagami_win_set_display_mode(
+        target_w: i32,
+        target_h: i32,
+        target_fps: i32,
+        out_w: *mut i32,
+        out_h: *mut i32,
+    ) -> i32;
+    fn kagami_win_restore_display_mode();
+    fn kagami_win_bench_gpu_zerocopy(
+        width: i32,
+        height: i32,
+        frames: i32,
+        codec_id: i32,
+        out_gpu_ms_per_frame: *mut f64,
+        out_cpu_ms_per_frame: *mut f64,
+        out_gpu_enc_name: *mut c_char,
+        name_cap: i32,
+    ) -> i32;
 
     fn kagami_win_mouse_move(x_norm: f32, y_norm: f32);
     fn kagami_win_mouse_move_rel(dx: f32, dy: f32);
@@ -220,12 +271,15 @@ pub struct GrabbedDesktop {
     pub changed: bool,
     pub cursor_visible: bool,
     pub cursor_name: String,
+    pub dirty_rects: Vec<TileRect>,
 }
 
 pub struct WinCapturer {
     raw: *mut KagamiWinCapturer,
     pub width: u32,
     pub height: u32,
+    pub gpu_enc_active: bool,
+    pub gpu_enc_name: String,
 }
 
 unsafe impl Send for WinCapturer {}
@@ -244,24 +298,114 @@ impl WinCapturer {
             raw,
             width: w.max(64) as u32,
             height: h.max(64) as u32,
+            gpu_enc_active: false,
+            gpu_enc_name: String::new(),
         })
     }
 
-    pub fn grab(&mut self, buf: &mut Vec<u8>, timeout_ms: u32) -> Result<GrabbedDesktop> {
-        let needed = (self.width as usize) * (self.height as usize) * 4;
-        if buf.len() < needed {
-            buf.resize(needed, 0);
+    pub fn try_init_gpu_encoder(&mut self, fps: u32, codec_id: i32, bitrate_kbps: u32) -> bool {
+        let mut name_buf = [0u8; 64];
+        let rc = unsafe {
+            kagami_win_cap_init_gpu_enc(
+                self.raw,
+                fps as i32,
+                codec_id,
+                bitrate_kbps as i32,
+                name_buf.as_mut_ptr() as *mut c_char,
+                name_buf.len() as i32,
+            )
+        };
+        if rc == 0 {
+            self.gpu_enc_active = true;
+            self.gpu_enc_name = unsafe {
+                CStr::from_ptr(name_buf.as_ptr() as *const c_char)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            true
+        } else {
+            self.gpu_enc_active = false;
+            false
+        }
+    }
+
+    pub fn set_gpu_bitrate_kbps(&mut self, bitrate_kbps: u32) {
+        if self.gpu_enc_active {
+            unsafe { kagami_win_cap_gpu_enc_set_bitrate(self.raw, bitrate_kbps as i32) };
+        }
+    }
+
+    pub fn encode_last_gpu(
+        &mut self,
+        rois: &[VaRoiBox],
+        force_idr: bool,
+    ) -> Result<Option<(Bytes, bool)>> {
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: i32 = 0;
+        let mut out_kf: i32 = 0;
+        let rc = unsafe {
+            kagami_win_cap_encode_last_gpu(
+                self.raw,
+                if rois.is_empty() {
+                    std::ptr::null()
+                } else {
+                    rois.as_ptr()
+                },
+                rois.len() as i32,
+                if force_idr { 1 } else { 0 },
+                &mut out_ptr,
+                &mut out_len,
+                &mut out_kf,
+            )
+        };
+        if rc == 1 {
+            return Ok(None);
+        }
+        if rc != 0 || out_ptr.is_null() || out_len <= 0 {
+            if !out_ptr.is_null() {
+                unsafe { kagami_win_free_buf(out_ptr) };
+            }
+            return Err(anyhow!("kagami_win_cap_encode_last_gpu failed (rc={rc})"));
+        }
+        let data = unsafe {
+            let slice = std::slice::from_raw_parts(out_ptr, out_len as usize);
+            let b = Bytes::copy_from_slice(slice);
+            kagami_win_free_buf(out_ptr);
+            b
+        };
+        Ok(Some((data, out_kf != 0)))
+    }
+
+    pub fn grab(
+        &mut self,
+        buf: &mut Vec<u8>,
+        need_cpu_copy: bool,
+        timeout_ms: u32,
+    ) -> Result<GrabbedDesktop> {
+        if need_cpu_copy {
+            let needed = (self.width as usize) * (self.height as usize) * 4;
+            if buf.len() < needed {
+                buf.resize(needed, 0);
+            }
         }
         let mut out_w = self.width as i32;
         let mut out_h = self.height as i32;
         let mut changed = 0i32;
         let mut cur_vis = 1i32;
         let mut cur_name = [0u8; 32];
+        let mut raw_dirty = [KagamiWinRect::default(); 64];
+        let mut num_dirty = 0i32;
+
         let rc = unsafe {
             kagami_win_cap_grab(
                 self.raw,
-                buf.as_mut_ptr(),
-                buf.len() as i32,
+                if need_cpu_copy {
+                    buf.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                if need_cpu_copy { buf.len() as i32 } else { 0 },
+                if need_cpu_copy { 1 } else { 0 },
                 timeout_ms as i32,
                 &mut out_w,
                 &mut out_h,
@@ -269,6 +413,9 @@ impl WinCapturer {
                 &mut cur_vis,
                 cur_name.as_mut_ptr() as *mut c_char,
                 cur_name.len() as i32,
+                raw_dirty.as_mut_ptr(),
+                raw_dirty.len() as i32,
+                &mut num_dirty,
             )
         };
         if rc != 0 {
@@ -281,6 +428,17 @@ impl WinCapturer {
                 .to_string_lossy()
                 .into_owned()
         };
+        let mut dirty_rects = Vec::with_capacity(num_dirty.max(0) as usize);
+        for r in &raw_dirty[..(num_dirty.clamp(0, 64) as usize)] {
+            if r.w > 0 && r.h > 0 && r.x >= 0 && r.y >= 0 {
+                dirty_rects.push(TileRect {
+                    x: r.x as u32,
+                    y: r.y as u32,
+                    w: r.w as u32,
+                    h: r.h as u32,
+                });
+            }
+        }
         Ok(GrabbedDesktop {
             width: self.width,
             height: self.height,
@@ -291,8 +449,112 @@ impl WinCapturer {
             } else {
                 cname
             },
+            dirty_rects,
         })
     }
+}
+
+pub fn set_display_mode(width: u32, height: u32, fps: u32) -> Result<(u32, u32)> {
+    let mut ow = 0i32;
+    let mut oh = 0i32;
+    let rc = unsafe {
+        kagami_win_set_display_mode(width as i32, height as i32, fps as i32, &mut ow, &mut oh)
+    };
+    if rc == 0 {
+        Ok((ow.max(64) as u32, oh.max(64) as u32))
+    } else {
+        Err(anyhow!("ChangeDisplaySettingsExW failed (rc={rc})"))
+    }
+}
+
+pub fn restore_display_mode() {
+    unsafe { kagami_win_restore_display_mode() };
+}
+
+/// Runs the on-device Windows D3D11 Zero-Copy VideoProcessor + AMF/NVENC/QSV benchmark
+/// directly comparing Zero-Copy VRAM encode vs CPU `sws_scale` + ST-444 dirty-rect latency.
+pub fn run_win_gpu_benchmark() -> Result<()> {
+    use crate::algo::st444::ContentClassifier;
+    use std::time::Instant;
+
+    println!("=== Kagami Windows 11 Host GPU Zero-Copy vs CPU-Copy & Dirty-Rect Benchmark ===");
+    for &(w, h, codec_id, label) in &[
+        (1920i32, 1080i32, 1i32, "HEVC"),
+        (1920i32, 1080i32, 0i32, "H.264"),
+        (2560i32, 1600i32, 1i32, "HEVC"),
+    ] {
+        let mut gpu_ms = 0.0f64;
+        let mut cpu_ms = 0.0f64;
+        let mut name_buf = [0u8; 64];
+        let rc = unsafe {
+            kagami_win_bench_gpu_zerocopy(
+                w,
+                h,
+                60,
+                codec_id,
+                &mut gpu_ms,
+                &mut cpu_ms,
+                name_buf.as_mut_ptr() as *mut c_char,
+                name_buf.len() as i32,
+            )
+        };
+        let gpu_name = unsafe {
+            CStr::from_ptr(name_buf.as_ptr() as *const c_char)
+                .to_string_lossy()
+                .into_owned()
+        };
+        if rc == 0 {
+            let speedup = if gpu_ms > 0.01 { cpu_ms / gpu_ms } else { 1.0 };
+            println!(
+                "  [{w}x{h} {label}] CPU sws_scale+encode: {cpu_ms:.2} ms ({:.1} fps)  |  GPU Zero-Copy ({gpu_name}): {gpu_ms:.2} ms ({:.1} fps)  ->  {speedup:.2}x faster",
+                1000.0 / cpu_ms.max(0.01),
+                1000.0 / gpu_ms.max(0.01)
+            );
+        } else {
+            println!(
+                "  [{w}x{h} {label}] CPU sws_scale+encode: {cpu_ms:.2} ms (GPU zero-copy rc={rc})"
+            );
+        }
+    }
+
+    // Measure ST-444 Full-Frame vs DXGI Dirty-Rect (128x64 typing cursor box) CPU cost at 1920x1080
+    let (w, h) = (1920u32, 1080u32);
+    let mut frame = vec![24u8; (w * h * 4) as usize];
+    for y in 120..184 {
+        for x in 120..248 {
+            let off = ((y * w + x) * 4) as usize;
+            frame[off] = 240;
+            frame[off + 1] = 240;
+            frame[off + 2] = 250;
+            frame[off + 3] = 255;
+        }
+    }
+    let mut cls = ContentClassifier::new();
+    let _ = cls.analyze(&frame, w, h, false, &[]);
+
+    let t_full = Instant::now();
+    for _ in 0..30 {
+        cls.invalidate_all();
+        let _ = cls.analyze(&frame, w, h, false, &[]);
+    }
+    let full_ms = t_full.elapsed().as_secs_f64() * 1000.0 / 30.0;
+
+    let dirty = [TileRect {
+        x: 120,
+        y: 120,
+        w: 128,
+        h: 64,
+    }];
+    let t_dirty = Instant::now();
+    for _ in 0..200 {
+        let _ = cls.analyze(&frame, w, h, false, &dirty);
+    }
+    let dirty_ms = t_dirty.elapsed().as_secs_f64() * 1000.0 / 200.0;
+    println!(
+        "  [1920x1080 ST-444 Classify] Full-frame scan: {full_ms:.2} ms  |  DXGI Dirty-Rect (128x64 typing): {dirty_ms:.3} ms  ->  {:.1}x faster",
+        full_ms / dirty_ms.max(0.001)
+    );
+    Ok(())
 }
 
 impl Drop for WinCapturer {

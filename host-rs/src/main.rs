@@ -142,6 +142,10 @@ struct Args {
     #[arg(long, default_value_t = false)]
     bench_dmabuf: bool,
 
+    /// Run built-in Windows D3D11 Zero-Copy VideoProcessor + AMF/NVENC vs CPU benchmark
+    #[arg(long, default_value_t = false)]
+    bench_win_gpu: bool,
+
     /// Run zero-human full-stack automated E2E QA suite against a live kagami-host daemon
     #[arg(long, default_value_t = false)]
     qa_suite: bool,
@@ -369,11 +373,8 @@ impl DaemonState {
             (16_000u32, 30_000u32)
         };
         let effective_bitrate = self.default_bitrate.max(res_default_kbps);
-        let initial_lossless = if is_fps || is_live_desktop {
-            false
-        } else {
-            self.default_lossless
-        };
+        // Enable ST-444 4:4:4 crisp text by default on Desktop & UI apps to beat Windows RDP AVC444v2
+        let initial_lossless = if is_fps { false } else { self.default_lossless };
         let lossless_enabled = Arc::new(AtomicBool::new(initial_lossless));
         let roi_enabled = Arc::new(AtomicBool::new(!is_fps));
         let cursor_overlay = Arc::new(AtomicBool::new(false));
@@ -842,6 +843,14 @@ async fn main() -> Result<()> {
     }
     if args.bench_dmabuf {
         return run_dmabuf_benchmark();
+    }
+    if args.bench_win_gpu {
+        #[cfg(target_os = "windows")]
+        return crate::win::run_win_gpu_benchmark();
+        #[cfg(not(target_os = "windows"))]
+        return Err(anyhow!(
+            "--bench-win-gpu is only available on Windows hosts"
+        ));
     }
     if args.qa_suite {
         return qa_suite::run_qa_suite(args.qa_target).await;
@@ -1497,6 +1506,17 @@ async fn handle_client(
                                         {
                                             warn!(error = %e, "Dynamic resize failed");
                                         }
+                                    }
+                                }
+                                #[cfg(target_os = "windows")]
+                                {
+                                    let _ = scale;
+                                    if let Some(s) = att.lock().await.session.as_ref() {
+                                        s.media.resize_display(
+                                            u32::from(width),
+                                            u32::from(height),
+                                            s.info.fps,
+                                        );
                                     }
                                 }
                             }

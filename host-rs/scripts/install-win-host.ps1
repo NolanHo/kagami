@@ -7,8 +7,20 @@ param(
     [string]$BinaryPath = "",
     [int]$Port = 48910,
     [string]$Codec = "hevc",
-    [switch]$StartService
+    [switch]$StartService,
+    [switch]$ReattachConsole
 )
+
+if ($ReattachConsole) {
+    # Reattach an active or disconnected RDP user session back to the local GPU console
+    # so DXGI Desktop Duplication runs at native 60-120 Hz instead of RDP's 32 Hz virtual adapter.
+    $line = (qwinsta | Select-String $env:USERNAME | Select-Object -First 1).ToString()
+    if ($line -match "\b(\d+)\b") {
+        $sid = $Matches[1]
+        Write-Host "[kagami-host-win] Reattaching session $sid ($env:USERNAME) to hardware console..." -ForegroundColor Cyan
+        & tscon $sid /dest:console
+    }
+}
 
 $ErrorActionPreference = "Stop"
 $InstallDir = Join-Path $env:LOCALAPPDATA "KagamiHost"

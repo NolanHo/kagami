@@ -138,14 +138,15 @@ cargo build --release
 ./target/release/kagami-host --bind 0.0.0.0:48910 --codec hevc
 ```
 
-**Windows 11** (`kagami-host.exe` — Rust + C++17 DXGI Desktop Duplication, AMD AMF / NVIDIA NVENC / Intel QSV / MediaFoundation hardware encode, ST-444 4:4:4, WASAPI Loopback Opus, `SendInput` & Clipboard):
+**Windows 11** (`kagami-host.exe` — Rust + C++17 Zero-Copy DXGI Desktop Duplication → `ID3D11VideoProcessor` BGRA→NV12 BT.709 → `AV_PIX_FMT_D3D11` AMD AMF / NVIDIA NVENC / Intel QSV hardware encode, DXGI `GetFrameDirtyRects` hardware damage tracking, dynamic `ChangeDisplaySettingsExW` client-driven resize, ST-444 4:4:4 crisp desktop text, WASAPI Loopback 48 kHz Opus, `SendInput` & Clipboard):
 
 ```powershell
 # Build natively on Windows (MSVC/MinGW) or cross-compile from Linux (`--target x86_64-pc-windows-gnu`)
 cd host-rs
 cargo build --release
-.\scripts\install-win-host.ps1
-& "$env:LOCALAPPDATA\KagamiHost\kagami-host.exe" --bind 0.0.0.0:48910 --codec hevc
+.\scripts\install-win-host.ps1 -StartService
+# Optional: benchmark D3D11 zero-copy GPU encode vs CPU sws_scale & DXGI dirty-rect ST-444 latency
+& "$env:LOCALAPPDATA\KagamiHost\kagami-host.exe" --bench-win-gpu
 ```
 
 ### 2. Build, Test & Install Native macOS Cloud App Client (`client-apple` on macOS)

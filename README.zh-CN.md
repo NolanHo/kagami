@@ -142,14 +142,15 @@ cargo build --release
 ./target/release/kagami-host --bind 0.0.0.0:48910 --codec hevc
 ```
 
-**Windows 11**（`kagami-host.exe` — 纯 Rust + C++17，支持 DXGI 桌面采集、AMD AMF / NVIDIA NVENC / Intel QSV / MediaFoundation 硬件编码、ST-444 4:4:4、WASAPI 回环 Opus 音频、`SendInput` 内核键鼠注入与原生双向剪贴板）：
+**Windows 11**（`kagami-host.exe` — 纯 Rust + C++17，支持 DXGI 零拷贝桌面采集 → `ID3D11VideoProcessor` VRAM 内 BGRA→NV12 BT.709 → `AV_PIX_FMT_D3D11` AMD AMF / NVIDIA NVENC / Intel QSV 零拷贝硬编、DXGI `GetFrameDirtyRects` 硬件脏矩形增量追踪、客户端驱动的 `ChangeDisplaySettingsExW` 动态分辨率切换、桌面默认开启 ST-444 4:4:4 锐利文字、WASAPI 回环 48 kHz Opus 音频、`SendInput` 内核键鼠注入与原生双向剪贴板）：
 
 ```powershell
 # 可在 Windows 本机编译（MSVC/MinGW）或从 Linux 交叉编译（--target x86_64-pc-windows-gnu）
 cd host-rs
 cargo build --release
-.\scripts\install-win-host.ps1
-& "$env:LOCALAPPDATA\KagamiHost\kagami-host.exe" --bind 0.0.0.0:48910 --codec hevc
+.\scripts\install-win-host.ps1 -StartService
+# 可选：实机测试 D3D11 零拷贝硬编 vs CPU sws_scale 以及 DXGI 脏矩形 ST-444 加速比
+& "$env:LOCALAPPDATA\KagamiHost\kagami-host.exe" --bench-win-gpu
 ```
 
 ### 2. 编译、测试与安装 macOS 原生客户端（`client-apple`）
