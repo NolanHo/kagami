@@ -86,10 +86,13 @@ Maximum control message size: `1 MiB`.
   ```json
   {"type": "launch_app", "app_id": "l4d2", "width": 1600, "height": 900, "fps": 60, "codec": "hevc", "audio": true}
   ```
-- **Live Dynamic Resize (Client → Host)**:
+- **Live Dynamic Resize with Retina Scale (Client → Host)**:
   ```json
-  {"type": "resize_session", "width": 1920, "height": 1080}
+  {"type": "resize_session", "width": 3024, "height": 1964, "scale": 2.0}
   ```
+- **Rootless Multi-Window Lifecycle (Host → Client)**: `window_opened`, `window_updated`, `window_closed` (`window_id`, `title`, `app_id`, `x`, `y`, `width`, `height`)
+- **Rootless Multi-Window Control (Client → Host)**: `resize_window`, `close_window`, `focus_window`
+- **Zero-Latency Cursor Shape Sync (Host → Client)**: `cursor_shape` (`visible`, `hash`, `named`, `width`, `height`, `hotspot_x`, `hotspot_y`, `rgba_base64`)
 - **Stop / Detach (Client → Host)**: `{"type": "stop_session"}` / `{"type": "detach_session"}`
 - **Host Notifications**: `session_started`, `session_stopped`, `session_error`
 
@@ -103,9 +106,9 @@ Maximum control message size: `1 MiB`.
   ```json
   {"type": "set_transport_mode", "use_datagram_fec": true, "fec_overhead_pct": 15}
   ```
-- **Client Network Feedback (Client → Host, ~500 ms)**:
+- **Client Network & VSync PLL Feedback (Client → Host, ~200 ms)**:
   ```json
-  {"type": "network_feedback", "rtt_ms": 4.5, "delay_gradient_ms": 0.3, "packet_loss_pct": 0.0, "recv_fps": 60.0}
+  {"type": "network_feedback", "rtt_ms": 3.5, "delay_gradient_ms": 0.2, "packet_loss_pct": 0.0, "mean_burst_len": 1.0, "recv_fps": 60.0, "vsync_phase_error_ms": 2.0, "display_hz": 120.0}
   ```
 - **Host mini-GCC Rate Update (Host → Client)**:
   ```json
@@ -129,10 +132,13 @@ Offset  Size  Type     Field
                          0 = H264_ANNEXB (Annex-B NAL units; SPS+PPS on IDR)
                          1 = HEVC_ANNEXB (Annex-B NAL units; VPS+SPS+PPS on IDR)
                          2 = LOSSLESS_PNG (full-frame or cropped 64×64 hybrid tile patch)
+                         3 = AV1_OBU (AV1 OBU temporal unit; Sequence Header on keyframe)
+                         4 = ST444_CHROMA (Selective 4:4:4 QOI-CbCr chroma tiles for Metal fusion)
 2       1     u8       flags:
                          bit 0 (0x01) = KEYFRAME (IDR / independent frame)
                          bit 1 (0x02) = FULL_FRAME (clear for cropped partial tile patch)
                          bit 2 (0x04) = STILL_REFINEMENT
+                         bit 3 (0x08) = TEMPORAL_DISPOSABLE (SVC T2 non-reference frame)
 3       1     u8       reserved = 0
 4       8     u64_be   frame_id (monotonic counter)
 12      8     u64_be   capture_ts_us (host monotonic clock in microseconds)

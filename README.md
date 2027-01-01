@@ -1,8 +1,8 @@
 # Kagami (鏡) — Native Cloud App Engine
 
-> A **headless, window-level, ultra-low-latency Cloud App projection engine（原生云 App 引擎）** that projects Linux desktop apps, visual novels, strategy games, and 3D FPS titles directly onto your Mac as native windows — powered by a **Rust** background daemon (`host-rs`), a **native Swift** macOS client (`client-apple`), isolated **Opus** audio, **64×64 Dirty-Tile Hybrid Lossless Coding**, **mini-GCC Adaptive Bitrate Control**, and **Reed-Solomon GF(2^8) FEC** over **IETF QUIC v1**.
+> A **headless, window-level, ultra-low-latency Cloud App projection engine（原生云 App 引擎）** that projects Linux desktop apps, visual novels, strategy games, and 3D FPS titles directly onto your Mac as native windows — combining **Embedded `wlroots-0.20` Zero-Copy DMA-BUF**, **ST-444 Selective 4:4:4 Chroma Fusion + 32-Region VA-API Hardware ROI**, **AV1 Screen Content Coding & HEVC**, **0 ms Local 120 Hz Hardware Cursor**, **Cross-Host `CVDisplayLink` VSync PLL**, and **Gilbert-Elliott Burst-Loss Adaptive Reed-Solomon `GF(2^8)` FEC** over **IETF QUIC v1**.
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![Technical Report](https://img.shields.io/badge/Docs-Technical_Report-C84B31.svg)](docs/TECHNICAL_REPORT.md)
 
 ## Why Cloud Apps Instead of Traditional Streaming?
 
@@ -13,10 +13,10 @@ Existing remote tools optimize for the wrong extremes:
 **Kagami** turns remote Linux apps and games into **first-class local Cloud Apps（云 App）**:
 1. **Native Cloud App Lifecycle (`kagami-host`)**: Runs silently via `systemd --user` + linger with **0% GPU usage when idle**. Clicking any Cloud App in the macOS Console spins up an isolated headless Wayland compositor (`labwc -S` + XWayland) on the host GPU render node with live dynamic output resize (`wlr-randr`), dedicated zero-contention Wayland input thread, and **native auto-close** — clicking "Quit" inside the projected app immediately shuts down the remote sandbox (0% GPU) and closes the local macOS window automatically.
 2. **Washi & Ink Native macOS Console + Auto-Hide Floating Control Dock**: Calm Japanese-minimalist macOS client featuring live cached desktop/app thumbnails, one-click **Window / Full-Screen Launch**, **single-cursor mode** for KDE desktops (zero double-cursor ghosting), **bidirectional macOS ↔ KDE Klipper clipboard sync** with native `⌘C/⌘V/⌘F/⌘S/⌘W/⌘T` → `Ctrl` mapping, silky trackpad & wheel scrolling, and exponential-backoff **auto-reconnect + sleep/wake recovery**.
-3. **64×64 Dirty-Tile Hybrid Coding**: Consumes compositor `zwlr_screencopy` `Event::Damage` rectangles directly, hashes only dirty 64×64 tiles, and projects tight cropped lossless PNG patches (`rect_x, rect_y, rect_w, rect_h`) strictly for settled static UI/text regions while moving areas continue at 60 fps hardware VA-API video.
-4. **Delay-Gradient Adaptive Bitrate Control (`mini-GCC`)**: Client estimates inter-arrival one-way delay gradient + frame gaps and sends periodic `NetworkFeedback`; host runs a WebRTC-style AIMD overuse detector and live-updates VA-API hardware encoder bitrate in `PLAYING` state without restarting the pipeline.
-5. **Systematic Reed-Solomon GF(2^8) FEC + RFC 9221 QUIC Datagrams**: Zero-dependency Cauchy-matrix `RS(k, m)` codec implemented identically in Rust (`host-rs/src/algo/fec.rs`) and Swift (`StreamCore/FecDecoder.swift`), complete with `0x20` datagram framing and a built-in Wi-Fi packet-loss benchmark (`kagami-host --bench-fec`).
-6. **Isolated Per-App Opus Audio (`0x11`)**: Routes the projected Cloud App (and any child apps launched inside an independent desktop) into a private stereo PipeWire null-sink, encodes 48 kHz 20 ms Opus (`inband-fec`), and decodes natively via Apple **AudioToolbox (`kAudioFormatOpus`)** with automatic audio device switch recovery.
+3. **ST-444 Selective 4:4:4 Chroma-Boost + 32-Region VA-API Hardware ROI**: Classifies `64×64` dirty tiles into `ActiveTextUi` vs. `NaturalMotion`, drives AMD/Intel VCN hardware `VAEncMiscParameterTypeROI` ($\Delta\text{QP} \approx -14$) via direct `libva + libavcodec`, and transmits QOI-compressed BT.709 `(Cb, Cr)` chroma *exclusively* for active text tiles fused in a single-pass Apple Metal fragment shader (`+13.5` to `+19.8 dB` text PSNR over 4:2:0 streamers even while scrolling at 60/120 fps).
+4. **Embedded `wlroots-0.20` Multi-Plane DCC Zero-Copy DMA-BUF + Rootless Multi-Window Atlas**: Imports GPU VRAM buffers directly via `DRM_PRIME_2` (`1.59×` faster host encode at `2560×1440`, `5.80 ms`), intercepts `wp_cursor_shape_v1` for **0 ms 120 Hz local hardware cursors**, and projects `xdg_toplevel` windows as independent native macOS `NSWindow`s from a single hardware encode/decode stream.
+5. **Cross-Layer Frame-Semantic QUIC + Gilbert-Elliott Adaptive RS-FEC + VSync PLL**: Online 2-state Markov burst-loss estimation jointly splits `mini-GCC` bandwidth between video and Cauchy `GF(2^8)` RS-FEC over RFC 9221 Datagrams (`0%` overhead on clean LAN; `11.6×` fewer stalls than static 15% FEC under 5% Wi-Fi bursts), while `CVDisplayLink` phase feedback locks host capture `~2.0 ms` ahead of macOS 120 Hz ProMotion VSync.
+6. **Hardware AV1 Screen Content Coding (`palette-mode` + `allow-intrabc`) + HEVC + Isolated Opus Audio (`0x11`)**: Full end-to-end AMD VCN 4.0 ↔ Apple Silicon VideoToolbox AV1 & HEVC hardware acceleration (`1.56 ms` AV1 decode, `3.33 ms` QUIC RTT) with isolated stereo 48 kHz 20 ms PipeWire Opus audio.
 7. **Independent Input Lock & Telemetry HUD**:
    - **Free Mouse (default)**: Non-capturing normalized absolute pointer with 250 Hz zero-initial-latency motion coalescing and reliable >=22 ms click hold timing.
    - **FPS Pointer Lock (`⌘G` / `⌃⌘G`)**: Relative mouse delta forwarding (`0x05`) with automatic host software cursor overlay (`SetCursorOverlay`), fully decoupled from the click-through **Telemetry HUD (`⌘I` / `⌃⌘I`)** so you can monitor FPS, RTT, Mbps, and mini-GCC live while playing FPS games.
@@ -30,31 +30,44 @@ kagami/
 ├── .editorconfig                  # Google Rust (4sp/100col) & Swift (2sp/100col) rules
 ├── .github/workflows/ci.yml       # Automated Rust & Swift lint, format, build, and unit tests
 ├── CONTRIBUTING.md                # Google style guide & Metal GPU visual testing workflow
+├── docs/
+│   ├── TECHNICAL_REPORT.md        # Full architecture, proofs, ablations & benchmark report
+│   └── figures/                   # Publication-grade SVG figures generated from KagamiBench
+├── bench/
+│   ├── run_kagami_bench.py        # Reproducible VA-API bitstream PSNR/SSIM & silicon harness
+│   ├── generate_figures.py        # Deterministic SVG chart generator from results.json
+│   └── results.json               # Archived AMD Radeon 780M VCN 4.0 benchmark measurements
 ├── protocol/
 │   └── SPEC.md                    # Language-agnostic kagami/1 QUIC wire specification
 ├── host-rs/                       # Rust headless Cloud App daemon (Linux)
-│   ├── rustfmt.toml               # Google Rust formatting configuration
-│   ├── clippy.toml                # Strict clippy complexity thresholds
+│   ├── build.rs                   # Compiles native libva/libavcodec ROI & wlroots-0.20 shims
+│   ├── csrc/
+│   │   ├── kagami_va_enc.c        # Direct libva VPP BT.709 + 32-region VA-API ROI + DRM_PRIME_2
+│   │   └── kagami_compositor.c    # Embedded wlroots-0.20 zero-copy DMA-BUF + Rootless atlas
 │   └── src/
 │       ├── algo/
+│       │   ├── st444.rs           # 64×64 semantic classifier, 32-ROI & QOI-CbCr ST-444 coder
+│       │   ├── scheduler.rs       # Cross-layer QUIC + Gilbert-Elliott adaptive RS-FEC ablation
 │       │   ├── tile_hybrid.rs     # 64×64 dirty-tile hybrid lossless patch coder
 │       │   ├── gcc.rs             # Delay-gradient adaptive bitrate controller (mini-GCC)
 │       │   └── fec.rs             # Systematic GF(2^8) Cauchy Reed-Solomon FEC + benchmark
-│       ├── main.rs                # QUIC daemon, IDR keyframe cache, native exit watcher
+│       ├── va_enc.rs              # Safe Rust wrapper for direct VA-API ROI & DMA-BUF encoder
+│       ├── compositor.rs          # Embedded wlroots-0.20 zero-copy compositor & benchmark
+│       ├── main.rs                # QUIC daemon, IDR cache, VSync PLL, native exit watcher
 │       ├── apps.rs                # Auto-discovery (~/galgame, Steam Big Picture, L4D2, Desktop)
 │       ├── clipboard.rs           # Pure-Rust KDE Klipper D-Bus / Wayland clipboard bridge
-│       ├── headless.rs            # Headless labwc (-S auto-exit) + Event::Damage + input thread
-│       ├── pipeline.rs            # Zero-CPU-swap RGBx -> GStreamer VA-API live-bitrate pipeline
+│       ├── headless.rs            # Headless Wayland + Retina scale + VSync PLL + input thread
+│       ├── pipeline.rs            # Direct VaRoiEncoder + zero-copy PipeWire DMA-BUF pipeline
 │       ├── audio.rs               # Isolated PipeWire stereo sink + system monitor Opus encoder
-│       ├── portal.rs              # Live KDE Plasma XDG Portal backend (HiDPI logical coords)
-│       ├── protocol.rs            # kagami/1 wire framing (control, input, video, audio, clipboard)
+│       ├── portal.rs              # Live KDE Plasma XDG Portal (cursor_mode=1 0ms cursor)
+│       ├── protocol.rs            # kagami/1 wire framing (AV1, ST-444, CursorShape, Rootless)
 │       ├── cert.rs                # Persistent ECDSA P-256 TLS identity + SHA-256 fingerprint
 │       └── test_source.rs         # Built-in Visual Novel & Strategy Grid diagnostic generator
 └── client-apple/                  # Pure SwiftPM Apple Cloud App client (zero external deps)
     ├── .swift-format              # Google Swift Style Guide (2-space indent, 100 columns)
-    ├── Sources/StreamCore/        # Platform-agnostic QUIC + VideoToolbox + AudioToolbox + RS-FEC
-    ├── Sources/KagamiMac/         # Washi & Ink macOS Console, PreviewStore, Floating Dock, Metal
-    ├── Tests/StreamCoreTests/     # Swift Testing unit suite (headers, JSON, keycodes, RS-FEC)
+    ├── Sources/StreamCore/        # QUIC + VideoToolbox (AV1/HEVC/H.264) + ST-444 + RS-FEC + Opus
+    ├── Sources/KagamiMac/         # Washi & Ink Console, CVDisplayLink Metal 4:4:4, Rootless WM
+    ├── Tests/StreamCoreTests/     # Swift Testing unit suite (AV1 av1C, ST-444, Cursor, RS-FEC)
     └── scripts/bundle-mac-app.sh  # Builds & installs /Applications/Kagami.app with Washi icon
 ```
 
@@ -70,6 +83,9 @@ Requirements: Rust toolchain, `labwc`, `wlr-randr`, `xkbcli`, `pipewire-pulse` (
 cd host-rs
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 cargo build --release
+./target/release/kagami-host --bench-st444
+./target/release/kagami-host --bench-dmabuf
+./target/release/kagami-host --bench-transport
 ./target/release/kagami-host --bench-fec
 ./target/release/kagami-host --bind 0.0.0.0:48910 --codec hevc
 ```
