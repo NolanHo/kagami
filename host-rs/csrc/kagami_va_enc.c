@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
@@ -383,26 +384,57 @@ int kagami_va_encode_cpu(KagamiVaEncoder *e, const uint8_t *pixels, int stride, 
                                  out_is_keyframe);
 }
 
-int kagami_va_encode_dmabuf(KagamiVaEncoder *e, int dmabuf_fd, uint32_t stride, uint32_t drm_fourcc,
-                            uint64_t modifier, const KagamiRoiBox *rois, int num_rois,
-                            int force_idr, uint8_t **out_data, int *out_len, int *out_is_keyframe) {
-  if (!e || dmabuf_fd < 0) return -1;
+static uint32_t drm_fourcc_to_va_fourcc(uint32_t drm_fourcc) {
+  // DRM_FORMAT_XRGB8888 ('XR24' = 0x34325258) -> VA_FOURCC_BGRX
+  // DRM_FORMAT_ARGB8888 ('AR24' = 0x34325241) -> VA_FOURCC_BGRA
+  // DRM_FORMAT_XBGR8888 ('XB24' = 0x34324258) -> VA_FOURCC_RGBX
+  // DRM_FORMAT_ABGR8888 ('AB24' = 0x34324241) -> VA_FOURCC_RGBA
+  switch (drm_fourcc) {
+    case 0x34325258u: return VA_FOURCC_BGRX;
+    case 0x34325241u: return VA_FOURCC_BGRA;
+    case 0x34324258u: return VA_FOURCC_RGBX;
+    case 0x34324241u: return VA_FOURCC_RGBA;
+    default: return VA_FOURCC_BGRX;
+  }
+}
+
+typedef struct {
+  int32_t fds[4];
+  uint32_t offsets[4];
+  uint32_t strides[4];
+  uint32_t n_planes;
+  uint32_t drm_fourcc;
+  uint64_t modifier;
+} KagamiDmabufDesc;
+
+int kagami_va_encode_dmabuf(KagamiVaEncoder *e, const KagamiDmabufDesc *dma,
+                            const KagamiRoiBox *rois, int num_rois, int force_idr,
+                            uint8_t **out_data, int *out_len, int *out_is_keyframe) {
+  if (!e || !dma || dma->n_planes == 0 || dma->n_planes > 4 || dma->fds[0] < 0) return -1;
+
+  uint32_t va_fourcc = drm_fourcc_to_va_fourcc(dma->drm_fourcc);
 
   VADRMPRIMESurfaceDescriptor desc;
   memset(&desc, 0, sizeof(desc));
-  desc.fourcc = drm_fourcc;
+  desc.fourcc = va_fourcc;
   desc.width = (uint32_t)e->width;
   desc.height = (uint32_t)e->height;
-  desc.num_objects = 1;
-  desc.objects[0].fd = dmabuf_fd;
-  desc.objects[0].size = stride * (uint32_t)e->height;
-  desc.objects[0].drm_format_modifier = modifier;
+  desc.num_objects = dma->n_planes;
   desc.num_layers = 1;
-  desc.layers[0].drm_format = drm_fourcc;
-  desc.layers[0].num_planes = 1;
-  desc.layers[0].object_index[0] = 0;
-  desc.layers[0].offset[0] = 0;
-  desc.layers[0].pitch[0] = stride;
+  desc.layers[0].drm_format = dma->drm_fourcc;
+  desc.layers[0].num_planes = dma->n_planes;
+
+  for (uint32_t p = 0; p < dma->n_planes; ++p) {
+    off_t bo_size = lseek(dma->fds[p], 0, SEEK_END);
+    uint32_t min_sz = dma->offsets[p] + dma->strides[p] * (uint32_t)e->height;
+    if (bo_size < (off_t)min_sz) bo_size = (off_t)min_sz;
+    desc.objects[p].fd = dma->fds[p];
+    desc.objects[p].size = (uint32_t)bo_size;
+    desc.objects[p].drm_format_modifier = dma->modifier;
+    desc.layers[0].object_index[p] = p;
+    desc.layers[0].offset[p] = dma->offsets[p];
+    desc.layers[0].pitch[p] = dma->strides[p];
+  }
 
   VASurfaceAttrib attribs[2];
   memset(attribs, 0, sizeof(attribs));
@@ -420,6 +452,10 @@ int kagami_va_encode_dmabuf(KagamiVaEncoder *e, int dmabuf_fd, uint32_t stride, 
   VAStatus st = vaCreateSurfaces(e->va_dpy, VA_RT_FORMAT_RGB32, (unsigned int)e->width,
                                  (unsigned int)e->height, &prime_surf, 1, attribs, 2);
   if (st != VA_STATUS_SUCCESS) {
+    fprintf(stderr,
+            "[kagami_va] vaCreateSurfaces DRM_PRIME_2 failed: %s (st=%d fourcc=0x%08x planes=%u mod=0x%llx)\n",
+            vaErrorStr(st), st, dma->drm_fourcc, dma->n_planes,
+            (unsigned long long)dma->modifier);
     return -20;
   }
 

@@ -21,6 +21,8 @@ private let metalShaderSource = """
   struct Uniforms {
       float2 scale;
       float2 texSize;
+      float2 uvOrigin;
+      float2 uvSize;
       float pixelExact;
       float st444Active;
   };
@@ -40,7 +42,7 @@ private let metalShaderSource = """
       };
       VertexOut out;
       out.position = float4(pos[vid] * u.scale, 0.0, 1.0);
-      out.texCoord = uv[vid];
+      out.texCoord = u.uvOrigin + uv[vid] * u.uvSize;
       return out;
   }
 
@@ -88,6 +90,8 @@ private let metalShaderSource = """
 private struct Uniforms {
   var scale: SIMD2<Float>
   var texSize: SIMD2<Float>
+  var uvOrigin: SIMD2<Float>
+  var uvSize: SIMD2<Float>
   var pixelExact: Float
   var st444Active: Float
 }
@@ -175,6 +179,9 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     }
   }
   public var isDesktopSession: Bool = false
+  /// Normalized atlas crop region for Rootless Multi-Window projection (full frame = 0..1).
+  public var uvOrigin: SIMD2<Float> = SIMD2<Float>(0, 0)
+  public var uvSize: SIMD2<Float> = SIMD2<Float>(1, 1)
 
   public var onInput: ((InputPacket) -> Void)?
   public var onToggleHud: (() -> Void)?
@@ -783,10 +790,12 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
           }
         }
         let isExact =
-          abs(viewW - Float(vw)) <= 1.5 && abs(viewH - Float(vh)) <= 1.5
+          abs(viewW - Float(vw) * uvSize.x) <= 1.5 && abs(viewH - Float(vh) * uvSize.y) <= 1.5
         var uniforms = Uniforms(
           scale: scale,
           texSize: SIMD2<Float>(Float(max(vw, 1)), Float(max(vh, 1))),
+          uvOrigin: uvOrigin,
+          uvSize: uvSize,
           pixelExact: isExact ? 1.0 : 0.0,
           st444Active: useSt444 ? 1.0 : 0.0
         )

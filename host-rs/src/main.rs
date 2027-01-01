@@ -13,6 +13,7 @@ mod apps;
 mod audio;
 mod cert;
 mod clipboard;
+mod compositor;
 mod headless;
 mod pipeline;
 mod portal;
@@ -40,6 +41,7 @@ use crate::algo::st444::run_st444_benchmark;
 use crate::apps::{discover_apps, AppLaunchKind, AppSpec};
 use crate::audio::AudioSession;
 use crate::clipboard::{read_host_clipboard, write_host_clipboard, MAX_CLIPBOARD_BYTES};
+use crate::compositor::run_dmabuf_benchmark;
 use crate::headless::{HeadlessInputHandle, HeadlessLaunchSpec, HeadlessRunner};
 use crate::pipeline::{
     detect_best_encoder_name, CaptureConfig, MediaPipeline, PipelineConfig, VideoCodec,
@@ -106,6 +108,10 @@ struct Args {
     /// Run built-in 4-way Cross-Layer QUIC vs TCP/RDP/Fixed-FEC Wi-Fi burst-loss ablation
     #[arg(long, default_value_t = false)]
     bench_transport: bool,
+
+    /// Run built-in embedded wlroots-0.20 Zero-Copy DMA-BUF vs CPU-Copy VA-API benchmark
+    #[arg(long, default_value_t = false)]
+    bench_dmabuf: bool,
 }
 
 #[derive(Clone)]
@@ -659,6 +665,9 @@ async fn main() -> Result<()> {
     }
     if args.bench_transport {
         return run_transport_benchmark();
+    }
+    if args.bench_dmabuf {
+        return run_dmabuf_benchmark();
     }
     let config_dir = default_config_dir();
     let identity = cert::load_or_generate(&config_dir, &args.san_ip)?;

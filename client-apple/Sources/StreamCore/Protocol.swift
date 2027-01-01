@@ -320,6 +320,54 @@ public struct CursorShapeMessage: Codable, Sendable {
   }
 }
 
+public struct RootlessWindowDescriptor: Codable, Equatable, Sendable {
+  public let windowId: UInt32
+  public let title: String
+  public let appId: String
+  public let x: Int32
+  public let y: Int32
+  public let width: UInt16
+  public let height: UInt16
+
+  private enum CodingKeys: String, CodingKey {
+    case windowId = "window_id"
+    case title
+    case appId = "app_id"
+    case x
+    case y
+    case width
+    case height
+  }
+
+  public init(
+    windowId: UInt32,
+    title: String,
+    appId: String = "",
+    x: Int32,
+    y: Int32,
+    width: UInt16,
+    height: UInt16
+  ) {
+    self.windowId = windowId
+    self.title = title
+    self.appId = appId
+    self.x = x
+    self.y = y
+    self.width = width
+    self.height = height
+  }
+}
+
+public struct WindowClosedMessage: Codable, Sendable {
+  public let type: String
+  public let windowId: UInt32
+
+  private enum CodingKeys: String, CodingKey {
+    case type
+    case windowId = "window_id"
+  }
+}
+
 public struct ControlEnvelope: Codable, Sendable {
   public let type: String
   public let clientTsUs: UInt64?

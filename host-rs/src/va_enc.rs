@@ -20,6 +20,18 @@ pub struct VaRoiBox {
     pub qoffset_den: i32,
 }
 
+/// Multi-plane Linux DRM_PRIME_2 DMA-BUF descriptor (supports AMD RDNA3 DCC multi-plane).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VaDmabufDesc {
+    pub fds: [i32; 4],
+    pub offsets: [u32; 4],
+    pub strides: [u32; 4],
+    pub n_planes: u32,
+    pub drm_fourcc: u32,
+    pub modifier: u64,
+}
+
 /// Output packet produced by [`VaRoiEncoder`].
 pub struct EncodedVaFrame {
     pub data: Bytes,
@@ -28,7 +40,7 @@ pub struct EncodedVaFrame {
 
 #[cfg(has_va_roi_enc)]
 mod ffi {
-    use super::VaRoiBox;
+    use super::{VaDmabufDesc, VaRoiBox};
     use std::ffi::c_char;
 
     #[repr(C)]
@@ -65,10 +77,7 @@ mod ffi {
 
         pub fn kagami_va_encode_dmabuf(
             e: *mut KagamiVaEncoder,
-            dmabuf_fd: i32,
-            stride: u32,
-            drm_fourcc: u32,
-            modifier: u64,
+            dma: *const VaDmabufDesc,
             rois: *const VaRoiBox,
             num_rois: i32,
             force_idr: i32,
@@ -225,10 +234,7 @@ impl VaRoiEncoder {
     #[allow(dead_code)]
     pub fn encode_dmabuf(
         &mut self,
-        dmabuf_fd: i32,
-        stride: u32,
-        drm_fourcc: u32,
-        modifier: u64,
+        dma: &VaDmabufDesc,
         rois: &[VaRoiBox],
         force_idr: bool,
     ) -> Result<Option<EncodedVaFrame>> {
@@ -245,10 +251,7 @@ impl VaRoiEncoder {
             let rc = unsafe {
                 ffi::kagami_va_encode_dmabuf(
                     self.raw,
-                    dmabuf_fd,
-                    stride,
-                    drm_fourcc,
-                    modifier,
+                    dma as *const VaDmabufDesc,
                     roi_ptr,
                     rois.len().min(32) as i32,
                     i32::from(force_idr),
@@ -271,7 +274,7 @@ impl VaRoiEncoder {
         }
         #[cfg(not(has_va_roi_enc))]
         {
-            let _ = (dmabuf_fd, stride, drm_fourcc, modifier, rois, force_idr);
+            let _ = (dma, rois, force_idr);
             Err(anyhow!("built without native libavcodec+libva ROI support"))
         }
     }

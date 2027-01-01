@@ -130,6 +130,9 @@ public final class KagamiSession: ObservableObject {
   public var onSt444Overlay: ((St444OverlayFrame) -> Void)?
   public var onForceRedrawRequested: (() -> Void)?
   public var onCursorShape: ((CursorShapeMessage) -> Void)?
+  public var onWindowOpened: ((RootlessWindowDescriptor) -> Void)?
+  public var onWindowUpdated: ((RootlessWindowDescriptor) -> Void)?
+  public var onWindowClosed: ((UInt32) -> Void)?
 
   private let vsyncLock = NSLock()
   private var latestVSyncWaitMs: Double = 0
@@ -359,6 +362,24 @@ public final class KagamiSession: ObservableObject {
     t.onCursorShape = { [weak self] msg in
       DispatchQueue.main.async {
         self?.onCursorShape?(msg)
+      }
+    }
+
+    t.onWindowOpened = { [weak self] desc in
+      DispatchQueue.main.async {
+        self?.onWindowOpened?(desc)
+      }
+    }
+
+    t.onWindowUpdated = { [weak self] desc in
+      DispatchQueue.main.async {
+        self?.onWindowUpdated?(desc)
+      }
+    }
+
+    t.onWindowClosed = { [weak self] winId in
+      DispatchQueue.main.async {
+        self?.onWindowClosed?(winId)
       }
     }
 
@@ -913,6 +934,18 @@ public final class KagamiSession: ObservableObject {
 
   public func resizeRemoteSession(width: UInt16, height: UInt16, scale: Float = 1.0) {
     transport?.resizeSession(width: width, height: height, scale: scale)
+  }
+
+  public func resizeRootlessWindow(windowId: UInt32, width: UInt16, height: UInt16) {
+    transport?.resizeRootlessWindow(windowId: windowId, width: width, height: height)
+  }
+
+  public func closeRootlessWindow(windowId: UInt32) {
+    transport?.closeRootlessWindow(windowId: windowId)
+  }
+
+  public func focusRootlessWindow(windowId: UInt32) {
+    transport?.focusRootlessWindow(windowId: windowId)
   }
 
   private static func pixelBufferHasVisibleContent(_ pb: CVPixelBuffer) -> Bool {

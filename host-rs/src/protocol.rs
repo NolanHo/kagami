@@ -186,6 +186,40 @@ pub enum ControlMessage {
         #[serde(default)]
         rgba_base64: String,
     },
+    /// Rootless multi-window atlas lifecycle events (host -> client).
+    WindowOpened {
+        window_id: u32,
+        title: String,
+        #[serde(default)]
+        app_id: String,
+        x: i32,
+        y: i32,
+        width: u16,
+        height: u16,
+    },
+    WindowUpdated {
+        window_id: u32,
+        title: String,
+        x: i32,
+        y: i32,
+        width: u16,
+        height: u16,
+    },
+    WindowClosed {
+        window_id: u32,
+    },
+    /// Rootless window control requests (client -> host).
+    ResizeWindow {
+        window_id: u32,
+        width: u16,
+        height: u16,
+    },
+    CloseWindow {
+        window_id: u32,
+    },
+    FocusWindow {
+        window_id: u32,
+    },
     Ping {
         client_ts_us: u64,
     },

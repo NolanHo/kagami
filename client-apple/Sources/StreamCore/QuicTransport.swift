@@ -59,6 +59,9 @@ public final class QuicTransport {
   public var onRateUpdate: ((RateUpdateMessage) -> Void)?
   public var onClipboardSync: ((String) -> Void)?
   public var onCursorShape: ((CursorShapeMessage) -> Void)?
+  public var onWindowOpened: ((RootlessWindowDescriptor) -> Void)?
+  public var onWindowUpdated: ((RootlessWindowDescriptor) -> Void)?
+  public var onWindowClosed: ((UInt32) -> Void)?
   public var onVideoStreamClosed: ((String) -> Void)?
   public var onRttSampleMs: ((Double) -> Void)?
   public var onVideoFrame: ((VideoFrameHeader, Data) -> Void)?
@@ -374,6 +377,49 @@ public final class QuicTransport {
     sendControl(ClipboardSyncMessage(text: text))
   }
 
+  public func resizeRootlessWindow(windowId: UInt32, width: UInt16, height: UInt16) {
+    struct Msg: Encodable {
+      let type = "resize_window"
+      let windowId: UInt32
+      let width: UInt16
+      let height: UInt16
+
+      private enum CodingKeys: String, CodingKey {
+        case type
+        case windowId = "window_id"
+        case width
+        case height
+      }
+    }
+    sendControl(Msg(windowId: windowId, width: width, height: height))
+  }
+
+  public func closeRootlessWindow(windowId: UInt32) {
+    struct Msg: Encodable {
+      let type = "close_window"
+      let windowId: UInt32
+
+      private enum CodingKeys: String, CodingKey {
+        case type
+        case windowId = "window_id"
+      }
+    }
+    sendControl(Msg(windowId: windowId))
+  }
+
+  public func focusRootlessWindow(windowId: UInt32) {
+    struct Msg: Encodable {
+      let type = "focus_window"
+      let windowId: UInt32
+
+      private enum CodingKeys: String, CodingKey {
+        case type
+        case windowId = "window_id"
+      }
+    }
+    sendControl(Msg(windowId: windowId))
+  }
+
   private func sendControl<T: Encodable>(_ msg: T) {
     guard let framed = try? frameControlJSON(msg) else { return }
     queue.async { [weak self] in
@@ -476,6 +522,18 @@ public final class QuicTransport {
     case "cursor_shape":
       if let cur = try? decoder.decode(CursorShapeMessage.self, from: body) {
         onCursorShape?(cur)
+      }
+    case "window_opened":
+      if let win = try? decoder.decode(RootlessWindowDescriptor.self, from: body) {
+        onWindowOpened?(win)
+      }
+    case "window_updated":
+      if let win = try? decoder.decode(RootlessWindowDescriptor.self, from: body) {
+        onWindowUpdated?(win)
+      }
+    case "window_closed":
+      if let msg = try? decoder.decode(WindowClosedMessage.self, from: body) {
+        onWindowClosed?(msg.windowId)
       }
     case "pong":
       if let sentUs = env.clientTsUs {
