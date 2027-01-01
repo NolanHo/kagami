@@ -195,7 +195,10 @@ struct StreamCoreTests {
     #expect(overlay.tiles.count == 1)
     let t = overlay.tiles[0]
     #expect(t.x == 64 && t.y == 128 && t.width == 4 && t.height == 2)
-    #expect(t.cbCrBytes == [200, 90, 200, 90, 200, 90, 201, 88, 200, 90, 200, 90, 200, 90, 200, 90])
+    let expectedCbCr: [UInt8] = [
+      200, 90, 200, 90, 200, 90, 201, 88, 200, 90, 200, 90, 200, 90, 200, 90,
+    ]
+    #expect(t.cbCrBytes == expectedCbCr)
 
     // Verify backward-compatible 6-byte Scroll-Aware ST-444 header (scrollDy = -24).
     var scrollPkt = Data()
