@@ -29,6 +29,7 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <avrt.h>
+#include <setupapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -38,6 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -1063,12 +1065,9 @@ struct KagamiWinCapturer {
     void* dib_bits = nullptr;
 };
 
-static bool init_dxgi_duplication(KagamiWinCapturer* cap) {
-    if (cap->dupl) { cap->dupl->Release(); cap->dupl = nullptr; }
-    if (cap->staging) { cap->staging->Release(); cap->staging = nullptr; }
-    if (cap->gpu_copy) { cap->gpu_copy->Release(); cap->gpu_copy = nullptr; }
-    cap->has_gpu_frame = false;
+static bool usbmmidd_send_plug_ioctl(bool plug);
 
+static bool try_bind_dxgi_output(KagamiWinCapturer* cap) {
     if (!cap->dev) {
         static const D3D_FEATURE_LEVEL kLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
         HRESULT hr = D3D11CreateDevice(
@@ -1130,6 +1129,31 @@ static bool init_dxgi_duplication(KagamiWinCapturer* cap) {
     return ok;
 }
 
+static bool init_dxgi_duplication(KagamiWinCapturer* cap, bool recreate_device = false) {
+    if (cap->dupl) { cap->dupl->Release(); cap->dupl = nullptr; }
+    if (cap->staging) { cap->staging->Release(); cap->staging = nullptr; }
+    if (cap->gpu_copy) { cap->gpu_copy->Release(); cap->gpu_copy = nullptr; }
+    cap->has_gpu_frame = false;
+
+    if (recreate_device) {
+        if (cap->gpu_enc) { destroy_gpu_d3d11_encoder(cap->gpu_enc); cap->gpu_enc = nullptr; }
+        if (cap->ctx) { cap->ctx->Release(); cap->ctx = nullptr; }
+        if (cap->dev) { cap->dev->Release(); cap->dev = nullptr; }
+    }
+
+    if (try_bind_dxgi_output(cap)) return true;
+
+    // After a virtual display replug or mode switch, the cached DXGI adapter snapshot can be stale.
+    // Recreate the D3D11 device once so DXGI picks up the newly arrived monitor cleanly.
+    if (!recreate_device && cap->dev) {
+        if (cap->gpu_enc) { destroy_gpu_d3d11_encoder(cap->gpu_enc); cap->gpu_enc = nullptr; }
+        if (cap->ctx) { cap->ctx->Release(); cap->ctx = nullptr; }
+        if (cap->dev) { cap->dev->Release(); cap->dev = nullptr; }
+        return try_bind_dxgi_output(cap);
+    }
+    return false;
+}
+
 static bool init_gdi_fallback(KagamiWinCapturer* cap) {
     cap->width = std::max(GetSystemMetrics(SM_CXSCREEN), 640);
     cap->height = std::max(GetSystemMetrics(SM_CYSCREEN), 480);
@@ -1182,7 +1206,15 @@ extern "C" {
 
 KagamiWinCapturer* kagami_win_cap_create(int* out_w, int* out_h) {
     auto* cap = new KagamiWinCapturer();
-    if (init_dxgi_duplication(cap)) {
+    bool dxgi_ok = init_dxgi_duplication(cap);
+    if (!dxgi_ok && usbmmidd_send_plug_ioctl(true)) {
+        // Headless boot self-healing: plug in virtual monitor if none was attached yet.
+        for (int attempt = 0; attempt < 25 && !dxgi_ok; ++attempt) {
+            Sleep(50);
+            dxgi_ok = init_dxgi_duplication(cap, true);
+        }
+    }
+    if (dxgi_ok) {
         cap->use_dxgi = true;
     } else if (init_gdi_fallback(cap)) {
         cap->use_dxgi = false;
@@ -1193,6 +1225,10 @@ KagamiWinCapturer* kagami_win_cap_create(int* out_w, int* out_h) {
     if (out_w) *out_w = cap->width;
     if (out_h) *out_h = cap->height;
     return cap;
+}
+
+int kagami_win_cap_has_gpu_enc(KagamiWinCapturer* cap) {
+    return (cap && cap->gpu_enc) ? 1 : 0;
 }
 
 int kagami_win_cap_init_gpu_enc(
@@ -1264,6 +1300,14 @@ int kagami_win_cap_grab(
     }
 
     if (cap->use_dxgi) {
+        if (!cap->dupl) {
+            if (!init_dxgi_duplication(cap, true)) {
+                Sleep(25);
+                if (out_w) *out_w = cap->width;
+                if (out_h) *out_h = cap->height;
+                return 0;
+            }
+        }
         IDXGIResource* res = nullptr;
         DXGI_OUTDUPL_FRAME_INFO info = {};
         HRESULT hr = cap->dupl->AcquireNextFrame(static_cast<UINT>(timeout_ms), &info, &res);
@@ -1272,14 +1316,14 @@ int kagami_win_cap_grab(
             if (out_h) *out_h = cap->height;
             return 0;
         }
-        if (hr == DXGI_ERROR_ACCESS_LOST) {
-            init_dxgi_duplication(cap);
+        if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_REMOVED
+            || hr == DXGI_ERROR_DEVICE_RESET || FAILED(hr) || !res)
+        {
+            if (res) res->Release();
+            init_dxgi_duplication(cap, hr != DXGI_ERROR_ACCESS_LOST);
             if (out_w) *out_w = cap->width;
             if (out_h) *out_h = cap->height;
             return 0;
-        }
-        if (FAILED(hr) || !res) {
-            return -2;
         }
 
         // Skip pointer-only updates with zero pixel changes (still emitted fresh cursor shape above!)
@@ -1378,63 +1422,326 @@ void kagami_win_cap_destroy(KagamiWinCapturer* cap) {
     delete cap;
 }
 
-// Dynamic Client-Driven Windows Display Mode Switcher (ResizeSession -> RDP-style dynamic resolution!)
+} // extern "C"
+
+// ============================================================================
+// 3b. Dynamic Arbitrary Window Resolution (usbmmIdd IOCTL + ChangeDisplaySettingsExW)
+//     & Per-Monitor Windows 11 HiDPI Scaling (DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE)
+// ============================================================================
+
+static std::mutex g_display_mu;
 static bool g_display_mode_modified = false;
+static DEVMODEW g_orig_display_mode = {};
+static bool g_orig_display_saved = false;
+static bool g_usbmm_default_saved = false;
+static std::wstring g_orig_usbmm_default;
+static bool g_orig_dpi_saved = false;
+static INT32 g_orig_dpi_rel = 0;
 
-int kagami_win_set_display_mode(int target_w, int target_h, int target_fps, int* out_w, int* out_h) {
-    DEVMODEW cur = {};
-    cur.dmSize = sizeof(DEVMODEW);
-    if (!EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &cur)) return -1;
+static const GUID kUsbmmIddInterfaceGuid = {
+    0xb5ffd75f, 0xda40, 0x4353, {0x8f, 0xf8, 0xb6, 0xda, 0xf6, 0xf1, 0xd8, 0xca}
+};
+static constexpr DWORD kUsbmmIddPlugIoctl = 2307084u; // 0x0023340C
+static constexpr wchar_t kUsbmmMonitorsKey[] =
+    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\WUDF\\Services\\usbmmIdd\\Parameters\\Monitors";
 
-    DEVMODEW best = {};
+static bool usbmmidd_send_plug_ioctl(bool plug) {
+    HDEVINFO hdev = SetupDiGetClassDevsW(
+        &kUsbmmIddInterfaceGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (hdev == INVALID_HANDLE_VALUE) return false;
+
+    bool ok = false;
+    SP_DEVICE_INTERFACE_DATA ifd = {};
+    ifd.cbSize = sizeof(ifd);
+    if (SetupDiEnumDeviceInterfaces(hdev, nullptr, &kUsbmmIddInterfaceGuid, 0, &ifd)) {
+        DWORD req = 0;
+        SetupDiGetDeviceInterfaceDetailW(hdev, &ifd, nullptr, 0, &req, nullptr);
+        if (req >= sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) {
+            std::vector<uint8_t> buf(req, 0);
+            auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buf.data());
+            detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+            if (SetupDiGetDeviceInterfaceDetailW(hdev, &ifd, detail, req, &req, nullptr)) {
+                HANDLE fh = CreateFileW(
+                    detail->DevicePath,
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    nullptr,
+                    OPEN_EXISTING,
+                    0,
+                    nullptr);
+                if (fh != INVALID_HANDLE_VALUE) {
+                    uint8_t cmd[4] = { static_cast<uint8_t>(plug ? 0x10 : 0x00), 0, 0, 0 };
+                    DWORD ret = 0;
+                    ok = (DeviceIoControl(fh, kUsbmmIddPlugIoctl, cmd, sizeof(cmd), nullptr, 0, &ret, nullptr) != 0);
+                    CloseHandle(fh);
+                }
+            }
+        }
+    }
+    SetupDiDestroyDeviceInfoList(hdev);
+    return ok;
+}
+
+static bool find_exact_display_mode(int target_w, int target_h, int target_fps, DEVMODEW* out_dm) {
     bool found = false;
-    double best_score = 1e18;
-    double target_aspect = static_cast<double>(std::max(target_w, 640)) / static_cast<double>(std::max(target_h, 480));
-
+    double best_fps_diff = 1e18;
+    DEVMODEW best = {};
     for (DWORD i = 0;; ++i) {
         DEVMODEW dm = {};
         dm.dmSize = sizeof(DEVMODEW);
         if (!EnumDisplaySettingsW(nullptr, i, &dm)) break;
-        if (dm.dmBitsPerPel < 32 || dm.dmPelsWidth < 640 || dm.dmPelsHeight < 480) continue;
-        if (dm.dmDisplayFrequency < 59) continue;
+        if (dm.dmBitsPerPel < 32 || dm.dmDisplayFrequency < 59) continue;
+        if (static_cast<int>(dm.dmPelsWidth) == target_w && static_cast<int>(dm.dmPelsHeight) == target_h) {
+            double diff = std::fabs(static_cast<double>(dm.dmDisplayFrequency) - static_cast<double>(target_fps));
+            if (diff < best_fps_diff) {
+                best_fps_diff = diff;
+                best = dm;
+                found = true;
+            }
+        }
+    }
+    if (found && out_dm) *out_dm = best;
+    return found;
+}
 
-        double dw = static_cast<double>(dm.dmPelsWidth) - static_cast<double>(target_w);
-        double dh = static_cast<double>(dm.dmPelsHeight) - static_cast<double>(target_h);
-        double aspect = static_cast<double>(dm.dmPelsWidth) / static_cast<double>(dm.dmPelsHeight);
-        double aspect_pen = std::fabs(aspect - target_aspect) * 4000.0;
-        double fps_pen = std::fabs(static_cast<double>(dm.dmDisplayFrequency) - static_cast<double>(target_fps)) * 2.0;
-        double score = std::sqrt(dw * dw + dh * dh) + aspect_pen + fps_pen;
-        if (score < best_score) {
-            best_score = score;
-            best = dm;
-            found = true;
+static bool usbmmidd_inject_custom_mode(int target_w, int target_h, int target_fps, DEVMODEW* out_dm) {
+    HKEY hkey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kUsbmmMonitorsKey, 0, KEY_READ | KEY_SET_VALUE, &hkey) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    if (!g_usbmm_default_saved) {
+        wchar_t cur_def[64] = {};
+        DWORD sz = sizeof(cur_def);
+        DWORD type = 0;
+        if (RegQueryValueExW(hkey, L"", nullptr, &type, reinterpret_cast<LPBYTE>(cur_def), &sz) == ERROR_SUCCESS
+            && type == REG_SZ)
+        {
+            g_orig_usbmm_default = cur_def;
+        } else {
+            g_orig_usbmm_default = L"1920,1080";
+        }
+        g_usbmm_default_saved = true;
+    }
+
+    wchar_t mode_str[32] = {};
+    std::swprintf(mode_str, 32, L"%d,%d", target_w, target_h);
+    DWORD bytes = static_cast<DWORD>((std::wcslen(mode_str) + 1) * sizeof(wchar_t));
+    LONG r1 = RegSetValueExW(hkey, L"9", 0, REG_SZ, reinterpret_cast<const BYTE*>(mode_str), bytes);
+    LONG r2 = RegSetValueExW(hkey, L"", 0, REG_SZ, reinterpret_cast<const BYTE*>(mode_str), bytes);
+    RegCloseKey(hkey);
+    if (r1 != ERROR_SUCCESS && r2 != ERROR_SUCCESS) return false;
+
+    if (!usbmmidd_send_plug_ioctl(false)) return false;
+    Sleep(120);
+    if (!usbmmidd_send_plug_ioctl(true)) return false;
+
+    for (int i = 0; i < 40; ++i) {
+        Sleep(40);
+        if (find_exact_display_mode(target_w, target_h, target_fps, out_dm)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct KagamiDpiScaleGet {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    INT32 minScaleRel;
+    INT32 curScaleRel;
+    INT32 maxScaleRel;
+};
+
+struct KagamiDpiScaleSet {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    INT32 scaleRel;
+};
+
+static bool apply_display_dpi_scale(float scale) {
+    if (scale < 0.9f) return false;
+    static const int kStdDpi[] = {100, 125, 150, 175, 200, 225, 250, 300};
+    int pct = std::clamp(static_cast<int>(std::lround(scale * 4.0f)) * 25, 100, 250);
+    int target_idx = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (kStdDpi[i] == pct) { target_idx = i; break; }
+    }
+
+    UINT32 path_cnt = 0, mode_cnt = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_cnt, &mode_cnt) != ERROR_SUCCESS
+        || path_cnt == 0)
+    {
+        return false;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_cnt);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_cnt);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_cnt, paths.data(), &mode_cnt, modes.data(), nullptr) != ERROR_SUCCESS
+        || path_cnt == 0)
+    {
+        return false;
+    }
+
+    KagamiDpiScaleGet g = {};
+    g.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3);
+    g.header.size = sizeof(g);
+    g.header.adapterId = paths[0].sourceInfo.adapterId;
+    g.header.id = paths[0].sourceInfo.id;
+    if (DisplayConfigGetDeviceInfo(&g.header) != ERROR_SUCCESS) return false;
+
+    if (!g_orig_dpi_saved) {
+        g_orig_dpi_rel = g.curScaleRel;
+        g_orig_dpi_saved = true;
+    }
+
+    int rec_idx = -g.minScaleRel;
+    INT32 rel = std::clamp(static_cast<INT32>(target_idx - rec_idx), g.minScaleRel, g.maxScaleRel);
+    if (rel == g.curScaleRel) return true;
+
+    KagamiDpiScaleSet s = {};
+    s.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-4);
+    s.header.size = sizeof(s);
+    s.header.adapterId = paths[0].sourceInfo.adapterId;
+    s.header.id = paths[0].sourceInfo.id;
+    s.scaleRel = rel;
+    return DisplayConfigSetDeviceInfo(&s.header) == ERROR_SUCCESS;
+}
+
+static void restore_display_dpi_scale() {
+    if (!g_orig_dpi_saved) return;
+    UINT32 path_cnt = 0, mode_cnt = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_cnt, &mode_cnt) != ERROR_SUCCESS
+        || path_cnt == 0)
+    {
+        return;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_cnt);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_cnt);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_cnt, paths.data(), &mode_cnt, modes.data(), nullptr) == ERROR_SUCCESS
+        && path_cnt > 0)
+    {
+        KagamiDpiScaleSet s = {};
+        s.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-4);
+        s.header.size = sizeof(s);
+        s.header.adapterId = paths[0].sourceInfo.adapterId;
+        s.header.id = paths[0].sourceInfo.id;
+        s.scaleRel = g_orig_dpi_rel;
+        DisplayConfigSetDeviceInfo(&s.header);
+    }
+    g_orig_dpi_saved = false;
+}
+
+extern "C" {
+
+int kagami_win_set_display_mode(
+    int target_w,
+    int target_h,
+    int target_fps,
+    float target_scale,
+    int* out_w,
+    int* out_h)
+{
+    std::lock_guard<std::mutex> lk(g_display_mu);
+
+    int req_w = std::clamp(target_w & ~1, 640, 3840);
+    int req_h = std::clamp(target_h & ~1, 480, 2160);
+    int req_fps = std::clamp(target_fps, 59, 240);
+
+    DEVMODEW cur = {};
+    cur.dmSize = sizeof(DEVMODEW);
+    if (!EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &cur)) return -1;
+
+    if (!g_orig_display_saved) {
+        g_orig_display_mode = cur;
+        g_orig_display_saved = true;
+    }
+
+    // Fast path: already at exact target resolution and high refresh rate
+    if (static_cast<int>(cur.dmPelsWidth) == req_w && static_cast<int>(cur.dmPelsHeight) == req_h
+        && cur.dmDisplayFrequency >= 59)
+    {
+        apply_display_dpi_scale(target_scale);
+        if (out_w) *out_w = req_w;
+        if (out_h) *out_h = req_h;
+        return 0;
+    }
+
+    // Tier 1: Direct exact mode match in EnumDisplaySettingsW (<30 ms, zero flicker)
+    DEVMODEW chosen = {};
+    bool found = find_exact_display_mode(req_w, req_h, req_fps, &chosen);
+
+    // Tier 2: Pixel-exact arbitrary mode injection via usbmmIdd IOCTL (~250 ms)
+    if (!found) {
+        found = usbmmidd_inject_custom_mode(req_w, req_h, req_fps, &chosen);
+    }
+
+    // Tier 3: Universal physical monitor fallback (best aspect-ratio >=59 Hz preset)
+    if (!found) {
+        double best_score = 1e18;
+        double target_aspect = static_cast<double>(req_w) / static_cast<double>(req_h);
+        for (DWORD i = 0;; ++i) {
+            DEVMODEW dm = {};
+            dm.dmSize = sizeof(DEVMODEW);
+            if (!EnumDisplaySettingsW(nullptr, i, &dm)) break;
+            if (dm.dmBitsPerPel < 32 || dm.dmPelsWidth < 640 || dm.dmPelsHeight < 480) continue;
+            if (dm.dmDisplayFrequency < 59) continue;
+
+            double dw = static_cast<double>(dm.dmPelsWidth) - static_cast<double>(req_w);
+            double dh = static_cast<double>(dm.dmPelsHeight) - static_cast<double>(req_h);
+            double aspect = static_cast<double>(dm.dmPelsWidth) / static_cast<double>(dm.dmPelsHeight);
+            double aspect_pen = std::fabs(aspect - target_aspect) * 4000.0;
+            double fps_pen = std::fabs(static_cast<double>(dm.dmDisplayFrequency) - static_cast<double>(req_fps)) * 2.0;
+            double score = std::sqrt(dw * dw + dh * dh) + aspect_pen + fps_pen;
+            if (score < best_score) {
+                best_score = score;
+                chosen = dm;
+                found = true;
+            }
         }
     }
     if (!found) return -2;
 
-    if (best.dmPelsWidth == cur.dmPelsWidth && best.dmPelsHeight == cur.dmPelsHeight
-        && best.dmDisplayFrequency == cur.dmDisplayFrequency)
-    {
-        if (out_w) *out_w = static_cast<int>(cur.dmPelsWidth);
-        if (out_h) *out_h = static_cast<int>(cur.dmPelsHeight);
-        return 0;
-    }
-
-    best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
-    LONG rc = ChangeDisplaySettingsExW(nullptr, &best, nullptr, CDS_FULLSCREEN, nullptr);
+    chosen.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
+    LONG rc = ChangeDisplaySettingsExW(nullptr, &chosen, nullptr, 0, nullptr);
     if (rc != DISP_CHANGE_SUCCESSFUL) return static_cast<int>(rc);
 
     g_display_mode_modified = true;
-    if (out_w) *out_w = static_cast<int>(best.dmPelsWidth);
-    if (out_h) *out_h = static_cast<int>(best.dmPelsHeight);
+    apply_display_dpi_scale(target_scale);
+
+    DEVMODEW after = {};
+    after.dmSize = sizeof(DEVMODEW);
+    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &after)) {
+        if (out_w) *out_w = static_cast<int>(after.dmPelsWidth);
+        if (out_h) *out_h = static_cast<int>(after.dmPelsHeight);
+    } else {
+        if (out_w) *out_w = static_cast<int>(chosen.dmPelsWidth);
+        if (out_h) *out_h = static_cast<int>(chosen.dmPelsHeight);
+    }
     return 0;
 }
 
 void kagami_win_restore_display_mode() {
-    if (g_display_mode_modified) {
+    std::lock_guard<std::mutex> lk(g_display_mu);
+    if (g_usbmm_default_saved) {
+        HKEY hkey = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kUsbmmMonitorsKey, 0, KEY_SET_VALUE, &hkey) == ERROR_SUCCESS) {
+            DWORD bytes = static_cast<DWORD>((g_orig_usbmm_default.size() + 1) * sizeof(wchar_t));
+            RegSetValueExW(
+                hkey, L"", 0, REG_SZ,
+                reinterpret_cast<const BYTE*>(g_orig_usbmm_default.c_str()), bytes);
+            RegCloseKey(hkey);
+        }
+        g_usbmm_default_saved = false;
+    }
+    if (g_display_mode_modified && g_orig_display_saved) {
+        DEVMODEW orig = g_orig_display_mode;
+        orig.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
+        ChangeDisplaySettingsExW(nullptr, &orig, nullptr, 0, nullptr);
+        g_display_mode_modified = false;
+        g_orig_display_saved = false;
+    } else if (g_display_mode_modified) {
         ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
         g_display_mode_modified = false;
     }
+    restore_display_dpi_scale();
 }
 
 // Direct D3D11 Zero-Copy GPU Encode Benchmark (runs on standalone D3D11 device + VideoProcessor + AMF/NVENC/QSV)

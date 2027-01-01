@@ -180,14 +180,30 @@ impl MediaPipeline {
         self.force_idr.store(true, Ordering::Relaxed);
     }
 
-    pub fn resize_display(&self, width: u32, height: u32, fps: u32) {
-        if let Ok((w, h)) = crate::win::set_display_mode(width, height, fps) {
-            info!(
-                width = w,
-                height = h,
-                "Switched Windows display mode dynamically"
-            );
-            self.force_idr.store(true, Ordering::Relaxed);
+    pub fn resize_display(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        scale: f32,
+    ) -> Option<(u32, u32)> {
+        match crate::win::set_display_mode(width, height, fps, scale) {
+            Ok((w, h)) => {
+                info!(
+                    req_width = width,
+                    req_height = height,
+                    actual_width = w,
+                    actual_height = h,
+                    scale,
+                    "Switched Windows display mode & DPI dynamically"
+                );
+                self.force_idr.store(true, Ordering::Relaxed);
+                Some((w, h))
+            }
+            Err(e) => {
+                warn!(error = %e, width, height, scale, "Dynamic Windows display switch failed");
+                None
+            }
         }
     }
 }
@@ -243,7 +259,7 @@ fn run_win_pipeline_loop(
         let idr_now = force_idr.swap(false, Ordering::Relaxed);
         let st444_on = cfg.lossless_enabled.load(Ordering::Relaxed);
         let roi_on = cfg.roi_enabled.load(Ordering::Relaxed);
-        let use_gpu_enc = cap.as_ref().is_some_and(|c| c.gpu_enc_active);
+        let use_gpu_enc = cap.as_ref().is_some_and(|c| c.is_gpu_enc_alive());
         let need_cpu_copy = !use_gpu_enc || st444_on || roi_on;
 
         let (frame_w, _frame_h, got_new_frame, dirty_rects) = if let Some(gen) = test_gen.as_mut() {
@@ -263,20 +279,31 @@ fn run_win_pipeline_loop(
                             let _ = ctx_tx.send(cur_pair);
                         }
                     }
-                    // Handle dynamic Windows resolution switch seamlessly
-                    if (g.width & !1) != enc.width || (g.height & !1) != enc.height {
+                    // Handle dynamic Windows resolution switch or DXGI device recreation seamlessly
+                    let dims_changed = (g.width & !1) != enc.width || (g.height & !1) != enc.height;
+                    let gpu_needs_reinit = c.gpu_enc_active && !c.is_gpu_enc_alive();
+                    if dims_changed || gpu_needs_reinit {
                         let _ = c.try_init_gpu_encoder(cfg.fps, cfg.codec.codec_id(), last_bitrate);
-                        if let Ok(new_enc) = WinEncoder::new(
-                            g.width,
-                            g.height,
-                            cfg.fps,
-                            cfg.codec.codec_id(),
-                            last_bitrate,
-                        ) {
-                            enc = new_enc;
-                            analyzer = ContentClassifier::new();
-                            force_idr.store(true, Ordering::Relaxed);
+                        if dims_changed {
+                            if let Ok(new_enc) = WinEncoder::new(
+                                g.width,
+                                g.height,
+                                cfg.fps,
+                                cfg.codec.codec_id(),
+                                last_bitrate,
+                            ) {
+                                enc = new_enc;
+                                analyzer = ContentClassifier::new();
+                                bgra_buf.clear();
+                                info!(
+                                    width = enc.width,
+                                    height = enc.height,
+                                    gpu_zero_copy = c.is_gpu_enc_alive(),
+                                    "Rebuilt Windows hardware pipeline for new display resolution"
+                                );
+                            }
                         }
+                        force_idr.store(true, Ordering::Relaxed);
                     }
                     (g.width, g.height, g.changed, g.dirty_rects)
                 }
@@ -332,8 +359,9 @@ fn run_win_pipeline_loop(
             &[]
         };
 
+        let use_gpu_now = cap.as_ref().is_some_and(|c| c.is_gpu_enc_alive());
         let enc_t0 = Instant::now();
-        let enc_res = if use_gpu_enc {
+        let enc_res = if use_gpu_now {
             if let Some(c) = cap.as_mut() {
                 c.encode_last_gpu(rois, idr_now)
             } else {

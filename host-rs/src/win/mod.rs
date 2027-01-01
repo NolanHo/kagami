@@ -79,6 +79,7 @@ extern "C" {
     fn kagami_win_enc_destroy(enc: *mut KagamiWinEncoder);
 
     fn kagami_win_cap_create(out_w: *mut i32, out_h: *mut i32) -> *mut KagamiWinCapturer;
+    fn kagami_win_cap_has_gpu_enc(cap: *mut KagamiWinCapturer) -> i32;
     fn kagami_win_cap_init_gpu_enc(
         cap: *mut KagamiWinCapturer,
         fps: i32,
@@ -119,6 +120,7 @@ extern "C" {
         target_w: i32,
         target_h: i32,
         target_fps: i32,
+        target_scale: f32,
         out_w: *mut i32,
         out_h: *mut i32,
     ) -> i32;
@@ -335,6 +337,10 @@ impl WinCapturer {
         }
     }
 
+    pub fn is_gpu_enc_alive(&self) -> bool {
+        self.gpu_enc_active && unsafe { kagami_win_cap_has_gpu_enc(self.raw) != 0 }
+    }
+
     pub fn encode_last_gpu(
         &mut self,
         rois: &[VaRoiBox],
@@ -454,16 +460,23 @@ impl WinCapturer {
     }
 }
 
-pub fn set_display_mode(width: u32, height: u32, fps: u32) -> Result<(u32, u32)> {
+pub fn set_display_mode(width: u32, height: u32, fps: u32, scale: f32) -> Result<(u32, u32)> {
     let mut ow = 0i32;
     let mut oh = 0i32;
     let rc = unsafe {
-        kagami_win_set_display_mode(width as i32, height as i32, fps as i32, &mut ow, &mut oh)
+        kagami_win_set_display_mode(
+            width as i32,
+            height as i32,
+            fps as i32,
+            scale,
+            &mut ow,
+            &mut oh,
+        )
     };
     if rc == 0 {
         Ok((ow.max(64) as u32, oh.max(64) as u32))
     } else {
-        Err(anyhow!("ChangeDisplaySettingsExW failed (rc={rc})"))
+        Err(anyhow!("Windows dynamic display switch failed (rc={rc})"))
     }
 }
 

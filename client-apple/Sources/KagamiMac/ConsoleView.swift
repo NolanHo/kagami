@@ -1158,11 +1158,16 @@ struct ConsoleView: View {
     var reqW = dims?.0
     var reqH = dims?.1
     var reqScale: Float = 1.0
-    // For headless desktop in Auto mode, match physical Mac Retina pixels + backingScaleFactor!
+    // For desktop in Auto mode, match exact target Mac Retina pixels + backingScaleFactor
+    // (fullscreen -> full screen dimensions; windowed -> default player window dimensions)
     if app.id == "desktop", dims == nil, let screen = NSScreen.main {
       let backing = Float(max(screen.backingScaleFactor, 1.0))
-      let physW = Float(screen.frame.width) * backing
-      let physH = Float(screen.frame.height) * backing
+      let logicalW: Float =
+        fullScreen ? Float(screen.frame.width) : min(Float(screen.visibleFrame.width), 1280)
+      let logicalH: Float =
+        fullScreen ? Float(screen.frame.height) : min(Float(screen.visibleFrame.height), 748)
+      let physW = logicalW * backing
+      let physH = logicalH * backing
       let clampedW = min(3840, max(1280, (Int(physW) / 2) * 2))
       let clampedH = min(2160, max(720, (Int(physH) / 2) * 2))
       reqW = UInt16(clampedW)

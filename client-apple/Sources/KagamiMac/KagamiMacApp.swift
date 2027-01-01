@@ -13,6 +13,9 @@ struct CliArgs {
   var codec: String = "hevc"
   var width: UInt16 = 1280
   var height: UInt16 = 720
+  var explicitSize: Bool = false
+  var resizeTo: (UInt16, UInt16)?
+  var scale: Float = 1.0
   var smokeSeconds: Double?
   var dumpFramePath: String?
   var verifyGui: Bool = false
@@ -51,11 +54,26 @@ struct CliArgs {
       case "--width":
         if i + 1 < args.count, let w = UInt16(args[i + 1]) {
           out.width = w
+          out.explicitSize = true
           i += 1
         }
       case "--height":
         if i + 1 < args.count, let h = UInt16(args[i + 1]) {
           out.height = h
+          out.explicitSize = true
+          i += 1
+        }
+      case "--scale":
+        if i + 1 < args.count, let sc = Float(args[i + 1]) {
+          out.scale = sc
+          i += 1
+        }
+      case "--resize":
+        if i + 1 < args.count {
+          let parts = args[i + 1].lowercased().split(separator: "x")
+          if parts.count == 2, let rw = UInt16(parts[0]), let rh = UInt16(parts[1]) {
+            out.resizeTo = (rw, rh)
+          }
           i += 1
         }
       case "--smoke-seconds":

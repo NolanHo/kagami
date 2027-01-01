@@ -122,7 +122,9 @@ fn compile_win_cpp_static(src: &str, name: &str, out_dir: &Path) {
         // Link libstdc++ statically AFTER libkagami_win_host.a so kagami-host.exe is 100% standalone
         println!("cargo:rustc-link-lib=static=stdc++");
     }
-    for sys_lib in ["d3d11", "dxgi", "gdi32", "user32", "ole32", "uuid", "avrt"] {
+    for sys_lib in [
+        "d3d11", "dxgi", "gdi32", "user32", "ole32", "uuid", "avrt", "setupapi", "advapi32",
+    ] {
         println!("cargo:rustc-link-lib=dylib={sys_lib}");
     }
 }

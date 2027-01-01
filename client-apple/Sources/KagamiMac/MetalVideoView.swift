@@ -706,6 +706,7 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
         NSWindow.didExitFullScreenNotification,
         NSWindow.didBecomeKeyNotification,
         NSWindow.didResignKeyNotification,
+        NSWindow.didResizeNotification,
         NSWindow.didEndLiveResizeNotification,
         NSWindow.didChangeScreenNotification,
         NSWindow.didChangeBackingPropertiesNotification,
@@ -765,7 +766,7 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
       self.onWindowResized?(physSize, scale)
     }
     resizeDebounceWorkItem = item
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: item)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: item)
   }
 
   public override func layout() {

@@ -78,7 +78,7 @@ public sealed partial class PlayerWindow : Window
         };
 
         _resizeDebounceTimer = DispatcherQueue.CreateTimer();
-        _resizeDebounceTimer.Interval = TimeSpan.FromMilliseconds(180);
+        _resizeDebounceTimer.Interval = TimeSpan.FromMilliseconds(320);
         _resizeDebounceTimer.IsRepeating = false;
         _resizeDebounceTimer.Tick += async (_, _) => await SendViewportResizeAsync();
 

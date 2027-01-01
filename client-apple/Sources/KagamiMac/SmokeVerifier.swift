@@ -171,8 +171,8 @@ func runHeadlessSmoke(cli: CliArgs, duration: Double) -> Never {
     let isLast = (idx == targets.count - 1)
     let stepDur = isLast ? duration : min(duration, 5.0)
     let appSpec = session.apps.first { $0.id == targetApp }
-    let reqW = appSpec?.defaultWidth ?? cli.width
-    let reqH = appSpec?.defaultHeight ?? cli.height
+    let reqW = cli.explicitSize ? cli.width : (appSpec?.defaultWidth ?? cli.width)
+    let reqH = cli.explicitSize ? cli.height : (appSpec?.defaultHeight ?? cli.height)
 
     lock.lock()
     decodedFrames = 0
@@ -186,14 +186,24 @@ func runHeadlessSmoke(cli: CliArgs, duration: Double) -> Never {
     session.resetDebugStats()
 
     print(
-      "[smoke] Step \(idx + 1)/\(targets.count): launching '\(targetApp)' (\(reqW)×\(reqH) \(cli.codec)) for \(stepDur)s..."
+      "[smoke] Step \(idx + 1)/\(targets.count): launching '\(targetApp)' (\(reqW)×\(reqH)@\(cli.scale)x \(cli.codec)) for \(stepDur)s..."
     )
-    session.launchAppById(targetApp, width: reqW, height: reqH, codec: cli.codec, audio: true)
+    session.launchAppById(
+      targetApp, width: reqW, height: reqH, codec: cli.codec, audio: true, scale: cli.scale)
 
     var openedGuiForStep = false
+    var sentLiveResize = false
+    let resizeTriggerAt = Date().addingTimeInterval(min(2.2, stepDur * 0.4))
     let deadline = Date().addingTimeInterval(stepDur)
     while Date() < deadline {
       RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+      if isLast, let (rw, rh) = cli.resizeTo, !sentLiveResize, session.isStreaming,
+        Date() >= resizeTriggerAt
+      {
+        sentLiveResize = true
+        print("[smoke] Sending live ResizeSession -> \(rw)×\(rh)@\(cli.scale)x")
+        session.resizeRemoteSession(width: rw, height: rh, scale: cli.scale)
+      }
       // Mirror real GUI: open GamePlayerWindowView AFTER SessionStarted flips isStreaming=true!
       if cli.verifyGui && !openedGuiForStep && session.isStreaming {
         openedGuiForStep = true

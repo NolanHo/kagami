@@ -68,6 +68,22 @@ try {
     Write-Host "[kagami-host-win] Note: run elevated once if remote LAN clients are blocked by Windows Firewall on UDP/$Port." -ForegroundColor Yellow
 }
 
+# Grant standard users write access to usbmmIdd custom monitor modes key (for dynamic arbitrary ResizeSession)
+try {
+    $iddKeyPath = "SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\usbmmIdd\Parameters\Monitors"
+    $iddReg = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($iddKeyPath, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [System.Security.AccessControl.RegistryRights]::ChangePermissions)
+    if ($iddReg) {
+        $acl = $iddReg.GetAccessControl()
+        $rule = New-Object System.Security.AccessControl.RegistryAccessRule("BUILTIN\Users", "SetValue,QueryValues", "Allow")
+        $acl.AddAccessRule($rule)
+        $iddReg.SetAccessControl($acl)
+        $iddReg.Close()
+        Write-Host "[kagami-host-win] Enabled dynamic arbitrary resolution permissions for usbmmIdd" -ForegroundColor Green
+    }
+} catch {
+    # Best-effort; elevated Scheduled Task already has full access.
+}
+
 Write-Host "[kagami-host-win] Installed -> $destExe" -ForegroundColor Green
 
 if ($StartService) {
@@ -76,7 +92,12 @@ if ($StartService) {
     $action = New-ScheduledTaskAction -Execute $destExe -Argument "--bind 0.0.0.0:$Port --codec $Codec" -WorkingDirectory $InstallDir
     $trigger = New-ScheduledTaskTrigger -AtLogOn
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
+    try {
+        $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
+        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
+    } catch {
+        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
+    }
     Start-ScheduledTask -TaskName $taskName
     Start-Sleep -Seconds 1
     $running = Get-Process kagami-host -ErrorAction SilentlyContinue

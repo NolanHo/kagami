@@ -612,8 +612,6 @@ impl DaemonState {
         };
 
         #[cfg(target_os = "windows")]
-        let _ = scale;
-        #[cfg(target_os = "windows")]
         let (cursor_bcast, _) = broadcast::channel::<(bool, String)>(16);
         #[cfg(target_os = "windows")]
         let (capture_cfg, win_app_guard, audio_guard, input_sink, audio_enabled) = match spec.launch
@@ -633,6 +631,13 @@ impl DaemonState {
                 )
             }
             AppLaunchKind::LiveDesktopWin => {
+                if w >= 640 && h >= 480 {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ =
+                            crate::win::set_display_mode(u32::from(w), u32::from(h), fps, scale);
+                    })
+                    .await;
+                }
                 let audio_session = if audio_requested {
                     match AudioSession::start_system_monitor(audio_bcast.clone()) {
                         Ok(a) => Some(a),
@@ -1510,13 +1515,17 @@ async fn handle_client(
                                 }
                                 #[cfg(target_os = "windows")]
                                 {
-                                    let _ = scale;
-                                    if let Some(s) = att.lock().await.session.as_ref() {
-                                        s.media.resize_display(
-                                            u32::from(width),
-                                            u32::from(height),
-                                            s.info.fps,
-                                        );
+                                    if let Some(s) = att.lock().await.session.as_ref().cloned() {
+                                        let media = s.media.clone();
+                                        let target_fps = s.info.fps;
+                                        tokio::task::spawn_blocking(move || {
+                                            media.resize_display(
+                                                u32::from(width),
+                                                u32::from(height),
+                                                target_fps,
+                                                scale,
+                                            );
+                                        });
                                     }
                                 }
                             }
