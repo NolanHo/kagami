@@ -35,6 +35,7 @@ use tracing::{debug, info, warn};
 
 use crate::algo::fec::{encode_frame_fec, run_fec_benchmark, DEFAULT_MAX_SHARD_BYTES};
 use crate::algo::gcc::{MiniGccController, NetworkFeedbackSample};
+use crate::algo::scheduler::{run_transport_benchmark, CrossLayerScheduler, FrameSemanticTier};
 use crate::algo::st444::run_st444_benchmark;
 use crate::apps::{discover_apps, AppLaunchKind, AppSpec};
 use crate::audio::AudioSession;
@@ -47,8 +48,8 @@ use crate::portal::{PortalInput, PortalSession};
 use crate::protocol::{
     encode_audio_stream_header, read_control_msg, read_input_event, write_control_msg,
     ActiveSessionInfo, AudioPacket, ControlMessage, InputEvent, VideoFramePacket, ALPN_PROTOCOL,
-    FLAG_KEYFRAME, FRAME_KIND_LOSSLESS_PNG, FRAME_KIND_ST444_CHROMA, PROTOCOL_VERSION,
-    STREAM_CONTROL, STREAM_INPUT,
+    FLAG_KEYFRAME, FLAG_TEMPORAL_DISPOSABLE, FRAME_KIND_LOSSLESS_PNG, FRAME_KIND_ST444_CHROMA,
+    PROTOCOL_VERSION, STREAM_CONTROL, STREAM_INPUT,
 };
 use crate::test_source::InteractiveTestState;
 
@@ -101,6 +102,10 @@ struct Args {
     /// Run built-in ST-444 Selective 4:4:4 + VA-API 32-Region Hardware ROI benchmark and exit
     #[arg(long, default_value_t = false)]
     bench_st444: bool,
+
+    /// Run built-in 4-way Cross-Layer QUIC vs TCP/RDP/Fixed-FEC Wi-Fi burst-loss ablation
+    #[arg(long, default_value_t = false)]
+    bench_transport: bool,
 }
 
 #[derive(Clone)]
@@ -172,6 +177,7 @@ struct RunningSession {
     use_datagram_fec: Arc<AtomicBool>,
     fec_overhead_pct: Arc<AtomicU8>,
     gcc: Mutex<MiniGccController>,
+    scheduler: Mutex<CrossLayerScheduler>,
     last_keyframe: Arc<Mutex<Option<Arc<VideoFramePacket>>>>,
     video_bcast: broadcast::Sender<Arc<VideoFramePacket>>,
     audio_bcast: broadcast::Sender<AudioPacket>,
@@ -301,6 +307,7 @@ impl DaemonState {
             max_bitrate,
             Instant::now(),
         ));
+        let scheduler = Mutex::new(CrossLayerScheduler::new(true));
         let frame_counter = Arc::new(AtomicU64::new(1));
         let (frame_tx, mut frame_rx) = mpsc::channel::<VideoFramePacket>(2);
         let (video_bcast, _) = broadcast::channel::<Arc<VideoFramePacket>>(4);
@@ -573,6 +580,7 @@ impl DaemonState {
             use_datagram_fec,
             fec_overhead_pct,
             gcc,
+            scheduler,
             last_keyframe,
             video_bcast,
             audio_bcast,
@@ -648,6 +656,9 @@ async fn main() -> Result<()> {
     }
     if args.bench_st444 {
         return run_st444_benchmark();
+    }
+    if args.bench_transport {
+        return run_transport_benchmark();
     }
     let config_dir = default_config_dir();
     let identity = cert::load_or_generate(&config_dir, &args.san_ip)?;
@@ -832,7 +843,9 @@ impl ClientStreams {
                     }
                 }
 
-                // Optional RFC 9221 QUIC Datagram + Reed-Solomon GF(2^8) FEC mode for lossy Wi-Fi
+                // Cross-Layer Frame-Semantic RFC 9221 QUIC Datagram + Gilbert-Elliott Adaptive RS-FEC:
+                // Control/ST-444 always stay on Priority-100 reliable streams; video frames switch
+                // dynamically to burst-aware RS-FEC datagrams with tier-specific parity!
                 if !is_sideband && v_sess.use_datagram_fec.load(Ordering::Relaxed) {
                     if let Some(mtu) = v_conn.max_datagram_size() {
                         if mtu > 128 {
@@ -840,9 +853,25 @@ impl ClientStreams {
                             combined.extend_from_slice(&header);
                             combined.extend_from_slice(&payload);
                             let max_shard = (mtu - 24).min(DEFAULT_MAX_SHARD_BYTES);
-                            let fec_pct = v_sess.fec_overhead_pct.load(Ordering::Relaxed);
+                            let k_est = combined.len().div_ceil(max_shard);
+                            let tier = if is_keyframe {
+                                FrameSemanticTier::KeyOrBaseLayer
+                            } else if (pkt.flags & FLAG_TEMPORAL_DISPOSABLE) != 0 {
+                                FrameSemanticTier::DisposableInter
+                            } else {
+                                FrameSemanticTier::ReferenceInter
+                            };
+                            let fec_pct = v_sess
+                                .scheduler
+                                .lock()
+                                .map(|sc| sc.decide(24_000, tier, k_est, 8.0).fec_overhead_pct)
+                                .unwrap_or_else(|_| {
+                                    v_sess.fec_overhead_pct.load(Ordering::Relaxed)
+                                });
+                            let eff_fec =
+                                fec_pct.max(v_sess.fec_overhead_pct.load(Ordering::Relaxed));
                             if let Ok(shards) =
-                                encode_frame_fec(pkt.frame_id, &combined, max_shard, fec_pct)
+                                encode_frame_fec(pkt.frame_id, &combined, max_shard, eff_fec)
                             {
                                 for shard in shards {
                                     let _ = v_conn.send_datagram(shard.encode_datagram());
@@ -1175,6 +1204,7 @@ async fn handle_client(
                                 rtt_ms,
                                 delay_gradient_ms,
                                 packet_loss_pct,
+                                mean_burst_len,
                                 recv_fps: _,
                                 vsync_phase_error_ms,
                                 display_hz: _,
@@ -1199,21 +1229,26 @@ async fn handle_client(
                                                 now: Instant::now(),
                                             },
                                         );
-                                        if dec.bitrate_changed {
-                                            s.media.set_bitrate_kbps(dec.target_bitrate_kbps);
+                                        // Joint Rate-FEC allocation via Gilbert-Elliott burst estimator
+                                        let sched_dec = s.scheduler.lock().unwrap().on_feedback(
+                                            dec.target_bitrate_kbps,
+                                            packet_loss_pct,
+                                            mean_burst_len,
+                                            rtt_ms,
+                                        );
+                                        if dec.bitrate_changed || sched_dec.fec_overhead_pct > 0 {
+                                            s.media.set_bitrate_kbps(sched_dec.video_bitrate_kbps);
                                         }
-                                        if dec.recommended_fec_pct > 0 {
-                                            s.fec_overhead_pct
-                                                .store(dec.recommended_fec_pct, Ordering::Relaxed);
-                                        }
-                                        dec
+                                        s.fec_overhead_pct
+                                            .store(sched_dec.fec_overhead_pct, Ordering::Relaxed);
+                                        (dec, sched_dec)
                                     })
                                 };
-                                if let Some(dec) = decision {
+                                if let Some((dec, sched_dec)) = decision {
                                     let upd = ControlMessage::RateUpdate {
-                                        target_bitrate_kbps: dec.target_bitrate_kbps,
+                                        target_bitrate_kbps: sched_dec.video_bitrate_kbps,
                                         congestion_state: dec.state.as_str().to_string(),
-                                        fec_overhead_pct: dec.recommended_fec_pct,
+                                        fec_overhead_pct: sched_dec.fec_overhead_pct,
                                     };
                                     let mut s = send_shared.lock().await;
                                     if write_control_msg(&mut s, &upd).await.is_err() {

@@ -41,6 +41,7 @@ public struct FrameFlags: OptionSet, Sendable {
   public static let keyframe = FrameFlags(rawValue: 0x01)
   public static let fullFrame = FrameFlags(rawValue: 0x02)
   public static let stillRefinement = FrameFlags(rawValue: 0x04)
+  public static let temporalDisposable = FrameFlags(rawValue: 0x08)
 }
 
 public struct VideoFrameHeader: Sendable {

@@ -15,5 +15,6 @@
 
 pub mod fec;
 pub mod gcc;
+pub mod scheduler;
 pub mod st444;
 pub mod tile_hybrid;

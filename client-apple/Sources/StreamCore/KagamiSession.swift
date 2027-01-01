@@ -175,6 +175,7 @@ public final class KagamiSession: ObservableObject {
   private var ewmaDelayGradientMs: Double = 0
   private var lastFeedbackSent: CFAbsoluteTime = 0
   private var frameGapDropsInWindow: UInt64 = 0
+  private var burstEventsInWindow: UInt64 = 0
   private var framesInFeedbackWindow: UInt64 = 0
   private var enableAudioPlayback: Bool
 
@@ -541,6 +542,7 @@ public final class KagamiSession: ObservableObject {
           self.framesInFeedbackWindow += 1
           if self.lastFrameId > 0 && header.frameId > self.lastFrameId + 1 {
             self.frameGapDropsInWindow += (header.frameId - self.lastFrameId - 1)
+            self.burstEventsInWindow += 1
           }
           if recvNow - self.lastFeedbackSent >= 0.20 {
             self.lastFeedbackSent = recvNow
@@ -549,6 +551,10 @@ public final class KagamiSession: ObservableObject {
               totalExp > 0
               ? (Double(self.frameGapDropsInWindow) * 100.0 / Double(totalExp))
               : 0.0
+            let meanBurst =
+              self.burstEventsInWindow > 0
+              ? max(1.0, Double(self.frameGapDropsInWindow) / Double(self.burstEventsInWindow))
+              : 1.0
             self.vsyncLock.lock()
             let vsyncWait = self.latestVSyncWaitMs
             let dispHz = self.latestDisplayHz
@@ -557,12 +563,14 @@ public final class KagamiSession: ObservableObject {
               rttMs: self.tracker.snapshot.rttMs,
               delayGradientMs: self.ewmaDelayGradientMs,
               packetLossPct: lossPct,
+              meanBurstLen: meanBurst,
               recvFps: self.tracker.snapshot.fps,
               vsyncPhaseErrorMs: vsyncWait,
               displayHz: dispHz
             )
             self.framesInFeedbackWindow = 0
             self.frameGapDropsInWindow = 0
+            self.burstEventsInWindow = 0
           }
         }
 

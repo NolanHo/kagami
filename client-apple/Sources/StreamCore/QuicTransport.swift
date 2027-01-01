@@ -306,6 +306,7 @@ public final class QuicTransport {
     rttMs: Double,
     delayGradientMs: Double,
     packetLossPct: Double,
+    meanBurstLen: Double = 1.0,
     recvFps: Double,
     vsyncPhaseErrorMs: Double = 0,
     displayHz: Double = 60.0
@@ -315,6 +316,7 @@ public final class QuicTransport {
       let rttMs: Double
       let delayGradientMs: Double
       let packetLossPct: Double
+      let meanBurstLen: Double
       let recvFps: Double
       let vsyncPhaseErrorMs: Double
       let displayHz: Double
@@ -324,6 +326,7 @@ public final class QuicTransport {
         case rttMs = "rtt_ms"
         case delayGradientMs = "delay_gradient_ms"
         case packetLossPct = "packet_loss_pct"
+        case meanBurstLen = "mean_burst_len"
         case recvFps = "recv_fps"
         case vsyncPhaseErrorMs = "vsync_phase_error_ms"
         case displayHz = "display_hz"
@@ -334,6 +337,7 @@ public final class QuicTransport {
         rttMs: rttMs,
         delayGradientMs: delayGradientMs,
         packetLossPct: packetLossPct,
+        meanBurstLen: meanBurstLen,
         recvFps: recvFps,
         vsyncPhaseErrorMs: vsyncPhaseErrorMs,
         displayHz: displayHz

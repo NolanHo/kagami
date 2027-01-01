@@ -24,6 +24,7 @@ pub const FRAME_KIND_ST444_CHROMA: u8 = 4;
 pub const FLAG_KEYFRAME: u8 = 0x01;
 pub const FLAG_FULL_FRAME: u8 = 0x02;
 pub const FLAG_STILL_REFINEMENT: u8 = 0x04;
+pub const FLAG_TEMPORAL_DISPOSABLE: u8 = 0x08;
 
 pub const VIDEO_HEADER_LEN: usize = 40;
 pub const AUDIO_STREAM_HEADER_LEN: usize = 8;
@@ -132,12 +133,14 @@ pub enum ControlMessage {
     SetCursorOverlay {
         visible: bool,
     },
-    /// Periodic client-side network & display VSync feedback driving mini-GCC and VSync PLL.
+    /// Periodic client-side network & display VSync feedback driving mini-GCC, Gilbert-Elliott FEC, and VSync PLL.
     NetworkFeedback {
         rtt_ms: f64,
         delay_gradient_ms: f64,
         #[serde(default)]
         packet_loss_pct: f64,
+        #[serde(default = "default_burst_len")]
+        mean_burst_len: f64,
         #[serde(default)]
         recv_fps: f64,
         /// Measured arrival-to-VSync wait on client display in ms (PLL target = 2.0ms).
@@ -208,6 +211,9 @@ fn default_codec() -> String {
     "hevc".to_string()
 }
 fn default_scale() -> f32 {
+    1.0
+}
+fn default_burst_len() -> f64 {
     1.0
 }
 
