@@ -18,7 +18,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -52,11 +52,13 @@ pub struct HeadlessLaunchSpec {
     pub env: HashMap<String, String>,
     pub width: u32,
     pub height: u32,
+    pub scale: f32,
     pub fps: u32,
     pub pulse_sink: Option<String>,
     pub still_delay_ms: u64,
     pub lossless_enabled: Arc<AtomicBool>,
     pub cursor_overlay: Arc<AtomicBool>,
+    pub vsync_phase_adjust_us: Arc<AtomicI64>,
     pub is_desktop: bool,
 }
 
@@ -107,25 +109,38 @@ impl HeadlessRunner {
         }
     }
 
-    /// Dynamically resizes the headless Wayland output (`HEADLESS-1`) without
-    /// restarting the running game or session.
-    pub fn resize(&self, width: u32, height: u32) -> Result<()> {
+    /// Dynamically resizes the headless Wayland output (`HEADLESS-1`) with optional HiDPI
+    /// scale factor (`--scale`) so Retina Mac clients get pixel-exact 1:1 sharpness without
+    /// restarting the running app or session.
+    pub fn resize(&self, width: u32, height: u32, scale: f32) -> Result<()> {
         let w = width.clamp(320, 3840) & !1;
         let h = height.clamp(240, 2160) & !1;
+        let sc = scale.clamp(1.0, 2.5);
         let mode = format!("{w}x{h}@{}Hz", self.target_fps);
+        let scale_str = format!("{sc:.2}");
         let status = Command::new("wlr-randr")
-            .args(["--output", "HEADLESS-1", "--custom-mode", &mode])
+            .args([
+                "--output",
+                "HEADLESS-1",
+                "--custom-mode",
+                &mode,
+                "--scale",
+                &scale_str,
+            ])
             .env("XDG_RUNTIME_DIR", &self.xdg_runtime)
             .env("WAYLAND_DISPLAY", &self.wayland_display)
             .status()
             .context("spawn wlr-randr for dynamic resize")?;
         if !status.success() {
-            return Err(anyhow!("wlr-randr dynamic resize to {mode} failed"));
+            return Err(anyhow!(
+                "wlr-randr dynamic resize to {mode} scale={scale_str} failed"
+            ));
         }
         info!(
             width = w,
             height = h,
-            "Dynamically resized headless Wayland output"
+            scale = sc,
+            "Dynamically resized headless Wayland output (Retina aligned)"
         );
         self.trigger_refresh();
         Ok(())
@@ -137,7 +152,7 @@ impl HeadlessRunner {
     /// relative pointer + keyboard input on a dedicated Wayland thread, and emits Progressive Lossless PNG refinement frames.
     pub fn start(
         spec: HeadlessLaunchSpec,
-        raw_frame_tx: std_mpsc::SyncSender<(Vec<u8>, u32, u32, &'static str)>,
+        raw_frame_tx: std_mpsc::SyncSender<(Bytes, u32, u32, &'static str)>,
         refinement_tx: tokio_mpsc::Sender<VideoFramePacket>,
         frame_counter: Arc<AtomicU64>,
     ) -> Result<Self> {
@@ -238,10 +253,17 @@ impl HeadlessRunner {
             "printf 'WAYLAND_DISPLAY=%s\\nDISPLAY=%s\\n' \"${{WAYLAND_DISPLAY:-}}\" \"${{DISPLAY:-}}\" > {}\n",
             shell_quote(&env_file.to_string_lossy())
         ));
+        let init_scale = spec.scale.clamp(1.0, 2.5);
         script.push_str(&format!(
-            "wlr-randr --output HEADLESS-1 --custom-mode {}x{}@{}Hz >/dev/null 2>&1 || true\n",
-            spec.width, spec.height, spec.fps
+            "wlr-randr --output HEADLESS-1 --custom-mode {}x{}@{}Hz --scale {:.2} >/dev/null 2>&1 || true\n",
+            spec.width, spec.height, spec.fps, init_scale
         ));
+        if spec.is_desktop && init_scale >= 1.5 {
+            script.push_str(&format!(
+                "export QT_ENABLE_HIGHDPI_SCALING=1\nexport GDK_SCALE={}\n",
+                init_scale.round() as u32
+            ));
+        }
         if let Some(sink) = &spec.pulse_sink {
             script.push_str(&format!("export PULSE_SINK={}\n", shell_quote(sink)));
         }
@@ -372,6 +394,7 @@ fi
         let still_delay = Duration::from_millis(spec.still_delay_ms);
         let lossless_enabled = spec.lossless_enabled;
         let cursor_overlay = spec.cursor_overlay;
+        let vsync_phase_adjust_us = spec.vsync_phase_adjust_us;
         let sock_for_input = sock_path.clone();
         let run_for_input = running.clone();
 
@@ -399,6 +422,7 @@ fi
                     still_delay,
                     lossless_enabled,
                     cursor_overlay,
+                    vsync_phase_adjust_us,
                 ) {
                     warn!(error = %e, "Headless Wayland capture loop exited");
                 }
@@ -783,13 +807,14 @@ fn run_wayland_capture_loop(
     running: Arc<AtomicBool>,
     force_refresh: Arc<AtomicBool>,
     wakeup_fd: Arc<OwnedFd>,
-    raw_frame_tx: std_mpsc::SyncSender<(Vec<u8>, u32, u32, &'static str)>,
+    raw_frame_tx: std_mpsc::SyncSender<(Bytes, u32, u32, &'static str)>,
     refinement_tx: tokio_mpsc::Sender<VideoFramePacket>,
     frame_counter: Arc<AtomicU64>,
     target_fps: u32,
     still_delay: Duration,
     lossless_enabled: Arc<AtomicBool>,
     cursor_overlay: Arc<AtomicBool>,
+    vsync_phase_adjust_us: Arc<AtomicI64>,
 ) -> Result<()> {
     let stream = UnixStream::connect(&sock_path)
         .with_context(|| format!("connect to headless Wayland socket {}", sock_path.display()))?;
@@ -831,11 +856,12 @@ fn run_wayland_capture_loop(
     conn.flush()?;
 
     let epoch = Instant::now();
-    // Allow ~15% timing jitter below 1/fps so a 60Hz compositor never drops every other frame to 30fps
-    let min_frame_interval = Duration::from_micros(850_000 / target_fps.max(1) as u64);
-    let mut last_frame_sent = Instant::now() - min_frame_interval;
+    // Base pacing interval; dynamically nudged by Cross-Host VSync PLL (`vsync_phase_adjust_us`)
+    // so frames arrive ~2.0ms before the Apple client's 120Hz/60Hz display VSync scanout.
+    let base_interval_us = 850_000i64 / target_fps.max(1) as i64;
+    let mut last_frame_sent = Instant::now() - Duration::from_micros(base_interval_us as u64);
     let mut last_cache_update = Instant::now() - Duration::from_secs(1);
-    let mut last_frame: Option<(Vec<u8>, u32, u32, &'static str)> = None;
+    let mut last_frame: Option<(Bytes, u32, u32, &'static str)> = None;
     let mut tile_tracker = TileHybridTracker::new(still_delay.as_millis() as u64);
     let mut logged_shm_format = false;
 
@@ -905,7 +931,7 @@ fn run_wayland_capture_loop(
                         );
                     }
 
-                    // Keep a fresh cached frame for PLI/attach refresh & stillness polling
+                    // Keep a fresh cached frame (O(1) ref-counted Bytes clone, zero 16MB heap copy!)
                     let cache_due = last_frame.is_none()
                         || now.duration_since(last_cache_update)
                             >= Duration::from_millis(if lossless_on { 120 } else { 500 });
@@ -914,8 +940,12 @@ fn run_wayland_capture_loop(
                         last_cache_update = now;
                     }
 
-                    // Push into GStreamer VA-API encoder (throttled to target FPS)
-                    if now.duration_since(last_frame_sent) >= min_frame_interval {
+                    // Push into GStreamer VA-API encoder (paced with Cross-Host VSync PLL)
+                    let pll_nudge_us = vsync_phase_adjust_us.swap(0, Ordering::AcqRel);
+                    let eff_interval_us = (base_interval_us + pll_nudge_us).clamp(2_000, 66_000);
+                    if now.duration_since(last_frame_sent)
+                        >= Duration::from_micros(eff_interval_us as u64)
+                    {
                         last_frame_sent = now;
                         if lossless_on {
                             last_frame = Some((raw.clone(), w, h, gst_fmt));
@@ -1152,7 +1182,7 @@ fn emit_tile_patches(
 /// Copies the Wayland SHM framebuffer using a single SIMD memcpy (zero CPU pixel swap!).
 /// Returns `(pixels, gst_format)` where `gst_format` is `"RGBx"` for Xbgr8888/Abgr8888
 /// (handled natively in GPU hardware by `vapostproc`) or `"BGRA"` for Xrgb8888/Argb8888.
-fn extract_frame_zero_swap(slot: &ShmSlot, y_invert: bool) -> (Vec<u8>, &'static str) {
+fn extract_frame_zero_swap(slot: &ShmSlot, y_invert: bool) -> (Bytes, &'static str) {
     let w = slot.width as usize;
     let h = slot.height as usize;
     let stride = slot.stride as usize;
@@ -1163,7 +1193,7 @@ fn extract_frame_zero_swap(slot: &ShmSlot, y_invert: bool) -> (Vec<u8>, &'static
     };
 
     if !y_invert && stride == w * 4 {
-        return (src.to_vec(), gst_fmt);
+        return (Bytes::copy_from_slice(src), gst_fmt);
     }
 
     let mut out = vec![0u8; w * h * 4];
@@ -1173,7 +1203,7 @@ fn extract_frame_zero_swap(slot: &ShmSlot, y_invert: bool) -> (Vec<u8>, &'static
         let dst_row = &mut out[y * w * 4..(y + 1) * w * 4];
         dst_row.copy_from_slice(src_row);
     }
-    (out, gst_fmt)
+    (Bytes::from(out), gst_fmt)
 }
 
 fn create_memfd(name: &str, size: usize) -> Result<OwnedFd> {

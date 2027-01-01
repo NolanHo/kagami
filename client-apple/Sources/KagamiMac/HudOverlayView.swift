@@ -67,9 +67,10 @@ struct HudOverlayView: View {
       if session.activeAppId == "live-desktop" {
         dockButton(
           icon: "cursorarrow",
-          label: session.hideLocalCursorInLiveDesktop ? "单光标" : "双光标",
-          active: session.hideLocalCursorInLiveDesktop,
-          help: "在 KDE 桌面画面内隐藏重复的 Mac 本地光标"
+          label: session.hideLocalCursorInLiveDesktop ? "远端光标" : "0ms 光标",
+          active: !session.hideLocalCursorInLiveDesktop,
+          accent: KagamiTheme.overlayLive,
+          help: "默认使用 0ms 本地 120Hz 硬件光标；若连接旧版主机可切换隐藏本地光标"
         ) {
           session.hideLocalCursorInLiveDesktop.toggle()
         }
@@ -222,7 +223,21 @@ struct CompactTelemetryHudView: View {
       }
 
       sep
+      metric(String(format: "Enc %.1fms", session.telemetry.hostEncodeMs))
+
+      sep
       metric(String(format: "Dec %.1fms", session.telemetry.clientDecodeMs))
+
+      if session.telemetry.vsyncWaitMs > 0.01 {
+        sep
+        metric(
+          String(
+            format: "VSync %.1fms@%.0fHz",
+            session.telemetry.vsyncWaitMs,
+            session.telemetry.displayHz
+          )
+        )
+      }
 
       if session.fpsPointerLock {
         sep

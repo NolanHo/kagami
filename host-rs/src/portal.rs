@@ -116,7 +116,9 @@ impl PortalSession {
         .await
         .context("RemoteDesktop.SelectDevices failed")?;
 
-        // 3. ScreenCast.SelectSources (Monitor=1, cursor_mode=2 Embedded for live desktop).
+        // 3. ScreenCast.SelectSources (Monitor=1, cursor_mode=1 Hidden).
+        // Stripping the cursor from the video stream allows the Apple client to render its
+        // native 120Hz ProMotion hardware cursor at 0ms latency with zero double-cursor ghosting!
         // Per xdg-desktop-portal spec, `persist_mode` and `restore_token` belong exclusively
         // on `RemoteDesktop.SelectDevices` for combined sessions; passing them here causes
         // `org.freedesktop.portal.Error.InvalidArgument: Remote desktop sessions cannot persist`.
@@ -125,7 +127,7 @@ impl PortalSession {
         src_opts.insert("handle_token", Value::from(req_tok.as_str()));
         src_opts.insert("types", Value::from(1u32));
         src_opts.insert("multiple", Value::from(false));
-        src_opts.insert("cursor_mode", Value::from(2u32));
+        src_opts.insert("cursor_mode", Value::from(1u32));
 
         let _ = call_portal_request(&conn, &unique_name, &req_tok, async {
             let _: OwnedObjectPath = sc_proxy

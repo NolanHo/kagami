@@ -18,6 +18,7 @@ pub const STREAM_AUDIO: u8 = 0x11;
 pub const FRAME_KIND_H264_ANNEXB: u8 = 0;
 pub const FRAME_KIND_HEVC_ANNEXB: u8 = 1;
 pub const FRAME_KIND_LOSSLESS_PNG: u8 = 2;
+pub const FRAME_KIND_AV1_OBU: u8 = 3;
 
 pub const FLAG_KEYFRAME: u8 = 0x01;
 pub const FLAG_FULL_FRAME: u8 = 0x02;
@@ -91,6 +92,8 @@ pub enum ControlMessage {
         codec: String,
         #[serde(default = "default_true")]
         audio: bool,
+        #[serde(default = "default_scale")]
+        scale: f32,
     },
     SessionStarted {
         session_id: String,
@@ -122,7 +125,7 @@ pub enum ControlMessage {
     SetCursorOverlay {
         visible: bool,
     },
-    /// Periodic client-side network feedback driving host mini-GCC adaptive bitrate control.
+    /// Periodic client-side network & display VSync feedback driving mini-GCC and VSync PLL.
     NetworkFeedback {
         rtt_ms: f64,
         delay_gradient_ms: f64,
@@ -130,6 +133,12 @@ pub enum ControlMessage {
         packet_loss_pct: f64,
         #[serde(default)]
         recv_fps: f64,
+        /// Measured arrival-to-VSync wait on client display in ms (PLL target = 2.0ms).
+        #[serde(default)]
+        vsync_phase_error_ms: f64,
+        /// Active client display refresh rate in Hz (e.g. 60.0 or 120.0 ProMotion).
+        #[serde(default)]
+        display_hz: f64,
     },
     /// Host-side mini-GCC rate control state broadcast for HUD display.
     RateUpdate {
@@ -137,10 +146,12 @@ pub enum ControlMessage {
         congestion_state: String,
         fec_overhead_pct: u8,
     },
-    /// Live dynamic output resize request (triggers headless `wlr-randr` + live caps change).
+    /// Live dynamic output resize request with HiDPI scale (Retina 1:1 pixel alignment).
     ResizeSession {
         width: u16,
         height: u16,
+        #[serde(default = "default_scale")]
+        scale: f32,
     },
     /// Optional RFC 9221 QUIC Datagram + Reed-Solomon FEC transport mode toggle.
     SetTransportMode {
@@ -151,6 +162,19 @@ pub enum ControlMessage {
     /// Bidirectional UTF-8 clipboard synchronization (client <-> host).
     ClipboardSync {
         text: String,
+    },
+    /// Zero-latency client hardware cursor shape update (host -> client).
+    CursorShape {
+        visible: bool,
+        hash: u64,
+        #[serde(default)]
+        named: String,
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        #[serde(default)]
+        rgba_base64: String,
     },
     Ping {
         client_ts_us: u64,
@@ -175,6 +199,9 @@ fn default_height() -> u16 {
 }
 fn default_codec() -> String {
     "hevc".to_string()
+}
+fn default_scale() -> f32 {
+    1.0
 }
 
 #[derive(Debug, Clone)]

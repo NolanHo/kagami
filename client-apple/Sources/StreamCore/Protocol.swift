@@ -20,12 +20,14 @@ public enum FrameKind: UInt8, Sendable {
   case h264AnnexB = 0
   case hevcAnnexB = 1
   case losslessPNG = 2
+  case av1OBU = 3
 
   public var label: String {
     switch self {
     case .h264AnnexB: return "H.264"
     case .hevcAnnexB: return "HEVC"
     case .losslessPNG: return "LOSSLESS"
+    case .av1OBU: return "AV1"
     }
   }
 }
@@ -175,7 +177,7 @@ public struct HelloMessage: Codable, Sendable {
     self.type = "hello"
     self.protocolVersion = KagamiProtocol.version
     self.clientName = clientName
-    self.supportedCodecs = ["h264", "hevc"]
+    self.supportedCodecs = ["h264", "hevc", "av1"]
     self.supportsLosslessPatch = true
     self.supportsAudioOpus = true
     self.preferredFps = preferredFps
@@ -288,6 +290,30 @@ public struct ClipboardSyncMessage: Codable, Sendable {
   public init(text: String) {
     self.type = "clipboard_sync"
     self.text = text
+  }
+}
+
+public struct CursorShapeMessage: Codable, Sendable {
+  public let type: String
+  public let visible: Bool
+  public let hash: UInt64
+  public let named: String
+  public let width: UInt16
+  public let height: UInt16
+  public let hotspotX: UInt16
+  public let hotspotY: UInt16
+  public let rgbaBase64: String
+
+  private enum CodingKeys: String, CodingKey {
+    case type
+    case visible
+    case hash
+    case named
+    case width
+    case height
+    case hotspotX = "hotspot_x"
+    case hotspotY = "hotspot_y"
+    case rgbaBase64 = "rgba_base64"
   }
 }
 

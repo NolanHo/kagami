@@ -9,6 +9,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
+use std::collections::VecDeque;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -19,7 +20,7 @@ use tracing::{debug, info, warn};
 
 use crate::algo::tile_hybrid::{encode_tile_patch_png, TileHybridTracker, TileRect};
 use crate::protocol::{
-    VideoFramePacket, FLAG_FULL_FRAME, FLAG_KEYFRAME, FLAG_STILL_REFINEMENT,
+    VideoFramePacket, FLAG_FULL_FRAME, FLAG_KEYFRAME, FLAG_STILL_REFINEMENT, FRAME_KIND_AV1_OBU,
     FRAME_KIND_H264_ANNEXB, FRAME_KIND_HEVC_ANNEXB, FRAME_KIND_LOSSLESS_PNG,
 };
 use crate::test_source::{InteractiveTestState, TestPatternGenerator};
@@ -31,11 +32,14 @@ const MAX_LOSSLESS_PATCH_BYTES: usize = 512 * 1024;
 pub enum VideoCodec {
     H264,
     Hevc,
+    Av1,
 }
 
 impl VideoCodec {
     pub fn from_str_lossy(s: &str) -> Self {
-        if s.eq_ignore_ascii_case("hevc") || s.eq_ignore_ascii_case("h265") {
+        if s.eq_ignore_ascii_case("av1") {
+            VideoCodec::Av1
+        } else if s.eq_ignore_ascii_case("hevc") || s.eq_ignore_ascii_case("h265") {
             VideoCodec::Hevc
         } else {
             VideoCodec::H264
@@ -46,6 +50,7 @@ impl VideoCodec {
         match self {
             VideoCodec::H264 => "h264",
             VideoCodec::Hevc => "hevc",
+            VideoCodec::Av1 => "av1",
         }
     }
 
@@ -53,6 +58,7 @@ impl VideoCodec {
         match self {
             VideoCodec::H264 => FRAME_KIND_H264_ANNEXB,
             VideoCodec::Hevc => FRAME_KIND_HEVC_ANNEXB,
+            VideoCodec::Av1 => FRAME_KIND_AV1_OBU,
         }
     }
 }
@@ -66,7 +72,7 @@ pub enum CaptureConfig {
     ExternalBgra {
         width: u32,
         height: u32,
-        rx: std_mpsc::Receiver<(Vec<u8>, u32, u32, &'static str)>,
+        rx: std_mpsc::Receiver<(Bytes, u32, u32, &'static str)>,
     },
     PipeWire {
         fd: RawFd,
@@ -121,13 +127,15 @@ impl MediaPipeline {
         let (enc_desc, encoder_name) = select_encoder_chain(cfg.codec, cfg.bitrate_kbps, cfg.fps)?;
         info!(encoder = %encoder_name, codec = cfg.codec.as_str(), bitrate_kbps = cfg.bitrate_kbps, "Selected GStreamer video encoder");
 
-        let has_raw_sink = !matches!(cfg.source, CaptureConfig::ExternalBgra { .. });
+        // Only TestPattern needs raw_sink in GStreamer; ExternalBgra drives hybrid tiles in
+        // headless.rs, and PipeWire runs 100% pure GPU zero-copy DMA-BUF -> VAMemory -> VCN!
+        let has_raw_sink = matches!(cfg.source, CaptureConfig::TestPattern { .. });
         let pipeline_str = match &cfg.source {
             CaptureConfig::TestPattern { width, height, .. } => format!(
                 "appsrc name=app_src is-live=true format=time do-timestamp=true \
                  caps=video/x-raw,format=BGRA,width={width},height={height},framerate={fps}/1 \
                  ! tee name=t \
-                 t. ! queue leaky=downstream max-size-buffers=2 ! {enc_desc} ! appsink name=video_sink sync=false drop=true max-buffers=2 \
+                 t. ! queue leaky=downstream max-size-buffers=1 ! {enc_desc} ! appsink name=video_sink sync=false drop=true max-buffers=1 \
                  t. ! queue leaky=downstream max-size-buffers=1 ! appsink name=raw_sink sync=false drop=true max-buffers=1",
                 fps = cfg.fps
             ),
@@ -139,11 +147,10 @@ impl MediaPipeline {
                 fps = cfg.fps
             ),
             CaptureConfig::PipeWire { fd, node_id, .. } => format!(
-                "pipewiresrc fd={fd} path={node_id} do-timestamp=true keepalive-time=100 \
-                 ! video/x-raw \
-                 ! tee name=t \
-                 t. ! queue leaky=downstream max-size-buffers=2 ! {enc_desc} ! appsink name=video_sink sync=false drop=true max-buffers=2 \
-                 t. ! queue leaky=downstream max-size-buffers=1 ! videoconvert ! video/x-raw,format=BGRA ! appsink name=raw_sink sync=false drop=true max-buffers=1"
+                "pipewiresrc name=pw_src fd={fd} path={node_id} do-timestamp=true keepalive-time=100 min-buffers=1 max-buffers=2 \
+                 ! queue leaky=downstream max-size-buffers=1 \
+                 ! {enc_desc} \
+                 ! appsink name=video_sink sync=false drop=true max-buffers=1"
             ),
         };
 
@@ -166,19 +173,34 @@ impl MediaPipeline {
 
         let start_epoch = Instant::now();
         let frame_counter = cfg.frame_counter.clone();
+        let push_times: Arc<Mutex<VecDeque<Instant>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(8)));
+        let pw_src_opt = pipeline.by_name("pw_src");
 
-        // Callback 1: Encoded H.264 / HEVC hardware video stream
+        // Callback 1: Encoded H.264 / HEVC / AV1 hardware video stream
         {
             let tx = frame_tx.clone();
             let dims = dims.clone();
             let counter = frame_counter.clone();
             let codec = cfg.codec;
+            let push_q = push_times.clone();
+            let logged_caps = Arc::new(AtomicBool::new(false));
 
             video_sink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |sink| {
                         let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                         let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
+
+                        if !logged_caps.swap(true, Ordering::Relaxed) {
+                            if let Some(pw) = &pw_src_opt {
+                                if let Some(pad) = pw.static_pad("src") {
+                                    if let Some(caps) = pad.current_caps() {
+                                        info!(pw_caps = %caps, "Negotiated PipeWire source caps");
+                                    }
+                                }
+                            }
+                        }
 
                         if let Some(caps) = sample.caps() {
                             if let Some(s) = caps.structure(0) {
@@ -193,6 +215,13 @@ impl MediaPipeline {
                             }
                         }
 
+                        let encode_us = push_q
+                            .lock()
+                            .ok()
+                            .and_then(|mut q| q.pop_front())
+                            .map(|t0| t0.elapsed().as_micros().min(250_000) as u32)
+                            .unwrap_or(1800);
+
                         let is_keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
                         let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
                         let payload = Bytes::copy_from_slice(map.as_slice());
@@ -204,7 +233,7 @@ impl MediaPipeline {
                             flags: (if is_keyframe { FLAG_KEYFRAME } else { 0 }) | FLAG_FULL_FRAME,
                             frame_id: counter.fetch_add(1, Ordering::Relaxed),
                             capture_ts_us: start_epoch.elapsed().as_micros() as u64,
-                            encode_us: 2000,
+                            encode_us,
                             width: w,
                             height: h,
                             rect_x: 0,
@@ -350,6 +379,7 @@ impl MediaPipeline {
                     .map_err(|_| anyhow!("app_src is not an AppSrc"))?;
 
                 let run_flag = running.clone();
+                let push_q = push_times.clone();
                 let fps = cfg.fps.max(1);
                 std::thread::Builder::new()
                     .name("kagami-test-gen".into())
@@ -360,6 +390,12 @@ impl MediaPipeline {
                         while run_flag.load(Ordering::Relaxed) {
                             let data = gen.next_frame();
                             let buf = gst::Buffer::from_slice(data);
+                            if let Ok(mut q) = push_q.lock() {
+                                if q.len() >= 6 {
+                                    q.pop_front();
+                                }
+                                q.push_back(Instant::now());
+                            }
                             if appsrc.push_buffer(buf).is_err() {
                                 break;
                             }
@@ -382,6 +418,7 @@ impl MediaPipeline {
 
                 let run_flag = running.clone();
                 let dims_c = dims.clone();
+                let push_q = push_times.clone();
                 let fps = cfg.fps.max(1);
                 std::thread::Builder::new()
                     .name("kagami-bgra-feed".into())
@@ -410,6 +447,12 @@ impl MediaPipeline {
                                         }
                                     }
                                     let buf = gst::Buffer::from_slice(raw);
+                                    if let Ok(mut q) = push_q.lock() {
+                                        if q.len() >= 6 {
+                                            q.pop_front();
+                                        }
+                                        q.push_back(Instant::now());
+                                    }
                                     if appsrc.push_buffer(buf).is_err() {
                                         break;
                                     }
@@ -509,7 +552,7 @@ fn select_encoder_chain(
     bitrate_kbps: u32,
     fps: u32,
 ) -> Result<(String, String)> {
-    let key_int = (fps.max(1) * 2).min(240);
+    let key_int = (fps.max(1) * 4).min(480);
     let has = |name: &str| gst::ElementFactory::find(name).is_some();
 
     match codec {
@@ -517,8 +560,9 @@ fn select_encoder_chain(
             if has("vah264enc") && has("vapostproc") {
                 Ok((
                     format!(
-                        "vapostproc ! video/x-raw,format=NV12 \
-                         ! vah264enc name=vid_enc bitrate={bitrate_kbps} key-int-max={key_int} b-frames=0 ref-frames=1 target-usage=7 \
+                        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12 \
+                         ! vah264enc name=vid_enc bitrate={bitrate_kbps} rate-control=vbr target-percentage=80 \
+                         key-int-max={key_int} b-frames=0 ref-frames=1 target-usage=4 mbbrc=enabled min-qp=12 max-qp=36 \
                          ! h264parse config-interval=-1 \
                          ! video/x-h264,stream-format=byte-stream,alignment=au"
                     ),
@@ -542,8 +586,9 @@ fn select_encoder_chain(
             if has("vah265enc") && has("vapostproc") {
                 Ok((
                     format!(
-                        "vapostproc ! video/x-raw,format=NV12 \
-                         ! vah265enc name=vid_enc bitrate={bitrate_kbps} key-int-max={key_int} b-frames=0 ref-frames=1 target-usage=7 \
+                        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12 \
+                         ! vah265enc name=vid_enc bitrate={bitrate_kbps} rate-control=vbr target-percentage=80 \
+                         key-int-max={key_int} b-frames=0 ref-frames=1 target-usage=4 mbbrc=enabled min-qp=12 max-qp=36 \
                          ! h265parse config-interval=-1 \
                          ! video/x-h265,stream-format=byte-stream,alignment=au"
                     ),
@@ -561,6 +606,26 @@ fn select_encoder_chain(
                 ))
             } else {
                 Err(anyhow!("No HEVC GStreamer encoder found"))
+            }
+        }
+        VideoCodec::Av1 => {
+            if has("vaav1enc") && has("vapostproc") && has("av1parse") {
+                // AMD VCN 4.0 AV1 hardware encoder with Screen Content Coding tools
+                // (`palette-mode=true`, `allow-intrabc=true`, `hierarchical-level=1` zero-reordering).
+                Ok((
+                    format!(
+                        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12 \
+                         ! vaav1enc name=vid_enc bitrate={bitrate_kbps} rate-control=vbr target-percentage=80 \
+                         key-int-max={key_int} hierarchical-level=1 target-usage=4 mbbrc=enabled \
+                         palette-mode=true allow-intrabc=true min-qp=36 max-qp=180 \
+                         ! av1parse \
+                         ! video/x-av1,stream-format=obu-stream,alignment=tu"
+                    ),
+                    "vaapi-av1-scc".into(),
+                ))
+            } else {
+                // Graceful fallback to HEVC if host GPU lacks AV1 hardware encode
+                select_encoder_chain(VideoCodec::Hevc, bitrate_kbps, fps)
             }
         }
     }

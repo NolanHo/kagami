@@ -74,7 +74,9 @@ public final class KagamiSession: ObservableObject {
   @Published public private(set) var hasVisibleFrame: Bool = false
   @Published public var losslessRefinementEnabled: Bool = true
   @Published public var clipboardSyncEnabled: Bool = true
-  @Published public var hideLocalCursorInLiveDesktop: Bool = true
+  /// Live desktop now uses PipeWire `cursor_mode=1` (Hidden) so the client keeps its native
+  /// 120Hz hardware cursor at 0ms latency; users can still hide it if connecting to legacy hosts.
+  @Published public var hideLocalCursorInLiveDesktop: Bool = false
   @Published public var audioMuted: Bool = false
   @Published public var preferFullScreenOnLaunch: Bool = false
   @Published public var isPlayerFullScreen: Bool = false
@@ -126,6 +128,27 @@ public final class KagamiSession: ObservableObject {
 
   public var onDecodedPixelBuffer: ((CVPixelBuffer) -> Void)?
   public var onForceRedrawRequested: (() -> Void)?
+  public var onCursorShape: ((CursorShapeMessage) -> Void)?
+
+  private let vsyncLock = NSLock()
+  private var latestVSyncWaitMs: Double = 0
+  private var latestDisplayHz: Double = 60.0
+
+  public func recordVSyncSample(waitMs: Double, displayHz: Double) {
+    vsyncLock.lock()
+    if latestVSyncWaitMs == 0 {
+      latestVSyncWaitMs = waitMs
+    } else {
+      latestVSyncWaitMs = latestVSyncWaitMs * 0.7 + waitMs * 0.3
+    }
+    if displayHz >= 24.0 && displayHz <= 360.0 {
+      latestDisplayHz = displayHz
+    }
+    vsyncLock.unlock()
+    decodeQueue.async {
+      self.tracker.recordVSync(waitMs: waitMs, displayHz: displayHz)
+    }
+  }
 
   private let bufferLock = NSLock()
   private var _latestPixelBuffer: CVPixelBuffer?
@@ -160,7 +183,10 @@ public final class KagamiSession: ObservableObject {
   private var reconnectWorkItem: DispatchWorkItem?
   private var shouldAutoReattach: Bool = false
   private var lastLaunchedApp:
-    (appId: String, width: UInt16, height: UInt16, codec: String, audio: Bool)?
+    (
+      appId: String, width: UInt16, height: UInt16, fps: UInt32, codec: String, audio: Bool,
+      scale: Float
+    )?
 
   // Video stall & black-screen watchdog state
   private var watchdogTimer: DispatchSourceTimer?
@@ -305,8 +331,10 @@ public final class KagamiSession: ObservableObject {
               prev.appId,
               width: prev.width,
               height: prev.height,
+              fps: prev.fps,
               codec: prev.codec,
-              audio: prev.audio
+              audio: prev.audio,
+              scale: prev.scale
             )
           } else {
             self.isStreaming = false
@@ -324,6 +352,12 @@ public final class KagamiSession: ObservableObject {
 
     t.onClipboardSync = { [weak self] text in
       self?.applyRemoteClipboard(text)
+    }
+
+    t.onCursorShape = { [weak self] msg in
+      DispatchQueue.main.async {
+        self?.onCursorShape?(msg)
+      }
     }
 
     t.onVideoStreamClosed = { [weak self] reason in
@@ -369,7 +403,8 @@ public final class KagamiSession: ObservableObject {
           self.stallMessage = nil
           self.runningSessionOnHost = started.asActiveInfo
           self.lastLaunchedApp = (
-            started.appId, started.width, started.height, started.codec, started.audioEnabled
+            started.appId, started.width, started.height, started.fps, started.codec,
+            started.audioEnabled, self.lastLaunchedApp?.scale ?? 1.0
           )
           self.windowTitle = started.windowTitle
           self.losslessRefinementEnabled = started.losslessRefinement
@@ -491,18 +526,24 @@ public final class KagamiSession: ObservableObject {
           if self.lastFrameId > 0 && header.frameId > self.lastFrameId + 1 {
             self.frameGapDropsInWindow += (header.frameId - self.lastFrameId - 1)
           }
-          if recvNow - self.lastFeedbackSent >= 0.5 {
+          if recvNow - self.lastFeedbackSent >= 0.20 {
             self.lastFeedbackSent = recvNow
             let totalExp = self.framesInFeedbackWindow + self.frameGapDropsInWindow
             let lossPct =
               totalExp > 0
               ? (Double(self.frameGapDropsInWindow) * 100.0 / Double(totalExp))
               : 0.0
+            self.vsyncLock.lock()
+            let vsyncWait = self.latestVSyncWaitMs
+            let dispHz = self.latestDisplayHz
+            self.vsyncLock.unlock()
             self.transport?.sendNetworkFeedback(
               rttMs: self.tracker.snapshot.rttMs,
               delayGradientMs: self.ewmaDelayGradientMs,
               packetLossPct: lossPct,
-              recvFps: self.tracker.snapshot.fps
+              recvFps: self.tracker.snapshot.fps,
+              vsyncPhaseErrorMs: vsyncWait,
+              displayHz: dispHz
             )
             self.framesInFeedbackWindow = 0
             self.frameGapDropsInWindow = 0
@@ -764,13 +805,15 @@ public final class KagamiSession: ObservableObject {
     _ app: AppEntry,
     width: UInt16? = nil,
     height: UInt16? = nil,
+    fps: UInt32 = 60,
     codec: String = "hevc",
     audio: Bool = true,
-    fullScreen: Bool = false
+    fullScreen: Bool = false,
+    scale: Float = 1.0
   ) {
     let w = width ?? app.defaultWidth
     let h = height ?? app.defaultHeight
-    lastLaunchedApp = (app.id, w, h, codec, audio)
+    lastLaunchedApp = (app.id, w, h, fps, codec, audio, scale)
     DispatchQueue.main.async {
       self.preferFullScreenOnLaunch = fullScreen
       self.isLaunching = true
@@ -781,9 +824,10 @@ public final class KagamiSession: ObservableObject {
       appId: app.id,
       width: w,
       height: h,
-      fps: 60,
+      fps: fps,
       codec: codec,
-      audio: audio
+      audio: audio,
+      scale: scale
     )
   }
 
@@ -791,11 +835,13 @@ public final class KagamiSession: ObservableObject {
     _ appId: String,
     width: UInt16 = 1280,
     height: UInt16 = 720,
+    fps: UInt32 = 60,
     codec: String = "hevc",
     audio: Bool = true,
-    fullScreen: Bool = false
+    fullScreen: Bool = false,
+    scale: Float = 1.0
   ) {
-    lastLaunchedApp = (appId, width, height, codec, audio)
+    lastLaunchedApp = (appId, width, height, fps, codec, audio, scale)
     DispatchQueue.main.async {
       self.preferFullScreenOnLaunch = fullScreen
       self.isLaunching = true
@@ -806,9 +852,10 @@ public final class KagamiSession: ObservableObject {
       appId: appId,
       width: width,
       height: height,
-      fps: 60,
+      fps: fps,
       codec: codec,
-      audio: audio
+      audio: audio,
+      scale: scale
     )
   }
 
@@ -840,8 +887,8 @@ public final class KagamiSession: ObservableObject {
     onForceRedrawRequested?()
   }
 
-  public func resizeRemoteSession(width: UInt16, height: UInt16) {
-    transport?.resizeSession(width: width, height: height)
+  public func resizeRemoteSession(width: UInt16, height: UInt16, scale: Float = 1.0) {
+    transport?.resizeSession(width: width, height: height, scale: scale)
   }
 
   private static func pixelBufferHasVisibleContent(_ pb: CVPixelBuffer) -> Bool {

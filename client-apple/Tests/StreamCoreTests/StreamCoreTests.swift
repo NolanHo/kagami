@@ -135,4 +135,33 @@ struct StreamCoreTests {
     // Dropping more than m shards must cleanly return nil.
     #expect(KagamiFecCodec.decodeFrame(Array(surviving.dropLast())) == nil)
   }
+
+  @Test("AV1 FrameKind, CursorShapeMessage, and av1C Sequence Header builder")
+  func av1AndCursorProtocolTests() throws {
+    var raw = Data(count: 40)
+    raw[0] = KagamiProtocol.streamVideo
+    raw[1] = FrameKind.av1OBU.rawValue
+    raw[2] = FrameFlags([.keyframe, .fullFrame]).rawValue
+    raw[39] = 16
+    let hdr = try #require(VideoFrameHeader.parse(raw))
+    #expect(hdr.frameKind == .av1OBU)
+    #expect(hdr.frameKind.label == "AV1")
+
+    // Synthetic AV1 Temporal Delimiter (0x12 0x00) + Sequence Header OBU (0x0A len=4 ...)
+    let obuStream = Data([0x12, 0x00, 0x0A, 0x04, 0x08, 0x00, 0x00, 0x00])
+    let seqObu = try #require(KagamiVideoDecoder.extractAV1SequenceHeaderOBU(from: obuStream))
+    #expect(seqObu.count == 6)
+    let av1C = try #require(KagamiVideoDecoder.buildAV1ConfigurationRecord(seqHeaderObu: seqObu))
+    #expect(av1C.count == 4 + seqObu.count)
+    #expect(av1C[0] == 0x81)
+
+    let curJson = Data(
+      #"{"type":"cursor_shape","visible":true,"hash":1234,"named":"text","width":16,"height":16,"hotspot_x":8,"hotspot_y":8,"rgba_base64":""}"#
+        .utf8
+    )
+    let cur = try JSONDecoder().decode(CursorShapeMessage.self, from: curJson)
+    #expect(cur.visible)
+    #expect(cur.named == "text")
+    #expect(cur.hotspotX == 8)
+  }
 }

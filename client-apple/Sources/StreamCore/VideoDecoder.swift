@@ -19,6 +19,8 @@ public final class KagamiVideoDecoder {
   private var sps: Data?
   private var pps: Data?
   private var vps: Data?
+  private var av1SeqHdr: Data?
+  private var av1Dims: (UInt16, UInt16) = (0, 0)
   private var lastBaseBuffer: CVPixelBuffer?
   public private(set) var lastErrorStatus: OSStatus = noErr
   public private(set) var lastErrorReason: String = ""
@@ -39,6 +41,8 @@ public final class KagamiVideoDecoder {
     sps = nil
     pps = nil
     vps = nil
+    av1SeqHdr = nil
+    av1Dims = (0, 0)
     lastBaseBuffer = nil
     lastErrorStatus = noErr
     lastErrorReason = ""
@@ -65,6 +69,10 @@ public final class KagamiVideoDecoder {
       pixelBuffer = decodeH264(annexB: payload, ptsUs: header.captureTsUs)
     case .hevcAnnexB:
       pixelBuffer = decodeHEVC(annexB: payload, ptsUs: header.captureTsUs)
+    case .av1OBU:
+      pixelBuffer = decodeAV1(
+        obuPayload: payload, width: header.width, height: header.height, ptsUs: header.captureTsUs
+      )
     }
     guard let pb = pixelBuffer else { return nil }
     lastBaseBuffer = pb
@@ -223,6 +231,168 @@ public final class KagamiVideoDecoder {
     return createVTSession(formatDesc: desc, codec: .hevcAnnexB)
   }
 
+  // MARK: - AV1 OBU Stream -> Apple Silicon Hardware VideoToolbox
+
+  private func decodeAV1(
+    obuPayload: Data, width: UInt16, height: UInt16, ptsUs: UInt64
+  ) -> CVPixelBuffer? {
+    if let seqObu = Self.extractAV1SequenceHeaderOBU(from: obuPayload) {
+      let dimsChanged = av1Dims.0 != width || av1Dims.1 != height
+      if av1SeqHdr != seqObu || dimsChanged || session == nil || activeCodec != .av1OBU {
+        if !configureAV1Session(seqHeaderObu: seqObu, width: width, height: height) {
+          return nil
+        }
+        av1SeqHdr = seqObu
+        av1Dims = (width, height)
+      }
+    }
+    guard let session, let formatDesc, activeCodec == .av1OBU else { return nil }
+    return decodeRawSampleBuffer(
+      obuPayload, session: session, formatDesc: formatDesc, ptsUs: ptsUs
+    )
+  }
+
+  private func configureAV1Session(seqHeaderObu: Data, width: UInt16, height: UInt16) -> Bool {
+    if let s = session { VTDecompressionSessionInvalidate(s) }
+    session = nil
+    formatDesc = nil
+
+    guard let av1C = Self.buildAV1ConfigurationRecord(seqHeaderObu: seqHeaderObu) else {
+      lastErrorReason = "Failed building av1C box from Sequence Header OBU"
+      return false
+    }
+    let atoms: [String: Any] = ["av1C": av1C]
+    let extensions: [String: Any] = [
+      kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms as String: atoms
+    ]
+    var desc: CMVideoFormatDescription?
+    let status = CMVideoFormatDescriptionCreate(
+      allocator: kCFAllocatorDefault,
+      codecType: kCMVideoCodecType_AV1,
+      width: Int32(max(width, 16)),
+      height: Int32(max(height, 16)),
+      extensions: extensions as CFDictionary,
+      formatDescriptionOut: &desc
+    )
+    guard status == noErr, let desc else {
+      lastErrorStatus = status
+      lastErrorReason = "CMVideoFormatDescriptionCreate(AV1) failed (\(status))"
+      return false
+    }
+    return createVTSession(formatDesc: desc, codec: .av1OBU)
+  }
+
+  /// Extracts the first `OBU_SEQUENCE_HEADER` (type 1, including its OBU header + size)
+  /// from an AV1 OBU temporal unit (`stream-format=obu-stream`).
+  public static func extractAV1SequenceHeaderOBU(from data: Data) -> Data? {
+    let bytes = [UInt8](data)
+    var i = 0
+    while i < bytes.count {
+      let start = i
+      let hdr = bytes[i]
+      i += 1
+      let obuType = (hdr >> 3) & 0x0F
+      let hasExtension = (hdr & 0x04) != 0
+      let hasSize = (hdr & 0x02) != 0
+      if hasExtension {
+        guard i < bytes.count else { break }
+        i += 1
+      }
+      var payloadSize = bytes.count - i
+      if hasSize {
+        var sz = 0
+        var shift = 0
+        while i < bytes.count && shift < 56 {
+          let b = bytes[i]
+          i += 1
+          sz |= Int(b & 0x7F) << shift
+          if (b & 0x80) == 0 { break }
+          shift += 7
+        }
+        payloadSize = sz
+      }
+      let end = i + payloadSize
+      guard end <= bytes.count else { break }
+      if obuType == 1 {
+        return Data(bytes[start..<end])
+      }
+      i = end
+    }
+    return nil
+  }
+
+  /// Builds an ISO BMFF `av1C` codec configuration record from a Sequence Header OBU.
+  public static func buildAV1ConfigurationRecord(seqHeaderObu: Data) -> Data? {
+    let bytes = [UInt8](seqHeaderObu)
+    guard bytes.count >= 4 else { return nil }
+    let hdr = bytes[0]
+    let obuType = (hdr >> 3) & 0x0F
+    guard obuType == 1 else { return nil }
+    var idx = 1
+    if (hdr & 0x04) != 0 { idx += 1 }
+    if (hdr & 0x02) != 0 {
+      while idx < bytes.count {
+        let b = bytes[idx]
+        idx += 1
+        if (b & 0x80) == 0 { break }
+      }
+    }
+    guard idx < bytes.count else { return nil }
+
+    var bitPos = idx * 8
+    func readBits(_ n: Int) -> UInt8 {
+      var val: UInt8 = 0
+      for _ in 0..<n {
+        let byteIdx = bitPos / 8
+        let bitInByte = 7 - (bitPos % 8)
+        bitPos += 1
+        if byteIdx < bytes.count {
+          val = (val << 1) | ((bytes[byteIdx] >> bitInByte) & 1)
+        }
+      }
+      return val
+    }
+
+    let seqProfile = readBits(3)
+    _ = readBits(1)  // still_picture
+    let reducedHdr = readBits(1)
+    var seqLevelIdx0: UInt8 = 8
+    var seqTier0: UInt8 = 0
+    if reducedHdr == 1 {
+      seqLevelIdx0 = readBits(5)
+    } else {
+      let timingPresent = readBits(1)
+      if timingPresent == 0 {
+        let initDelayPresent = readBits(1)
+        let opCntMinus1 = readBits(5)
+        for op in 0...Int(opCntMinus1) {
+          _ = readBits(8)
+          _ = readBits(4)  // operating_point_idc (12 bits)
+          let lvl = readBits(5)
+          let tier = lvl > 7 ? readBits(1) : 0
+          if op == 0 {
+            seqLevelIdx0 = lvl
+            seqTier0 = tier
+          }
+          if initDelayPresent == 1 {
+            if readBits(1) == 1 {
+              _ = readBits(4)
+            }
+          }
+        }
+      }
+    }
+
+    var out = Data(capacity: 4 + seqHeaderObu.count)
+    out.append(0x81)  // marker=1, version=1
+    out.append(((seqProfile & 0x07) << 5) | (seqLevelIdx0 & 0x1F))
+    // Default 8-bit 4:2:0 flags (high_bitdepth=0, twelve_bit=0, mono=0, subsampling_x=1, subsampling_y=1)
+    out.append(((seqTier0 & 0x01) << 7) | 0x0C)
+    out.append(0x00)
+    out.append(seqHeaderObu)
+    return out
+  }
+
   private func createVTSession(formatDesc: CMVideoFormatDescription, codec: FrameKind) -> Bool {
     let destAttrs: [String: Any] = [
       kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
@@ -239,6 +409,11 @@ public final class KagamiVideoDecoder {
     )
     guard st == noErr, let sess else { return false }
     VTSessionSetProperty(sess, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+    VTSessionSetProperty(
+      sess,
+      key: kVTDecompressionPropertyKey_MaximizePowerEfficiency,
+      value: kCFBooleanFalse
+    )
     self.formatDesc = formatDesc
     self.session = sess
     self.activeCodec = codec
@@ -259,27 +434,35 @@ public final class KagamiVideoDecoder {
       withUnsafeBytes(of: &beLen) { avcc.append(contentsOf: $0) }
       avcc.append(n)
     }
+    return decodeRawSampleBuffer(avcc, session: session, formatDesc: formatDesc, ptsUs: ptsUs)
+  }
 
+  private func decodeRawSampleBuffer(
+    _ rawBytes: Data,
+    session: VTDecompressionSession,
+    formatDesc: CMVideoFormatDescription,
+    ptsUs: UInt64
+  ) -> CVPixelBuffer? {
     var blockBuf: CMBlockBuffer?
     let allocStatus = CMBlockBufferCreateWithMemoryBlock(
       allocator: kCFAllocatorDefault,
       memoryBlock: nil,
-      blockLength: avcc.count,
+      blockLength: rawBytes.count,
       blockAllocator: kCFAllocatorDefault,
       customBlockSource: nil,
       offsetToData: 0,
-      dataLength: avcc.count,
+      dataLength: rawBytes.count,
       flags: 0,
       blockBufferOut: &blockBuf
     )
     guard allocStatus == kCMBlockBufferNoErr, let blockBuf else { return nil }
 
-    let copyStatus = avcc.withUnsafeBytes { raw in
+    let copyStatus = rawBytes.withUnsafeBytes { raw in
       CMBlockBufferReplaceDataBytes(
         with: raw.baseAddress!,
         blockBuffer: blockBuf,
         offsetIntoDestination: 0,
-        dataLength: avcc.count
+        dataLength: rawBytes.count
       )
     }
     guard copyStatus == kCMBlockBufferNoErr else { return nil }
@@ -290,7 +473,7 @@ public final class KagamiVideoDecoder {
       presentationTimeStamp: CMTime(value: Int64(ptsUs), timescale: 1_000_000),
       decodeTimeStamp: .invalid
     )
-    var sampleSize = avcc.count
+    var sampleSize = rawBytes.count
     let sbStatus = CMSampleBufferCreateReady(
       allocator: kCFAllocatorDefault,
       dataBuffer: blockBuf,

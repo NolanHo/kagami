@@ -3,6 +3,7 @@
 
 import AppKit
 import CoreVideo
+import Darwin
 import Metal
 import MetalKit
 import StreamCore
@@ -19,6 +20,9 @@ private let metalShaderSource = """
 
   struct Uniforms {
       float2 scale;
+      float2 texSize;
+      float pixelExact;
+      float pad;
   };
 
   vertex VertexOut kagamiVertex(uint vid [[vertex_id]], constant Uniforms &u [[buffer(0)]]) {
@@ -40,14 +44,47 @@ private let metalShaderSource = """
       return out;
   }
 
-  fragment float4 kagamiFragment(VertexOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
-      constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-      return float4(tex.sample(s, in.texCoord).rgb, 1.0);
+  fragment float4 kagamiFragment(
+      VertexOut in [[stage_in]],
+      texture2d<float> tex [[texture(0)]],
+      constant Uniforms &u [[buffer(0)]]
+  ) {
+      if (u.pixelExact > 0.5) {
+          // True 1:1 physical Retina alignment: zero bilinear softening!
+          constexpr sampler sn(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
+          return float4(tex.sample(sn, in.texCoord).rgb, 1.0);
+      }
+      // Subtle contrast-adaptive sharpening (CAS-style) over bilinear for crisp scaled text.
+      constexpr sampler sl(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+      float2 px = 1.0 / max(u.texSize, float2(1.0, 1.0));
+      float3 c = tex.sample(sl, in.texCoord).rgb;
+      float3 n = tex.sample(sl, in.texCoord + float2(0.0, -px.y)).rgb;
+      float3 s = tex.sample(sl, in.texCoord + float2(0.0,  px.y)).rgb;
+      float3 w = tex.sample(sl, in.texCoord + float2(-px.x, 0.0)).rgb;
+      float3 e = tex.sample(sl, in.texCoord + float2( px.x, 0.0)).rgb;
+      float3 blur = 0.25 * (n + s + w + e);
+      float3 sharpened = clamp(c + (c - blur) * 0.28, 0.0, 1.0);
+      return float4(sharpened, 1.0);
   }
   """
 
 private struct Uniforms {
   var scale: SIMD2<Float>
+  var texSize: SIMD2<Float>
+  var pixelExact: Float
+  var pad: Float
+}
+
+private let machTimebaseInfo: mach_timebase_info_data_t = {
+  var info = mach_timebase_info_data_t()
+  mach_timebase_info(&info)
+  return info
+}()
+
+private func machHostDeltaMs(from start: UInt64, to end: UInt64) -> Double {
+  guard end >= start, machTimebaseInfo.denom > 0 else { return 0 }
+  let nanos = Double(end - start) * Double(machTimebaseInfo.numer) / Double(machTimebaseInfo.denom)
+  return nanos / 1_000_000.0
 }
 
 /// Zero-copy Metal video view supporting BOTH:
@@ -62,6 +99,15 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
   private var latestPixelBuffer: CVPixelBuffer?
   private var videoWidth: CGFloat = 1280
   private var videoHeight: CGFloat = 720
+  private var frameDirty: Bool = false
+  private var lastFrameArrivalHostTime: UInt64 = 0
+  private var pendingVSyncDraw: Bool = false
+  private var displayLink: CVDisplayLink?
+  private var currentDisplayId: CGDirectDisplayID = 0
+  private var resizeDebounceWorkItem: DispatchWorkItem?
+  private var lastSentResize: (Int, Int, Int) = (0, 0, 0)
+  private var cursorCache: [UInt64: NSCursor] = [:]
+  private var activeRemoteCursor: NSCursor = .arrow
   private var lastModifierFlags: NSEvent.ModifierFlags = []
   private var cursorHiddenForLock = false
   private var localCursorHidden = false
@@ -115,7 +161,8 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
   public var onToggleFillMode: (() -> Void)?
   public var onRefreshRequested: (() -> Void)?
   public var onFullScreenChanged: ((Bool) -> Void)?
-  public var onWindowResized: ((CGSize) -> Void)?
+  public var onWindowResized: ((CGSize, CGFloat) -> Void)?
+  public var onVSyncMetrics: ((Double, Double) -> Void)?
 
   private var windowObservers: [NSObjectProtocol] = []
 
@@ -134,14 +181,17 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
       CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &textureCache)
       setupPipeline(device: dev)
     }
-    // Double-buffering instead of triple-buffering cuts 1 full frame (~16.6ms) of Mac display lag
+    // Double-buffering + displaySyncEnabled cuts 1 full frame of lag while staying tear-free
     if let metalLayer = self.layer as? CAMetalLayer {
       metalLayer.maximumDrawableCount = 2
+      metalLayer.displaySyncEnabled = true
     }
     Self.activeViewForDiag = self
   }
 
   deinit {
+    stopDisplayLink()
+    resizeDebounceWorkItem?.cancel()
     for obs in windowObservers {
       NotificationCenter.default.removeObserver(obs)
     }
@@ -252,22 +302,181 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     }
   }
 
+  private func startOrUpdateDisplayLink() {
+    let screenId: CGDirectDisplayID = {
+      if let num = window?.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")]
+        as? NSNumber
+      {
+        return CGDirectDisplayID(num.uint32Value)
+      }
+      return CGMainDisplayID()
+    }()
+
+    if let existing = displayLink {
+      if screenId != currentDisplayId {
+        CVDisplayLinkSetCurrentCGDisplay(existing, screenId)
+        currentDisplayId = screenId
+      }
+      if !CVDisplayLinkIsRunning(existing) {
+        CVDisplayLinkStart(existing)
+      }
+      return
+    }
+
+    var link: CVDisplayLink?
+    guard CVDisplayLinkCreateWithCGDisplay(screenId, &link) == kCVReturnSuccess,
+      let link
+    else {
+      return
+    }
+    currentDisplayId = screenId
+    let unmanagedSelf = Unmanaged.passUnretained(self).toOpaque()
+    CVDisplayLinkSetOutputCallback(
+      link,
+      { _, _, inOutputTime, _, _, userInfo -> CVReturn in
+        guard let userInfo else { return kCVReturnSuccess }
+        let view = Unmanaged<KagamiMetalNSView>.fromOpaque(userInfo).takeUnretainedValue()
+        view.handleDisplayLinkTick(outputTime: inOutputTime.pointee)
+        return kCVReturnSuccess
+      },
+      unmanagedSelf
+    )
+    CVDisplayLinkStart(link)
+    self.displayLink = link
+  }
+
+  private func stopDisplayLink() {
+    if let link = displayLink {
+      CVDisplayLinkStop(link)
+      displayLink = nil
+    }
+  }
+
+  private func handleDisplayLinkTick(outputTime: CVTimeStamp) {
+    frameLock.lock()
+    let dirty = frameDirty
+    let arrival = lastFrameArrivalHostTime
+    let alreadyQueued = pendingVSyncDraw
+    if dirty && !alreadyQueued {
+      frameDirty = false
+      pendingVSyncDraw = true
+    }
+    frameLock.unlock()
+
+    guard dirty && !alreadyQueued else { return }
+
+    let period = max(outputTime.videoRefreshPeriod, 1)
+    let displayHz = Double(outputTime.videoTimeScale) / Double(period)
+    let waitMs =
+      arrival > 0 ? min(33.0, max(0.0, machHostDeltaMs(from: arrival, to: outputTime.hostTime))) : 0
+    onVSyncMetrics?(waitMs, displayHz)
+
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.frameLock.lock()
+      self.pendingVSyncDraw = false
+      self.frameLock.unlock()
+      if self.window != nil && self.bounds.width > 0 && self.bounds.height > 0 {
+        self.draw()
+      }
+    }
+  }
+
+  /// Applies a zero-latency remote cursor shape (`NSCursor`) cached by hash so the macOS
+  /// hardware cursor reflects I-beam, hand, resize arrows, or custom app pointers instantly.
+  public func applyRemoteCursorShape(_ msg: CursorShapeMessage) {
+    if !msg.visible {
+      return
+    }
+    if let cached = cursorCache[msg.hash] {
+      activeRemoteCursor = cached
+      if isPointerInView && !fpsPointerLock && !localCursorHidden {
+        cached.set()
+      }
+      return
+    }
+    var resolved: NSCursor?
+    if !msg.rgbaBase64.isEmpty, let rgba = Data(base64Encoded: msg.rgbaBase64),
+      msg.width > 0, msg.height > 0,
+      rgba.count >= Int(msg.width) * Int(msg.height) * 4
+    {
+      let w = Int(msg.width)
+      let h = Int(msg.height)
+      if let prov = CGDataProvider(data: rgba as CFData),
+        let cg = CGImage(
+          width: w,
+          height: h,
+          bitsPerComponent: 8,
+          bitsPerPixel: 32,
+          bytesPerRow: w * 4,
+          space: CGColorSpaceCreateDeviceRGB(),
+          bitmapInfo: CGBitmapInfo(
+            rawValue: CGBitmapInfo.byteOrder32Big.rawValue
+              | CGImageAlphaInfo.premultipliedLast.rawValue),
+          provider: prov,
+          decode: nil,
+          shouldInterpolate: true,
+          intent: .defaultIntent
+        )
+      {
+        let scale = window?.backingScaleFactor ?? 2.0
+        let img = NSImage(
+          cgImage: cg,
+          size: NSSize(width: CGFloat(w) / scale, height: CGFloat(h) / scale)
+        )
+        let hot = NSPoint(
+          x: CGFloat(msg.hotspotX) / scale,
+          y: CGFloat(msg.hotspotY) / scale
+        )
+        resolved = NSCursor(image: img, hotSpot: hot)
+      }
+    }
+    if resolved == nil {
+      switch msg.named.lowercased() {
+      case "text", "ibeam", "xterm": resolved = .iBeam
+      case "pointer", "hand", "hand2": resolved = .pointingHand
+      case "crosshair": resolved = .crosshair
+      case "grab", "openhand": resolved = .openHand
+      case "grabbing", "closedhand": resolved = .closedHand
+      case "ew-resize", "col-resize": resolved = .resizeLeftRight
+      case "ns-resize", "row-resize": resolved = .resizeUpDown
+      default: resolved = .arrow
+      }
+    }
+    if let cursor = resolved {
+      if cursorCache.count > 64 {
+        cursorCache.removeAll(keepingCapacity: true)
+      }
+      cursorCache[msg.hash] = cursor
+      activeRemoteCursor = cursor
+      if isPointerInView && !fpsPointerLock && !localCursorHidden {
+        cursor.set()
+      }
+    }
+  }
+
   public func updatePixelBuffer(_ pb: CVPixelBuffer) {
+    let arrival = mach_absolute_time()
     frameLock.lock()
     latestPixelBuffer = pb
     videoWidth = CGFloat(CVPixelBufferGetWidth(pb))
     videoHeight = CGFloat(CVPixelBufferGetHeight(pb))
     diagUpdateCount += 1
+    frameDirty = true
+    lastFrameArrivalHostTime = arrival
+    let hasLink = (displayLink != nil)
     frameLock.unlock()
 
-    DispatchQueue.main.async { [weak self] in
-      guard let self else { return }
-      // Drive draw() directly when attached to a live window so macOS MTKView never
-      // silently drops needsDisplay across fullscreen Space transitions or static desktops.
-      if self.window != nil && self.bounds.width > 0 && self.bounds.height > 0 {
-        self.draw()
-      } else {
-        self.needsDisplay = true
+    // When a CVDisplayLink is active on a live screen, let the VSync callback pace draw()
+    // cleanly at 120Hz/60Hz ProMotion cadence; otherwise draw immediately (e.g. headless verify).
+    if !hasLink {
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        if self.window != nil && self.bounds.width > 0 && self.bounds.height > 0 {
+          self.draw()
+        } else {
+          self.needsDisplay = true
+        }
       }
     }
   }
@@ -318,6 +527,8 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
         NSWindow.didBecomeKeyNotification,
         NSWindow.didResignKeyNotification,
         NSWindow.didEndLiveResizeNotification,
+        NSWindow.didChangeScreenNotification,
+        NSWindow.didChangeBackingPropertiesNotification,
       ]
       for name in names {
         let obs = nc.addObserver(forName: name, object: win, queue: .main) {
@@ -331,9 +542,10 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
               self.onFullScreenChanged?(win.styleMask.contains(.fullScreen))
             }
           }
+          self.startOrUpdateDisplayLink()
           self.syncLocalCursorVisibility()
           self.forceRedraw()
-          self.onWindowResized?(self.bounds.size)
+          self.scheduleRetinaResizeReport()
         }
         windowObservers.append(obs)
       }
@@ -345,11 +557,35 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
         self?.unhideLocalCursorIfNeeded()
       }
       windowObservers.append(appResign)
+      startOrUpdateDisplayLink()
       onFullScreenChanged?(win.styleMask.contains(.fullScreen))
       forceRedraw()
+      scheduleRetinaResizeReport()
     } else {
+      stopDisplayLink()
       unhideLocalCursorIfNeeded()
     }
+  }
+
+  private func scheduleRetinaResizeReport() {
+    resizeDebounceWorkItem?.cancel()
+    let item = DispatchWorkItem { [weak self] in
+      guard let self, let win = self.window else { return }
+      let scale = max(win.backingScaleFactor, 1.0)
+      let physSize = CGSize(
+        width: self.bounds.width * scale,
+        height: self.bounds.height * scale
+      )
+      guard physSize.width >= 640, physSize.height >= 400 else { return }
+      let key = (
+        Int(physSize.width.rounded()), Int(physSize.height.rounded()), Int((scale * 100).rounded())
+      )
+      guard key != self.lastSentResize else { return }
+      self.lastSentResize = key
+      self.onWindowResized?(physSize, scale)
+    }
+    resizeDebounceWorkItem = item
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: item)
   }
 
   public override func layout() {
@@ -416,10 +652,18 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
             scale.y = viewAspect / videoAspect
           }
         }
-        var uniforms = Uniforms(scale: scale)
+        let isExact =
+          abs(viewW - Float(vw)) <= 1.5 && abs(viewH - Float(vh)) <= 1.5
+        var uniforms = Uniforms(
+          scale: scale,
+          texSize: SIMD2<Float>(Float(max(vw, 1)), Float(max(vh, 1))),
+          pixelExact: isExact ? 1.0 : 0.0,
+          pad: 0.0
+        )
 
         encoder.setRenderPipelineState(pipelineState)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
         encoder.setFragmentTexture(metalTex, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
       }
@@ -784,23 +1028,32 @@ public struct MetalVideoRepresentable: NSViewRepresentable {
     view.onFullScreenChanged = { [weak session] isFS in
       DispatchQueue.main.async { session?.isPlayerFullScreen = isFS }
     }
-    view.onWindowResized = { [weak session] size in
+    view.onWindowResized = { [weak session] physSize, backingScale in
       guard let session,
         session.runningSessionOnHost?.appId == "desktop",
-        size.width >= 640, size.height >= 400
+        physSize.width >= 640, physSize.height >= 400
       else {
         return
       }
-      // Align headless Wayland desktop output to the Mac window/fullscreen dimensions (even ints)
-      let w = UInt16(min(2560, max(640, (Int(size.width) / 2) * 2)))
-      let h = UInt16(min(1600, max(400, (Int(size.height) / 2) * 2)))
-      session.resizeRemoteSession(width: w, height: h)
+      // Align headless Wayland desktop output 1:1 to exact Mac physical Retina pixels + scale!
+      let w = UInt16(min(3840, max(640, (Int(physSize.width) / 2) * 2)))
+      let h = UInt16(min(2160, max(400, (Int(physSize.height) / 2) * 2)))
+      // Preserve logical UI density when clamping a 5K monitor down to 4K max output
+      let clampRatio = Float(w) / Float(max(physSize.width, 1))
+      let effScale = max(1.0, min(2.5, Float(backingScale) * clampRatio))
+      session.resizeRemoteSession(width: w, height: h, scale: effScale)
+    }
+    view.onVSyncMetrics = { [weak session] waitMs, displayHz in
+      session?.recordVSyncSample(waitMs: waitMs, displayHz: displayHz)
     }
     session.onDecodedPixelBuffer = { [weak view] pb in
       view?.updatePixelBuffer(pb)
     }
     session.onForceRedrawRequested = { [weak view] in
       view?.forceRedraw()
+    }
+    session.onCursorShape = { [weak view] msg in
+      view?.applyRemoteCursorShape(msg)
     }
     if let existing = session.latestPixelBuffer {
       view.updatePixelBuffer(existing)

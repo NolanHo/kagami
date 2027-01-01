@@ -20,6 +20,8 @@ public struct TelemetrySnapshot: Sendable {
   public var gccTargetKbps: UInt32 = 0
   public var gccState: String = "normal"
   public var fecOverheadPct: UInt8 = 0
+  public var vsyncWaitMs: Double = 0
+  public var displayHz: Double = 60.0
 
   public init() {}
 }
@@ -55,6 +57,17 @@ public final class TelemetryTracker {
     snapshot.gccTargetKbps = upd.targetBitrateKbps
     snapshot.gccState = upd.congestionState
     snapshot.fecOverheadPct = upd.fecOverheadPct
+  }
+
+  public func recordVSync(waitMs: Double, displayHz: Double) {
+    if snapshot.vsyncWaitMs == 0 {
+      snapshot.vsyncWaitMs = waitMs
+    } else {
+      snapshot.vsyncWaitMs = snapshot.vsyncWaitMs * 0.75 + waitMs * 0.25
+    }
+    if displayHz >= 24.0 && displayHz <= 360.0 {
+      snapshot.displayHz = displayHz
+    }
   }
 
   public func recordFrame(header: VideoFrameHeader, payloadBytes: Int, decodeMs: Double) {

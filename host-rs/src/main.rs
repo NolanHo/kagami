@@ -20,11 +20,12 @@ mod protocol;
 mod test_source;
 
 use anyhow::{anyhow, Context, Result};
+use bytes::Bytes;
 use clap::{Parser, ValueEnum};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -52,6 +53,7 @@ use crate::test_source::InteractiveTestState;
 enum CodecArg {
     H264,
     Hevc,
+    Av1,
 }
 
 #[derive(Parser, Debug)]
@@ -70,7 +72,7 @@ struct Args {
     codec: CodecArg,
 
     /// Default video bitrate in kbps
-    #[arg(long, default_value_t = 14000)]
+    #[arg(long, default_value_t = 24000)]
     bitrate: u32,
 
     /// Default target framerate
@@ -158,6 +160,7 @@ struct RunningSession {
     input: SessionInputSink,
     lossless_enabled: Arc<AtomicBool>,
     cursor_overlay: Arc<AtomicBool>,
+    vsync_phase_adjust_us: Arc<AtomicI64>,
     use_datagram_fec: Arc<AtomicBool>,
     fec_overhead_pct: Arc<AtomicU8>,
     gcc: Mutex<MiniGccController>,
@@ -211,6 +214,7 @@ impl DaemonState {
         guard.as_ref().map(|s| s.info.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn launch_or_attach(
         self: &Arc<Self>,
         app_id: &str,
@@ -219,6 +223,7 @@ impl DaemonState {
         fps: u32,
         codec_str: &str,
         audio_requested: bool,
+        scale: f32,
     ) -> Result<Arc<RunningSession>> {
         let mut guard = self.active.lock().await;
 
@@ -257,18 +262,30 @@ impl DaemonState {
         let fps = fps.clamp(15, 120);
 
         let is_fps = spec.entry.category.eq_ignore_ascii_case("fps");
-        let effective_bitrate = if is_fps {
-            self.default_bitrate.max(16_000)
+        let is_live_desktop = matches!(spec.launch, AppLaunchKind::LiveDesktopPortal);
+        let pixels = u32::from(w) * u32::from(h);
+        // Scale bitrate budgets with pixel density & framerate so Retina 3K/5K desktops
+        // and 120fps games stay razor-sharp without starving on high-speed 5 GHz LANs.
+        let (res_default_kbps, res_max_kbps) = if is_live_desktop || pixels > 1920 * 1200 {
+            (40_000u32, 70_000u32)
+        } else if pixels > 1280 * 800 || is_fps || fps > 60 {
+            (26_000u32, 48_000u32)
         } else {
-            self.default_bitrate
+            (16_000u32, 30_000u32)
         };
-        let initial_lossless = if is_fps { false } else { self.default_lossless };
+        let effective_bitrate = self.default_bitrate.max(res_default_kbps);
+        let initial_lossless = if is_fps || is_live_desktop {
+            false
+        } else {
+            self.default_lossless
+        };
         let lossless_enabled = Arc::new(AtomicBool::new(initial_lossless));
         let cursor_overlay = Arc::new(AtomicBool::new(false));
+        let vsync_phase_adjust_us = Arc::new(AtomicI64::new(0));
         let use_datagram_fec = Arc::new(AtomicBool::new(false));
         let fec_overhead_pct = Arc::new(AtomicU8::new(15));
-        let min_bitrate = if is_fps { 4_000 } else { 3_000 };
-        let max_bitrate = if is_fps { 24_000 } else { 18_000 };
+        let min_bitrate = if is_fps { 6_000 } else { 4_000 };
+        let max_bitrate = res_max_kbps;
         let gcc = Mutex::new(MiniGccController::new(
             effective_bitrate,
             min_bitrate,
@@ -358,8 +375,7 @@ impl DaemonState {
                     (None, None)
                 };
 
-                let (raw_tx, raw_rx) =
-                    std_mpsc::sync_channel::<(Vec<u8>, u32, u32, &'static str)>(1);
+                let (raw_tx, raw_rx) = std_mpsc::sync_channel::<(Bytes, u32, u32, &'static str)>(1);
                 let runner = HeadlessRunner::start(
                     HeadlessLaunchSpec {
                         session_tag: session_id.clone(),
@@ -369,11 +385,13 @@ impl DaemonState {
                         env: std::collections::HashMap::new(),
                         width: w as u32,
                         height: h as u32,
+                        scale,
                         fps,
                         pulse_sink,
                         still_delay_ms: self.still_ms,
                         lossless_enabled: lossless_enabled.clone(),
                         cursor_overlay: cursor_overlay.clone(),
+                        vsync_phase_adjust_us: vsync_phase_adjust_us.clone(),
                         is_desktop: true,
                     },
                     raw_tx,
@@ -426,8 +444,7 @@ impl DaemonState {
                     })
                     .collect();
 
-                let (raw_tx, raw_rx) =
-                    std_mpsc::sync_channel::<(Vec<u8>, u32, u32, &'static str)>(1);
+                let (raw_tx, raw_rx) = std_mpsc::sync_channel::<(Bytes, u32, u32, &'static str)>(1);
                 let runner = HeadlessRunner::start(
                     HeadlessLaunchSpec {
                         session_tag: session_id.clone(),
@@ -437,11 +454,13 @@ impl DaemonState {
                         env,
                         width: w as u32,
                         height: h as u32,
+                        scale,
                         fps,
                         pulse_sink,
                         still_delay_ms: self.still_ms,
                         lossless_enabled: lossless_enabled.clone(),
                         cursor_overlay: cursor_overlay.clone(),
+                        vsync_phase_adjust_us: vsync_phase_adjust_us.clone(),
                         is_desktop: false,
                     },
                     raw_tx,
@@ -538,6 +557,7 @@ impl DaemonState {
             input: input_sink,
             lossless_enabled,
             cursor_overlay,
+            vsync_phase_adjust_us,
             use_datagram_fec,
             fec_overhead_pct,
             gcc,
@@ -620,6 +640,7 @@ async fn main() -> Result<()> {
     let default_codec = match args.codec {
         CodecArg::H264 => VideoCodec::H264,
         CodecArg::Hevc => VideoCodec::Hevc,
+        CodecArg::Av1 => VideoCodec::Av1,
     };
     let best_encoder = detect_best_encoder_name(default_codec);
     let headless_capable = std::process::Command::new("which")
@@ -660,11 +681,12 @@ async fn main() -> Result<()> {
     transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
     transport.max_concurrent_uni_streams(512u32.into());
-    // Cap send window so video bursts never bloat the QUIC pacing queue ahead of input/control
-    transport.send_window(4 * 1024 * 1024);
+    transport.initial_rtt(Duration::from_millis(4));
+    // Size send window for 3K/5K 120fps VBR bursts without bloating pacing latency
+    transport.send_window(8 * 1024 * 1024);
     // Enable RFC 9221 QUIC Datagrams for optional Reed-Solomon FEC transport mode
-    transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-    transport.datagram_send_buffer_size(2 * 1024 * 1024);
+    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    transport.datagram_send_buffer_size(4 * 1024 * 1024);
     server_cfg.transport_config(Arc::new(transport));
 
     let endpoint = quinn::Endpoint::server(server_cfg, args.bind)
@@ -1030,10 +1052,13 @@ async fn handle_client(
                                 fps,
                                 codec,
                                 audio,
+                                scale,
                             } => {
-                                info!(%app_id, width, height, fps, %codec, audio, "Client requested LaunchApp");
+                                info!(%app_id, width, height, fps, %codec, audio, scale, "Client requested LaunchApp");
                                 match d
-                                    .launch_or_attach(&app_id, width, height, fps, &codec, audio)
+                                    .launch_or_attach(
+                                        &app_id, width, height, fps, &codec, audio, scale,
+                                    )
                                     .await
                                 {
                                     Ok(sess) => {
@@ -1120,10 +1145,21 @@ async fn handle_client(
                                 delay_gradient_ms,
                                 packet_loss_pct,
                                 recv_fps: _,
+                                vsync_phase_error_ms,
+                                display_hz: _,
                             } => {
                                 let decision = {
                                     let guard = att.lock().await;
                                     guard.session.as_ref().map(|s| {
+                                        // Cross-Host Presentation PLL: target 2.0ms arrival lead before
+                                        // client VSync; gently nudge host capture phase within +-1.5ms.
+                                        if vsync_phase_error_ms > 0.01 {
+                                            let err_ms = vsync_phase_error_ms - 2.0;
+                                            let nudge_us =
+                                                (err_ms * 250.0).clamp(-1500.0, 1500.0) as i64;
+                                            s.vsync_phase_adjust_us
+                                                .store(nudge_us, Ordering::Release);
+                                        }
                                         let dec = s.gcc.lock().unwrap().on_feedback(
                                             NetworkFeedbackSample {
                                                 rtt_ms,
@@ -1154,12 +1190,16 @@ async fn handle_client(
                                     }
                                 }
                             }
-                            ControlMessage::ResizeSession { width, height } => {
-                                info!(width, height, "Client requested live ResizeSession");
+                            ControlMessage::ResizeSession {
+                                width,
+                                height,
+                                scale,
+                            } => {
+                                info!(width, height, scale, "Client requested live ResizeSession");
                                 if let Some(s) = att.lock().await.session.as_ref() {
                                     if let Some(h) = &s.headless {
                                         if let Err(e) =
-                                            h.resize(u32::from(width), u32::from(height))
+                                            h.resize(u32::from(width), u32::from(height), scale)
                                         {
                                             warn!(error = %e, "Dynamic resize failed");
                                         }

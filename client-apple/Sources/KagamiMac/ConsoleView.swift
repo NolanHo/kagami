@@ -14,6 +14,7 @@ struct ConsoleView: View {
   @Environment(\.dismissWindow) private var dismissWindow
 
   @AppStorage("kagami.codec") private var selectedCodec: String = "hevc"
+  @AppStorage("kagami.fps") private var targetFps: Int = 60
   @State private var resPreset: ResolutionPreset = .auto
   @State private var enableAudio: Bool = true
   @State private var selectedCategory: String = "All"
@@ -72,9 +73,9 @@ struct ConsoleView: View {
 
   private var streamSummaryLabel: String {
     let codec = selectedCodec.uppercased()
-    let res = resPreset == .auto ? "默认" : resPreset.rawValue
+    let res = resPreset == .auto ? "Retina" : resPreset.rawValue
     let audio = enableAudio ? "音频" : "静音"
-    return "\(codec) · \(res) · \(audio)"
+    return "\(codec) · \(targetFps)fps · \(res) · \(audio)"
   }
 
   private var rttAccent: Color {
@@ -155,7 +156,7 @@ struct ConsoleView: View {
             .font(.system(size: 16, weight: .semibold, design: .serif))
             .foregroundStyle(KagamiTheme.inkPrimary)
           Spacer()
-          Text("0.3")
+          Text("1.0")
             .font(.system(size: 10, weight: .medium, design: .monospaced))
             .foregroundStyle(KagamiTheme.inkMuted)
             .padding(.horizontal, 6)
@@ -517,8 +518,21 @@ struct ConsoleView: View {
           .font(.system(size: 11, weight: .medium))
           .foregroundStyle(KagamiTheme.inkSecondary)
         Picker("", selection: $selectedCodec) {
-          Text("HEVC (推荐)").tag("hevc")
+          Text("AV1 (SCC)").tag("av1")
+          Text("HEVC").tag("hevc")
           Text("H.264").tag("h264")
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+      }
+
+      VStack(alignment: .leading, spacing: 6) {
+        Text("目标帧率")
+          .font(.system(size: 11, weight: .medium))
+          .foregroundStyle(KagamiTheme.inkSecondary)
+        Picker("", selection: $targetFps) {
+          Text("60 fps").tag(60)
+          Text("120 fps (ProMotion)").tag(120)
         }
         .labelsHidden()
         .pickerStyle(.segmented)
@@ -573,10 +587,10 @@ struct ConsoleView: View {
 
       HStack {
         VStack(alignment: .leading, spacing: 2) {
-          Text("KDE 单光标模式")
+          Text("隐藏本地光标（兼容旧主机）")
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(KagamiTheme.inkPrimary)
-          Text("画面内自动隐藏本地重复光标")
+          Text("默认关闭：启用 0ms 120Hz 原生硬件光标")
             .font(.system(size: 10.5))
             .foregroundStyle(KagamiTheme.inkMuted)
         }
@@ -725,8 +739,8 @@ struct ConsoleView: View {
             .lineLimit(1)
           Text(
             isLivePhysical
-              ? "单光标 · 双向剪贴板 · 音频"
-              : "独立后台桌面 · 窗口拉伸自适应"
+              ? "0ms 硬件光标 · DMA-BUF 零拷贝 · 剪贴板"
+              : "Retina 1:1 自适应 · 独立无头桌面"
           )
           .font(.system(size: 11.5))
           .foregroundStyle(KagamiTheme.inkSecondary)
@@ -1120,20 +1134,30 @@ struct ConsoleView: View {
 
   private func launch(_ app: AppEntry, fullScreen: Bool) {
     let dims = resPreset.dims
-    // For headless desktop in Auto mode, match the active Mac display aspect/resolution neatly.
     var reqW = dims?.0
     var reqH = dims?.1
-    if app.id == "desktop", dims == nil, let screen = NSScreen.main?.frame {
-      reqW = UInt16(min(2560, max(1280, (Int(screen.width) / 2) * 2)))
-      reqH = UInt16(min(1600, max(720, (Int(screen.height) / 2) * 2)))
+    var reqScale: Float = 1.0
+    // For headless desktop in Auto mode, match physical Mac Retina pixels + backingScaleFactor!
+    if app.id == "desktop", dims == nil, let screen = NSScreen.main {
+      let backing = Float(max(screen.backingScaleFactor, 1.0))
+      let physW = Float(screen.frame.width) * backing
+      let physH = Float(screen.frame.height) * backing
+      let clampedW = min(3840, max(1280, (Int(physW) / 2) * 2))
+      let clampedH = min(2160, max(720, (Int(physH) / 2) * 2))
+      reqW = UInt16(clampedW)
+      reqH = UInt16(clampedH)
+      let clampRatio = Float(clampedW) / max(physW, 1)
+      reqScale = max(1.0, min(2.5, backing * clampRatio))
     }
     session.launchApp(
       app,
       width: reqW,
       height: reqH,
+      fps: UInt32(targetFps),
       codec: selectedCodec,
       audio: enableAudio,
-      fullScreen: fullScreen
+      fullScreen: fullScreen,
+      scale: reqScale
     )
   }
 

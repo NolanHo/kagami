@@ -58,6 +58,7 @@ public final class QuicTransport {
   public var onSessionError: ((SessionErrorMessage) -> Void)?
   public var onRateUpdate: ((RateUpdateMessage) -> Void)?
   public var onClipboardSync: ((String) -> Void)?
+  public var onCursorShape: ((CursorShapeMessage) -> Void)?
   public var onVideoStreamClosed: ((String) -> Void)?
   public var onRttSampleMs: ((Double) -> Void)?
   public var onVideoFrame: ((VideoFrameHeader, Data) -> Void)?
@@ -169,7 +170,8 @@ public final class QuicTransport {
     height: UInt16,
     fps: UInt32 = 60,
     codec: String = "hevc",
-    audio: Bool = true
+    audio: Bool = true,
+    scale: Float = 1.0
   ) {
     struct Msg: Encodable {
       let type = "launch_app"
@@ -179,6 +181,7 @@ public final class QuicTransport {
       let fps: UInt32
       let codec: String
       let audio: Bool
+      let scale: Float
 
       private enum CodingKeys: String, CodingKey {
         case type
@@ -188,10 +191,14 @@ public final class QuicTransport {
         case fps
         case codec
         case audio
+        case scale
       }
     }
     sendControl(
-      Msg(appId: appId, width: width, height: height, fps: fps, codec: codec, audio: audio))
+      Msg(
+        appId: appId, width: width, height: height, fps: fps, codec: codec, audio: audio,
+        scale: scale
+      ))
   }
 
   public func stopSession() {
@@ -299,7 +306,9 @@ public final class QuicTransport {
     rttMs: Double,
     delayGradientMs: Double,
     packetLossPct: Double,
-    recvFps: Double
+    recvFps: Double,
+    vsyncPhaseErrorMs: Double = 0,
+    displayHz: Double = 60.0
   ) {
     struct Msg: Encodable {
       let type = "network_feedback"
@@ -307,6 +316,8 @@ public final class QuicTransport {
       let delayGradientMs: Double
       let packetLossPct: Double
       let recvFps: Double
+      let vsyncPhaseErrorMs: Double
+      let displayHz: Double
 
       private enum CodingKeys: String, CodingKey {
         case type
@@ -314,6 +325,8 @@ public final class QuicTransport {
         case delayGradientMs = "delay_gradient_ms"
         case packetLossPct = "packet_loss_pct"
         case recvFps = "recv_fps"
+        case vsyncPhaseErrorMs = "vsync_phase_error_ms"
+        case displayHz = "display_hz"
       }
     }
     sendControl(
@@ -321,18 +334,21 @@ public final class QuicTransport {
         rttMs: rttMs,
         delayGradientMs: delayGradientMs,
         packetLossPct: packetLossPct,
-        recvFps: recvFps
+        recvFps: recvFps,
+        vsyncPhaseErrorMs: vsyncPhaseErrorMs,
+        displayHz: displayHz
       )
     )
   }
 
-  public func resizeSession(width: UInt16, height: UInt16) {
+  public func resizeSession(width: UInt16, height: UInt16, scale: Float = 1.0) {
     struct Msg: Encodable {
       let type = "resize_session"
       let width: UInt16
       let height: UInt16
+      let scale: Float
     }
-    sendControl(Msg(width: width, height: height))
+    sendControl(Msg(width: width, height: height, scale: scale))
   }
 
   public func setTransportMode(useDatagramFec: Bool, fecOverheadPct: UInt8 = 15) {
@@ -452,6 +468,10 @@ public final class QuicTransport {
     case "clipboard_sync":
       if let clip = try? decoder.decode(ClipboardSyncMessage.self, from: body) {
         onClipboardSync?(clip.text)
+      }
+    case "cursor_shape":
+      if let cur = try? decoder.decode(CursorShapeMessage.self, from: body) {
+        onCursorShape?(cur)
       }
     case "pong":
       if let sentUs = env.clientTsUs {
