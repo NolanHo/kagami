@@ -472,6 +472,97 @@ def gen_fig6_pareto_frontier(data: dict):
     (FIG_DIR / "fig6_pareto_frontier.svg").write_text(svg, encoding="utf-8")
 
 
+def gen_fig7_win11_zerocopy():
+    """Fig 7: Windows 11 Host D3D11 Zero-Copy Encode + Dirty-Rects & WinUI 3 Client Zero-Copy Decode."""
+    w, h = 760, 345
+    parts = []
+
+    # Shared legend
+    parts.append(f'<rect x="20" y="52" width="10" height="10" fill="{C_KRDP}"/>')
+    parts.append('<text x="34" y="61" class="legend">CPU Staging / Full-Frame Baseline</text>')
+    parts.append(f'<rect x="235" y="52" width="10" height="10" fill="{C_KAGAMI}"/>')
+    parts.append('<text x="249" y="61" class="legend">Kagami D3D11 Zero-Copy GPU Path</text>')
+    parts.append(f'<rect x="462" y="52" width="10" height="10" fill="{C_KAGAMI_DARK}"/>')
+    parts.append('<text x="476" y="61" class="legend">DXGI Dirty-Rect / Planar HLSL Path</text>')
+
+    # Panel A (left): Windows 11 Host Zero-Copy Encode & Dirty-Rect ST-444
+    ax0, ay0, apw, aph = 56, 92, 314, 192
+    amax = 12.0
+    parts.append(f'<text x="{ax0+apw/2:.1f}" y="80" text-anchor="middle" class="axis" style="font-weight:600">(a) Windows 11 Host (Ryzen 7 5800H / Vega)</text>')
+    for tick in [0, 3, 6, 9, 12]:
+        yy = ay0 + aph - (tick / amax) * aph
+        parts.append(f'<line x1="{ax0}" y1="{yy:.1f}" x2="{ax0+apw}" y2="{yy:.1f}" stroke="{C_GRID}" stroke-width="0.9"/>')
+        parts.append(f'<text x="{ax0-7}" y="{yy+3.2:.1f}" text-anchor="end" class="tick">{tick}</text>')
+    parts.append(f'<text x="15" y="{ay0+aph/2:.1f}" transform="rotate(-90 15 {ay0+aph/2:.1f})" text-anchor="middle" class="axis">Latency (ms / frame, lower is better)</text>')
+    parts.append(f'<line x1="{ax0}" y1="{ay0+aph}" x2="{ax0+apw}" y2="{ay0+aph}" stroke="{C_AXIS}" stroke-width="1.1"/>')
+    parts.append(f'<line x1="{ax0}" y1="{ay0}" x2="{ax0}" y2="{ay0+aph}" stroke="{C_AXIS}" stroke-width="1.1"/>')
+
+    host_items = [
+        ("1080p\nHEVC", 5.62, 3.45, "1.63×", C_KAGAMI),
+        ("1080p\nH.264", 5.56, 3.38, "1.64×", C_KAGAMI),
+        ("2560×1600\nHEVC", 10.16, 5.46, "1.86×", C_KAGAMI),
+        ("ST-444\n(128×64)", 2.22, 0.147, "15.1×", C_KAGAMI_DARK),
+    ]
+    gw = apw / len(host_items)
+    bw = 23
+    for i, (lbl, base_v, opt_v, sp, col) in enumerate(host_items):
+        cx = ax0 + i * gw + gw / 2
+        bx1 = cx - bw - 2
+        bx2 = cx + 2
+        bh1 = (base_v / amax) * aph
+        bh2 = max(2.5, (opt_v / amax) * aph)
+        parts.append(f'<rect x="{bx1:.1f}" y="{ay0+aph-bh1:.1f}" width="{bw}" height="{bh1:.1f}" fill="{C_KRDP}"/>')
+        parts.append(f'<text x="{bx1+bw/2:.1f}" y="{ay0+aph-bh1-4:.1f}" text-anchor="middle" class="tick" style="font-size:8.4px">{base_v:.2f}</text>')
+        parts.append(f'<rect x="{bx2:.1f}" y="{ay0+aph-bh2:.1f}" width="{bw}" height="{bh2:.1f}" fill="{col}"/>')
+        opt_str = f"{opt_v:.3f}" if opt_v < 0.5 else f"{opt_v:.2f}"
+        parts.append(f'<text x="{bx2+bw/2:.1f}" y="{ay0+aph-bh2-4:.1f}" text-anchor="middle" class="val" style="font-size:8.4px;fill:{col}">{opt_str}</text>')
+        parts.append(f'<text x="{bx2+bw/2:.1f}" y="{ay0+aph-bh2-15:.1f}" text-anchor="middle" class="val" style="font-size:8.2px;fill:{col}">({sp})</text>')
+        for li, line in enumerate(lbl.split("\n")):
+            parts.append(f'<text x="{cx:.1f}" y="{ay0+aph+15+li*12:.1f}" text-anchor="middle" class="axis" style="font-size:9.3px">{html.escape(line)}</text>')
+
+    # Panel B (right): Windows 11 WinUI 3 Client Zero-Copy D3D11VA + HLSL ST-444 Decode & Render
+    bx0, by0, bpw, bph = 434, 92, 304, 192
+    bmax = 8.5
+    parts.append(f'<text x="{bx0+bpw/2:.1f}" y="80" text-anchor="middle" class="axis" style="font-weight:600">(b) WinUI 3 Client (D3D11VA + HLSL ST-444)</text>')
+    for tick in [0, 2, 4, 6, 8]:
+        yy = by0 + bph - (tick / bmax) * bph
+        parts.append(f'<line x1="{bx0}" y1="{yy:.1f}" x2="{bx0+bpw}" y2="{yy:.1f}" stroke="{C_GRID}" stroke-width="0.9"/>')
+        parts.append(f'<text x="{bx0-7}" y="{yy+3.2:.1f}" text-anchor="end" class="tick">{tick}</text>')
+    parts.append(f'<line x1="{bx0}" y1="{by0+bph}" x2="{bx0+bpw}" y2="{by0+bph}" stroke="{C_AXIS}" stroke-width="1.1"/>')
+    parts.append(f'<line x1="{bx0}" y1="{by0}" x2="{bx0}" y2="{by0+bph}" stroke="{C_AXIS}" stroke-width="1.1"/>')
+
+    cli_items = [
+        ("1080p HEVC\nD3D11VA", 7.18, 0.52, "13.8×", C_KAGAMI),
+        ("1080p H.264\nD3D11VA", 6.92, 0.58, "11.9×", C_KAGAMI),
+        ("1080p AV1\nlibdav1d HLSL", 3.82, 1.44, "2.65×", C_KAGAMI_DARK),
+    ]
+    cgw = bpw / len(cli_items)
+    cbw = 28
+    for i, (lbl, base_v, opt_v, sp, col) in enumerate(cli_items):
+        cx = bx0 + i * cgw + cgw / 2
+        x1 = cx - cbw - 3
+        x2 = cx + 3
+        h1 = (base_v / bmax) * bph
+        h2 = max(4.0, (opt_v / bmax) * bph)
+        parts.append(f'<rect x="{x1:.1f}" y="{by0+bph-h1:.1f}" width="{cbw}" height="{h1:.1f}" fill="{C_KRDP}"/>')
+        parts.append(f'<text x="{x1+cbw/2:.1f}" y="{by0+bph-h1-4:.1f}" text-anchor="middle" class="tick" style="font-size:8.6px">{base_v:.2f}</text>')
+        parts.append(f'<rect x="{x2:.1f}" y="{by0+bph-h2:.1f}" width="{cbw}" height="{h2:.1f}" fill="{col}"/>')
+        parts.append(f'<text x="{x2+cbw/2:.1f}" y="{by0+bph-h2-4:.1f}" text-anchor="middle" class="val" style="font-size:8.6px;fill:{col}">{opt_v:.2f}</text>')
+        parts.append(f'<text x="{x2+cbw/2:.1f}" y="{by0+bph-h2-15:.1f}" text-anchor="middle" class="val" style="font-size:8.4px;fill:{col}">({sp})</text>')
+        for li, line in enumerate(lbl.split("\n")):
+            parts.append(f'<text x="{cx:.1f}" y="{by0+bph+15+li*12:.1f}" text-anchor="middle" class="axis" style="font-size:9.3px">{html.escape(line)}</text>')
+
+    parts.append('<text x="380" y="334" text-anchor="middle" class="sub" style="font-size:9.4px">All host and client measurements collected live on Windows 11 Pro 24H2 (AMD Ryzen 7 5800H / Radeon Vega iGPU; 100% zero-copy frames).</text>')
+
+    svg = svg_wrap(
+        w, h,
+        "Windows 11 Zero-Copy GPU Host Encode and WinUI 3 Client Decode Performance",
+        "Eliminating CPU sws_scale and staging readbacks yields 1.63x-1.86x host encode, 15.1x ST-444 dirty-rect, and 11.9x-13.8x client decode speedups",
+        "\n  ".join(parts),
+    )
+    (FIG_DIR / "fig7_win11_zerocopy.svg").write_text(svg, encoding="utf-8")
+
+
 def main():
     data = json.loads(RESULTS.read_text(encoding="utf-8"))
     gen_fig1_text_psnr(data)
@@ -481,6 +572,7 @@ def main():
     if "static_reading" in data.get("workloads", {}):
         gen_fig5_scroll_st444_vs_avc444(data)
         gen_fig6_pareto_frontier(data)
+    gen_fig7_win11_zerocopy()
     for p in sorted(FIG_DIR.glob("*.svg")):
         print(f"Generated {p.relative_to(ROOT)} ({p.stat().st_size} bytes)")
 

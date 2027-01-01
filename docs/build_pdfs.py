@@ -28,41 +28,41 @@ CHROME_BIN = "/usr/bin/google-chrome"
 def render_architecture_svg(lang: str) -> str:
     """Clean black/slate/crimson academic block diagram replacing the Mermaid block."""
     if lang == "zh":
-        t_host = "Linux 主机端 (AMD Ryzen 7 8840HS / Radeon 780M VCN 4.0)"
+        t_host = "跨平台主机端 (Linux wlroots · Windows 11 DXGI)"
         t_wire = "5 GHz Wi-Fi 6 · QUIC v1"
-        t_client = "macOS 客户端 (Apple M5 / 120 Hz Liquid Retina XDR)"
-        n_app = ("Linux / Wine 应用", "无头隔离沙箱 (0% 待机 GPU)")
-        n_comp = ("内嵌 wlroots-0.20 合成器", "多平面 DCC DMA-BUF + 图集")
-        n_enc = ("直连 libva + libavcodec", "HEVC / AV1 SCC · 32 区域 ROI")
+        t_client = "原生客户端 (macOS Metal · Windows 11 WinUI 3)"
+        n_app = ("Linux / Windows 应用", "无头沙箱 / 虚拟屏 (0% 待机 GPU)")
+        n_comp = ("零拷贝显存捕获层", "wlroots DCC DMA-BUF / DXGI 脏矩形")
+        n_enc = ("显存直连硬件编码", "libva 32-ROI / D3D11VP + AMF")
         n_cls = ("语义分类 + 滚动 ST-444", "64x64 瓦片 · QOI-CbCr · 跳帧")
         n_sched = ("跨层 QUIC 调度器", "mini-GCC + Gilbert-Elliott RS-FEC")
-        n_ctrl = ("0x01/0x02 控制与输入面", "Priority-100 · 光标 / 剪贴板 / 窗口")
-        n_rx = ("Swift 传输核心", "QUIC v1 + 柯西 RS-FEC 解码")
-        n_vt = ("VideoToolbox 硬件解码", "HEVC / AV1 (1.56 ms)")
-        n_st = ("ST-444 解码 + 显存平移", "MTLBlitCommandEncoder")
-        n_mtl = ("单 Pass Metal 4:4:4 融合", "BT.709 + UV 裁剪 (< 0.05 ms)")
-        n_win = ("原生 NSWindow 多窗口", "1:1 高 DPI + 0 ms 光标")
-        n_pll = ("CVDisplayLink 120 Hz PLL", "2.0 ms 相位锁定 + 突发反馈")
-        lbl_dma = "DRM_PRIME_2"
+        n_ctrl = ("0x01/0x02 控制与输入面", "Priority-100 · 动态分辨率 / HiDPI")
+        n_rx = ("跨平台 QUIC 传输核心", "Swift Network / .NET MsQuic + FEC")
+        n_vt = ("硬件零拷贝解码", "VideoToolbox / D3D11VA (0.52 ms)")
+        n_st = ("ST-444 解码 + 显存平移", "Metal Blit / D3D11 CopyRegion")
+        n_mtl = ("单 Pass 4:4:4 融合", "Metal / HLSL 5.0 BT.709")
+        n_win = ("原生桌面 / 无根窗口", "1:1 任意分辨率 + 0 ms 光标")
+        n_pll = ("VSync 锁相 + 反馈回路", "CVDisplayLink / 突发丢包估计")
+        lbl_dma = "DMA-BUF / D3D11"
         lbl_wire_m = "0x10 / 0x20 FEC"
         lbl_wire_c = "0x01/0x02 可靠流"
     else:
-        t_host = "Linux Host (AMD Ryzen 7 8840HS / Radeon 780M VCN 4.0)"
+        t_host = "Cross-Platform Host (Linux wlroots · Win11 DXGI)"
         t_wire = "5 GHz Wi-Fi 6 · QUIC v1"
-        t_client = "macOS Client (Apple M5 / 120 Hz Liquid Retina XDR)"
-        n_app = ("Linux / Wine App", "Headless Sandbox (0% Idle GPU)")
-        n_comp = ("Embedded wlroots-0.20", "Multi-Plane DCC DMA-BUF + Atlas")
-        n_enc = ("Direct libva + libavcodec", "HEVC / AV1 SCC · 32-Region ROI")
+        t_client = "Native Clients (macOS Metal · Win11 WinUI 3)"
+        n_app = ("Linux / Windows App", "Headless / Virtual Display (0% Idle)")
+        n_comp = ("Zero-Copy GPU Capture", "wlroots DMA-BUF / DXGI Dirty Rects")
+        n_enc = ("Direct VRAM HW Encode", "libva 32-ROI / D3D11VP + AMF/NVENC")
         n_cls = ("Classifier + Scroll ST-444", "64x64 · QOI-CbCr · Idle Skip")
         n_sched = ("Cross-Layer QUIC Scheduler", "mini-GCC + Gilbert-Elliott RS-FEC")
-        n_ctrl = ("0x01/0x02 Control & Input", "Priority-100 · Cursor / WM / Clip")
-        n_rx = ("Swift Transport Core", "QUIC v1 + Cauchy RS-FEC Decoder")
-        n_vt = ("VideoToolbox HW Decode", "HEVC / AV1 (1.56 ms)")
-        n_st = ("ST-444 Decoder + GPU Shift", "MTLBlitCommandEncoder")
-        n_mtl = ("Single-Pass Metal 4:4:4", "BT.709 + Atlas UV (< 0.05 ms)")
-        n_win = ("Native NSWindow / Rootless", "1:1 HiDPI + 0 ms Cursor")
-        n_pll = ("CVDisplayLink 120 Hz PLL", "2.0 ms Phase Lock + Burst Stats")
-        lbl_dma = "DRM_PRIME_2"
+        n_ctrl = ("0x01/0x02 Control & Input", "Priority-100 · Dynamic Resize / DPI")
+        n_rx = ("Cross-OS QUIC Core", "Swift Network / .NET MsQuic + FEC")
+        n_vt = ("Zero-Copy HW Decode", "VideoToolbox / D3D11VA (0.52 ms)")
+        n_st = ("ST-444 + GPU Shift", "Metal Blit / D3D11 CopyRegion")
+        n_mtl = ("Single-Pass 4:4:4 Fusion", "Metal / HLSL 5.0 BT.709")
+        n_win = ("Native / Rootless Window", "Arbitrary WxH + 0 ms Cursor")
+        n_pll = ("VSync PLL & Telemetry", "CVDisplayLink + Burst Loss Stats")
+        lbl_dma = "DMA-BUF / D3D11"
         lbl_wire_m = "0x10 / 0x20 FEC"
         lbl_wire_c = "0x01/0x02 Pri-100"
 
@@ -277,9 +277,9 @@ def preprocess_markdown(md_text: str, lang: str) -> tuple[str, str, str, str, st
         main_md = replace_math(rest)
 
     arch_cap = (
-        "图 2：Kagami 端到端数据平面与控制平面系统架构（内嵌 wlroots-0.20 零拷贝 DMA-BUF、ST-444 与跨层 QUIC）。"
+        "图 2：Kagami 跨平台端到端数据平面与控制平面架构（支持 Linux wlroots/VA-API 与 Windows 11 DXGI/D3D11 主机，以及 macOS Metal 与 Windows 11 WinUI 3 客户端）。"
         if lang == "zh"
-        else "Figure 2: End-to-end Kagami data and control plane architecture combining embedded wlroots-0.20 zero-copy DMA-BUF, Scroll-Aware ST-444, and cross-layer QUIC."
+        else "Figure 2: Cross-platform Kagami data and control plane architecture unifying Linux (wlroots/VA-API) and Windows 11 (DXGI/D3D11) hosts with native macOS (Metal) and Windows 11 (WinUI 3/D3D11) clients."
     )
     arch_html = f'<figure class="fig">{render_architecture_svg(lang)}<figcaption>{html.escape(arch_cap)}</figcaption></figure>'
     main_md = re.sub(r"```mermaid.*?```", lambda _: "\n" + arch_html + "\n", main_md, flags=re.S)

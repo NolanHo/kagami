@@ -9,9 +9,9 @@
 
 交互式远程计算系统长期占据画质与延迟设计空间中互不兼容的两个极端。以 Microsoft RDP [1]、KRDP 及 RustDesk 为代表的远程桌面协议优先保证亚像素文字锐度、零延迟本地光标与动态高 DPI 缩放，但在 60–120 Hz 连续运动或无线突发丢包场景下，极易受 TCP 队头阻塞（HoL）与双流全屏色度编码开销拖累。相反，以 Sunshine/Moonlight [6] 和 Parsec 为代表的低延迟游戏串流系统借助硬件 YUV 4:2:0 编码逼近芯片延迟下限，却不可避免地使彩色小字产生色度渗色、劫持主机物理显示器，且缺乏窗口级应用生命周期管理。
 
-本文提出端到端远程应用投射系统 **Kagami**，通过五个协同设计的系统层级打破上述帕累托前沿：（1）**滚动感知 ST-444**——基于实时 `64×64` 语义瓦片分类器协同驱动 32 区域 VA-API 硬件感兴趣区域编码（ROI，$\Delta\text{QP} \approx -14$）与无损 QOI 风格 `(Cb, Cr)` 色度旁路，结合客户端显存纵向滚动平移（滚动流量压缩 `83.9×`）及零像素变化静态跳帧（静态带宽降低 `58×–107×`）；（2）**内嵌 `wlroots-0.20` 无头合成器**——将 AMD RDNA3 多平面 Delta Color Compression（DCC）显存通过 `DRM_PRIME_2` 零拷贝导入 VA-API，并将 $N$ 个远端 `xdg_toplevel` 窗口排布在单条 $O(1)$ 硬件视频流上实现无根（Rootless）多窗口投射；（3）**零延迟本地 120 Hz 硬件光标同步**（`wp_cursor_shape_v1`）、物理像素 1:1 高 DPI 动态协商与跨端 `CVDisplayLink` 垂直同步锁相环（PLL）；（4）**跨层帧语义 QUIC 调度**——融合两状态 Gilbert-Elliott 突发丢包估计器 [14] 与 RFC 9221 数据报 [11] 上的系统化柯西 Reed-Solomon `GF(2^8)` 纠错码，在联合码率约束（$R_v + R_f \le B_{\text{gcc}}$）下按帧语义分配冗余；（5）**8 场景零人工端到端 QUIC 自动化验证套件**，可在 `7.33 s` 内确定性校验真实解码码流、输入到像素因果变化、动态高 DPI 缩放、音频通路与拥塞控制反馈。
+本文提出端到端跨平台远程应用投射系统 **Kagami**（原生支持 Linux 与 Windows 11 双端主机以及 macOS 与 Windows 11 原生客户端），通过五个协同设计的系统层级打破上述帕累托前沿：（1）**滚动感知 ST-444**——基于实时 `64×64` 语义瓦片分类器协同驱动硬件感兴趣区域编码（Linux 端 32 区域 VA-API ROI，$\Delta\text{QP} \approx -14$；Windows 11 端 DXGI `GetFrameDirtyRects` 硬件脏矩形增量扫描提速 `15.1×`）与无损 QOI 风格 `(Cb, Cr)` 色度旁路，结合客户端显存纵向滚动平移（滚动流量压缩 `83.9×`）及零像素变化静态跳帧（静态带宽降低 `58×–107×`）；（2）**跨平台全显存零拷贝捕获与合成**——Linux 端内嵌 `wlroots-0.20` 无头合成器将 AMD RDNA3 多平面 DCC 显存通过 `DRM_PRIME_2` 零拷贝导入 VA-API 并实现单流 $O(1)$ 无根（Rootless）多窗口投射；Windows 11 端贯通 `DXGI` → `ID3D11VideoProcessor` → `AV_PIX_FMT_D3D11` 全显存零拷贝硬编与 WinUI 3 `D3D11VA` + 单 Pass HLSL 5.0 ST-444 客户端；（3）**零延迟本地硬件光标同步**、**任意像素级动态窗口分辨率与 Per-Monitor HiDPI 缩放**（Linux Wayland 分数缩放；Windows 11 WHQL 间接显示驱动 `IOCTL` 任意分辨率动态合成与 `DisplayConfigSetDeviceInfo` DPI 同步）及跨端 `CVDisplayLink` 垂直同步锁相环（PLL）；（4）**跨层帧语义 QUIC 调度**——融合两状态 Gilbert-Elliott 突发丢包估计器 [14] 与 RFC 9221 数据报 [11] 上的系统化柯西 Reed-Solomon `GF(2^8)` 纠错码，在联合码率约束（$R_v + R_f \le B_{\text{gcc}}$）下按帧语义分配冗余；（5）**8 场景零人工端到端 QUIC 自动化验证套件**，可在 `7.33 s` 内确定性校验真实解码码流、输入到像素因果变化、动态高 DPI 缩放、音频通路与拥塞控制反馈。
 
-在 AMD Radeon 780M（VCN 4.0）↔ Apple M5 真实硬件平台（5 GHz Wi-Fi 6，1080p60 60 帧负载）上的实测表明：Kagami 相比 HEVC 4:2:0 串流基线将文字区域 RGB PSNR 分别提升 **`+13.70 dB`**（视觉小说，像素 MSE 降低 `23.4×`，SSIM `0.9988`）、**`+19.78 dB`**（720 px/s 暗色 IDE 滚屏，MSE 降低 `95.1×`，SSIM `0.9986`）与 **`+17.79 dB`**（3D 画面边角 HUD，MSE 降低 `60.1×`），同时相比严格按 `[MS-RDPEGFX]` 规范实现的硬件双流 `AVC444v2` 基线 [1] 节省 **`2.21×–3.71×` 总带宽**并降低 **`~2×` GPU 编码耗时**。多平面 DMA-BUF 零拷贝将 `2560×1440` 主机编码加速 **`1.54×`**（`9.24 → 5.99 ms`）；跨层 QUIC 在 5% Wi-Fi 突发丢包下将卡顿率相比固定 15% FEC 降低 **`11.6×`**（`9.3% → 0.8%`），相比 TCP/RDP 降低 **`62.5×`**（`50.0%`，P99 `172.2 ms`）。
+在 AMD Radeon 780M（VCN 4.0）↔ Apple M5 真实硬件平台（5 GHz Wi-Fi 6，1080p60 60 帧负载）上的实测表明：Kagami 相比 HEVC 4:2:0 串流基线将文字区域 RGB PSNR 分别提升 **`+13.70 dB`**（视觉小说，像素 MSE 降低 `23.4×`，SSIM `0.9988`）、**`+19.78 dB`**（720 px/s 暗色 IDE 滚屏，MSE 降低 `95.1×`，SSIM `0.9986`）与 **`+17.79 dB`**（3D 画面边角 HUD，MSE 降低 `60.1×`），同时相比严格按 `[MS-RDPEGFX]` 规范实现的硬件双流 `AVC444v2` 基线 [1] 节省 **`2.21×–3.71×` 总带宽**并降低 **`~2×` GPU 编码耗时**。多平面 DMA-BUF 零拷贝将 Linux `2560×1440` 主机编码加速 **`1.54×`**（`9.24 → 5.99 ms`）；跨层 QUIC 在 5% Wi-Fi 突发丢包下将卡顿率相比固定 15% FEC 降低 **`11.6×`**（`9.3% → 0.8%`），相比 TCP/RDP 降低 **`62.5×`**（`50.0%`，P99 `172.2 ms`）。在第二套 Windows 11 Pro 24H2 主机（AMD Ryzen 7 5800H / Radeon Vega 核显）上，Kagami D3D11 零拷贝编码将 1080p HEVC 压低至 **`3.45 ms`（`289.5 fps`，提速 `1.63×`）**、`2560×1600` HEVC 压低至 **`5.46 ms`（`183.1 fps`，提速 `1.86×`）**，WinUI 3 客户端零拷贝解码渲染加速 **`13.8×`**（`7.18 → 0.52 ms`），彻底突破 Windows 原生 RDP 虚拟适配器 `32 Hz` 刷新上限，实现 60 Hz ST-444 + WASAPI Opus 实时桌面投射（冷启动 `54.7 ms`、LAN RTT `3.24 ms`、静止 `0.00–0.06 Mbps`）与流中任意像素级动态缩放（`1512×982 → 2144×1340 @ 2.0×`，零丢帧）。
 
 ---
 
@@ -58,7 +58,7 @@
 | Sunshine / Apollo [6] | 开源 | RTP/UDP | 仅 YUV 4:2:0 视频 | KMS / PipeWire | 否 | 无 4:4:4、无 ROI、无 0 ms 光标、劫持显示器 |
 | Wolf [7] | 开源 | Moonlight RTP/UDP | 仅 YUV 4:2:0 视频 | `gst-wayland-display` | 否 | 受制于 Moonlight 协议（4:2:0、无高 DPI/无根） |
 | Xpra [8] / Waypipe [9] | 开源 | TCP / SSH | 窗口级 PNG/滚动（Xpra） | X11 / Wayland | 是 | 缺 120 Hz Metal+QUIC（Xpra）；仅 Linux TCP（Waypipe） |
-| **Kagami（本文）** | **开源** | **QUIC v1 + GE RS-FEC** | **滚动 ST-444 + 32-ROI + 跳帧** | **内嵌 `wlroots-0.20`** | **图集 `NSWindow`** | **原生统一五大支柱（Linux ↔ Apple Silicon）** |
+| **Kagami（本文）** | **开源** | **QUIC v1 + GE RS-FEC** | **滚动 ST-444 + 32-ROI + 跳帧** | **Linux `wlroots` + Win11 DXGI** | **图集 `NSWindow` / WinUI 3** | **跨 Linux、Windows 11 与 macOS 原生统一五大支柱** |
 
 **商业混合与滚动编码技术。** Amazon DCV [2] 将 QUIC 多路复用与静态帧抑制引入高性能远程显示；Citrix HDX Thinwire [3] 与 HP PCoIP Ultra [4] 发展了面向文字的渐进无损精修；AnyDesk `DeskRT` [5] 与 Xpra [8] 验证了滚动区域复用对降低桌面带宽的有效性。Kagami 将静态跳帧与垂直滚动复用重构为现代 GPU 管线：滚动偏移不再由 CPU 位图搬运，而是直接由客户端 Metal 显存块拷贝（`MTLBlitCommandEncoder`）在硬件 HEVC/AV1 主流之上完成。
 
@@ -70,7 +70,7 @@
 
 ## 3. 系统架构与传输协议
 
-Kagami 将无头 Linux 主机守护进程（Rust 实现，待机常驻内存 `20.7 MiB`、GPU 占用 `0%`）与零第三方依赖的原生 macOS 客户端（Swift 基于 `Network.framework`、`VideoToolbox`、`AudioToolbox` 与 `Metal` 构建）彻底解耦，通过构建于 IETF QUIC v1（RFC 9000）[10]、TLS 1.3 证书钉扎与 RFC 9221 数据报 [11] 之上的 `kagami/1` 协议通信。
+Kagami 将跨平台 Rust + C/C++ 主机守护进程（Linux 无头守护进程待机常驻 `20.7 MiB`、GPU `0%`；Windows 11 独立 PE32+ 守护进程待机 GPU `0%`，除动态加载 FFmpeg 7.x 外无额外非系统 DLL）与 macOS 原生客户端（零第三方依赖 Swift，`Network.framework` / `VideoToolbox` / `AudioToolbox` / `Metal`）及 Windows 11 原生客户端（WinUI 3 Fluent 2 / Direct3D 11 `SwapChainPanel` / `MsQuic` / `D3D11VA` / HLSL 5.0）彻底解耦，统一通过基于 IETF QUIC v1（RFC 9000）[10]、TLS 1.3 证书钉扎与 RFC 9221 数据报 [11] 的 `kagami/1` 协议通信。
 
 ```mermaid
 flowchart LR
@@ -151,6 +151,13 @@ Kagami 在主机守护进程内直接嵌入无头 `wlroots-0.20` Wayland 合成�
 
 ### 5.2 $O(1)$ 图集裁剪无根多窗口投射
 为避免 $N$ 个远端窗口触发 $N$ 路硬件编解码开销，内嵌合成器将所有映射的 `xdg_toplevel` 表面紧凑排布至单张零拷贝 DMA-BUF 图集，并同步窗口几何元数据（`WindowOpened`、`WindowUpdated`、`WindowClosed`）。客户端为每个 `window_id` 创建独立原生 `NSWindow`，其 Metal 顶点着色器直接从同一张共享解码 `CVPixelBuffer` 纹理按归一化 UV 子矩形采样（`texCoord = uvOrigin + uv * uvSize`），以 $O(1)$ 编解码代价提供原生窗口调度、阴影、独立缩放与 `wp_cursor_shape_v1` 光标同步。
+
+### 5.3 Windows 11 全显存零拷贝主机、任意动态分辨率合成与 WinUI 3 客户端
+将 Kagami 扩展至 Windows 11 需要直面三项与微软原生 RDP（`TermService`）正面竞争的系统级难题：
+
+1. **全显存零拷贝 `DXGI` → `ID3D11VideoProcessor` → `AV_PIX_FMT_D3D11` 主机管线**：Windows 11 C++17 垫片通过 `IDXGIOutputDuplication::AcquireNextFrame` 将桌面帧直接以显存到显存拷贝（`< 0.05 ms`）送入 `D3D11_BIND_RENDER_TARGET` BGRA 纹理；随后在 GPU 内通过 `ID3D11VideoProcessor::VideoProcessorBlt` 完成 BT.709 全范围到广播范围的硬件 BGRA→NV12 色彩转换，直接输出至与 `hevc_amf`、`h264_amf`、`nvenc` 或 `qsv` 共享的 `AV_PIX_FMT_D3D11` `Texture2DArray` 池中，彻底消除 CPU `sws_scale` 与 PCIe 上传拷贝。与此同时，`IDXGIOutputDuplication::GetFrameDirtyRects` 提供的硬件 DWM 脏矩形直喂 `ContentClassifier::analyze`，将 1080p 打字场景的 ST-444 分类延迟压降 **`15.1×`**（`2.22 → 0.147 ms`）；WASAPI 系统回环（`AUDCLNT_STREAMFLAGS_LOOPBACK`）并行推送 48 kHz 立体声 Opus 音频，`GetCursorInfo` 零延迟同步系统硬件光标形态。
+2. **任意像素级动态窗口分辨率与 Per-Monitor HiDPI 缩放**：相比传统游戏串流，Windows 原生 RDP 的核心易用性优势在于拖拽窗口即可任意像素级调整远端桌面分辨率并同步高 DPI 缩放。Kagami 在 60–120 Hz 硬件零拷贝下通过三级显示引擎追平并反超该能力：（i）**Tier 1（`< 30 ms` 无闪快切）**：若目标分辨率已在 `EnumDisplaySettingsW` 中存在（`>= 59 Hz`），直接 `ChangeDisplaySettingsExW` 切换；（ii）**Tier 2（`~250 ms` 任意像素合成）**：将客户端窗口任意偶数分辨率（`640×480` 至 `3840×2160`）写入 WHQL 签名间接显示驱动（`usbmmIdd`）槽位 `"9"` 并经 Win32 `DeviceIoControl(2307084)` 热更新虚拟显示器，无需测试签名驱动或 PnP 设备重启，随后 DXGI 自动重建设备/编码器并以单帧 IDR 无缝衔接；（iii）**Tier 3（物理屏通用兜底）**：普通物理显示器自动吸附比例最接近的高刷挡位。每次缩放均同步通过 `DisplayConfigGetDeviceInfo(-3)` / `DisplayConfigSetDeviceInfo(-4)` 将 Windows 11 单屏 DPI 调整至 `100%–250%`，并在会话结束时自动还原原始分辨率、注册表默认项与原 DPI。
+3. **原生 WinUI 3 Fluent 2 / Direct3D 11 零拷贝客户端**：Windows 11 客户端 `KagamiWin` 将 Direct3D 11 `SwapChainPanel` 与 FFmpeg `D3D11VA`（`AV_PIX_FMT_D3D11`）绑定至同一 `ID3D11Device`，解码后的 NV12 切片经显存内 `CopySubresourceRegion` 直入单 Pass HLSL 5.0 着色器完成与式 (1)–(2) 等价的 BT.709 + ST-444（`R8G8_UNorm` + `R8_UNorm`）融合，较 CPU 暂存拷贝将 HEVC 解码渲染加速 **`13.8×`**（`7.18 → 0.52 ms`）。
 
 ---
 
@@ -276,7 +283,35 @@ $$
 - **端到端 Metal ST-444 融合验证**：HEVC + 32-ROI + ST-444（RTT `4.84 ms`、解码 `2.60 ms`、首帧 `0.2 s`）与 AV1 SCC + ST-444（RTT `5.57 ms`、解码 `2.50 ms`、首帧 `0.1 s`）均达成 `0` 丢帧、`0` 着色器/解码错误与 `100.0%` GPU 非黑屏读回。
 - **同机基线对比**：KRDP 6.8.4 TCP RTT `3.82 ms`，但仅支持 H.264（无 HEVC/AV1、音频及无头应用沙箱）；RustDesk 1.5.5 经中继 RTT 达 `63 ms` 且 RAM 拷贝 H.264 锁定 `30 fps`。主机守护进程待机常驻仅 `20.7 MiB` RSS、`0%` GPU。
 
-### 7.6 自动化端到端验证套件
+### 7.6 Windows 11 零拷贝主机与客户端实测（对照 Windows 原生 RDP）
+
+为验证跨平台泛化能力并与微软原生 Windows RDP 服务端（`TermService`）展开同机正面对照，我们在第二套 Windows 11 Pro 24H2 主机（**AMD Ryzen 7 5800H**、**AMD Radeon Vega 核显**、WHQL 签名间接显示驱动 `usbmmIdd`）上分别联合本机 **WinUI 3** 客户端与远端 **Apple M5** macOS 客户端（5 GHz Wi-Fi 局域网）进行了全链路实测。
+
+![图 8：Windows 11 零拷贝 D3D11 主机编码、DXGI 脏矩形分类与 WinUI 3 客户端 D3D11VA + HLSL ST-444 解码延迟对比。](figures/fig7_win11_zerocopy.svg)
+
+表 5 汇总了 Windows 11 本机 GPU 微基准（主机侧 `--bench-win-gpu`；WinUI 3 客户端 181 帧 1080p60 自动化测试）：
+
+| 管线阶段（Windows 11 / AMD Vega） | 基线路径（CPU 拷贝 / 全屏扫描） | Kagami 全显存零拷贝路径 | 加速比 |
+|---|---|---|---|
+| 主机 `1920×1080` HEVC 编码（`hevc_amf`） | `5.62 ms`（`178.0 fps`，`sws_scale`） | **`3.45 ms`（`289.5 fps`，`d3d11-zerocopy`）** | **`1.63×`** |
+| 主机 `1920×1080` H.264 编码（`h264_amf`） | `5.56 ms`（`180.0 fps`，`sws_scale`） | **`3.38 ms`（`295.9 fps`，`d3d11-zerocopy`）** | **`1.64×`** |
+| 主机 `2560×1600` HEVC 编码（`hevc_amf`） | `10.16 ms`（`98.4 fps`，`sws_scale`） | **`5.46 ms`（`183.1 fps`，`d3d11-zerocopy`）** | **`1.86×`** |
+| 主机 `1080p` ST-444 分类（`128×64` 打字区） | `2.22 ms`（全帧扫描） | **`0.147 ms`（DXGI `GetFrameDirtyRects`）** | **`15.1×`** |
+| WinUI 3 客户端 `1080p` HEVC 解码渲染 | `7.18 ms`（CPU 暂存拷贝） | **`0.52 ms`（`D3D11VA` + HLSL ST-444，`181/181`）** | **`13.8×`** |
+| WinUI 3 客户端 `1080p` H.264 解码渲染 | `6.92 ms`（CPU 暂存拷贝） | **`0.58 ms`（`D3D11VA` + HLSL ST-444，`181/181`）** | **`11.9×`** |
+| WinUI 3 客户端 `1080p` AV1 解码渲染 | `3.82 ms`（CPU `sws_scale`） | **`1.44 ms`（`libdav1d` 平面 HLSL）** | **`2.65×`** |
+
+表 6 对比了同一台 Windows 11 主机通过 5 GHz Wi-Fi 投射至 Apple M5 macOS 客户端时，Kagami 与微软原生 Windows RDP（`Windows App` → `TermService`）的端到端实测表现：
+
+| 对比维度 | Windows 原生 RDP（`TermService`） | Kagami Windows 11 主机 → Apple M5 |
+|---|---|---|
+| 有效刷新率上限 | **`32 Hz`**（`Microsoft Remote Display Adapter`，`31.25 ms` 起步） | **`60–120 Hz`** 原生 DXGI（编码余量 1080p `289.5 fps` / 2.5K `183.1 fps`） |
+| 冷启动与实网响应 | TCP/RDP 会话建链；受限于 `31.25 ms` 帧周期 | **`1.6 ms`** QUIC 1-RTT · **`54.7 ms`** DXGI+AMF+WASAPI 启动 · 首帧 **`0.2 s`** · LAN RTT **`3.24 ms`** |
+| 文字锐度与静止带宽 | 双流 `AVC444v2`（H.264）；增量脏区更新 | 桌面默认 **ST-444 4:4:4** + **`0.00–0.06 Mbps`** 静态跳帧（M5 解码 `2.58 ms`，`0` 丢帧） |
+| 任意动态窗口分辨率 | 虚拟显示任意像素缩放 + DPI | **像素级 `640×480`–`3840×2160` + 单屏 DPI（`100%–250%`）**：实测 `1512×982@1.5×`（`0.6 s`）→ 流中 **`2144×1340@2.0×`**（`kf=2`、`3.27 ms` RTT、`0` 丢帧）并自动还原 |
+| 音频与全帧率 DirectX | 重定向虚拟音频；虚拟显卡锁死 32 Hz | 原生 **WASAPI 回环 48 kHz Opus**（`audio=true`）+ 真 GPU DWM + `SendInput` 原始 FPS 鼠标 |
+
+### 7.7 自动化端到端验证套件
 
 为替代低效且易漏检跨层回归（如切换编解码后黑屏、AV1 序列头缺失、动态缩放卡死或断音）的人工 GUI 点击测试，我们实现了内置 IETF QUIC v1 自动化验证客户端（`--qa-suite`），可在 `7.33 s` 内确定性校验 8 项全栈不变量：
 
@@ -295,7 +330,7 @@ $$
 
 ## 8. 系统实现经验与局限性
 
-**底层实现经验。** 五项隐蔽的驱动与系统交互曾显著影响稳定性：（1）*RDNA3 多平面 DCC 导入*——将 DRM fourcc `XR24` 填入 `VADRMPRIMESurfaceDescriptor.fourcc` 或遗漏 DCC Plane 1 会引发 `vaCreateSurfaces` 静默失败，须分离 `VA_FOURCC_BGRX` 与 `DRM_FORMAT_XRGB8888` 并通过 `lseek` 获取真实 GEM BO 尺寸；（2）*分数缩放坐标相位*——KDE KWin `RemoteDesktop.NotifyPointerMotionAbsolute` 要求逻辑流坐标（`2560×1600 @ 1.75×` 下为 `1463×914`）而非物理 PipeWire 尺寸；（3）*XDG Portal 持久化与锁屏*——联合会话中 `ScreenCast.SelectSources` 拒绝 `persist_mode`（令牌仅可传给 `RemoteDesktop.SelectDevices`），且 `kscreenlocker` 会静默输出纯黑帧，需前置探测 `ScreenSaver.GetActive`；（4）*QUIC 单向流配额耗尽*——每关键帧新建单向流会在约 20 分钟后耗尽 Apple `Network.framework` 512 流窗口，改为单条持久流即可根治；（5）*控制面饥饿*——无界 2–5 MiB 全屏 PNG 突发曾将 RTT 推高至 `~100 ms`，切换为有界 ST-444 色度补丁（`<= 180 KiB`）与 Priority-100 调度后彻底消除。
+**底层实现经验。** 七项隐蔽的驱动与系统交互曾显著影响稳定性：（1）*RDNA3 多平面 DCC 导入*——将 DRM fourcc `XR24` 填入 `VADRMPRIMESurfaceDescriptor.fourcc` 或遗漏 DCC Plane 1 会引发 `vaCreateSurfaces` 静默失败，须分离 `VA_FOURCC_BGRX` 与 `DRM_FORMAT_XRGB8888` 并通过 `lseek` 获取真实 GEM BO 尺寸；（2）*分数缩放坐标相位*——KDE KWin `RemoteDesktop.NotifyPointerMotionAbsolute` 要求逻辑流坐标（`2560×1600 @ 1.75×` 下为 `1463×914`）而非物理 PipeWire 尺寸；（3）*XDG Portal 持久化与锁屏*——联合会话中 `ScreenCast.SelectSources` 拒绝 `persist_mode`（令牌仅可传给 `RemoteDesktop.SelectDevices`），且 `kscreenlocker` 会静默输出纯黑帧，需前置探测 `ScreenSaver.GetActive`；（4）*QUIC 单向流配额耗尽*——每关键帧新建单向流会在约 20 分钟后耗尽 Apple `Network.framework` 512 流窗口，改为单条持久流即可根治；（5）*控制面饥饿*——无界 2–5 MiB 全屏 PNG 突发曾将 RTT 推高至 `~100 ms`，切换为有界 ST-444 色度补丁（`<= 180 KiB`）与 Priority-100 调度后彻底消除；（6）*D3D11 VideoProcessor 绑定标志与多线程保护*——AMD D3D11 视频驱动要求 `CreateVideoProcessorInputView` 的 BGRA 源纹理具备 `D3D11_BIND_RENDER_TARGET`（仅设 `D3D11_BIND_SHADER_RESOURCE` 返回 `E_INVALIDARG 0x80070057`），并配合显式 `InputFrameRate`/`OutputFrameRate` 与 `ID3D10Multithread::SetMultithreadProtected(TRUE)` 方可稳定驱动 HEVC/H.264 AMF 零拷贝编码；（7）*Windows RDP 断连黑屏陷阱与 DXGI 过期适配器快照*——关闭微软 RDP 客户端会将用户会话置为脱离 GPU 的断开态（DXGI 报 `E_ACCESSDENIED`、GDI 输出纯黑），须经 `tscon <id> /dest:console` 切回控制台；此外虚拟屏热拔插后 `IDXGIDevice::GetAdapter` 会持有过期适配器视图，须在 `EnumOutputs(0)` 失败时重建 `ID3D11Device` 以在单个 IDR 帧内无感恢复零拷贝采集。
 
 **局限性与后续工作。** 当前无头会话已完整具备零拷贝 DMA-BUF、32-ROI、ST-444 与 `wp_cursor_shape_v1`，而实体桌面 Portal 路径尚以 `cursor_mode=1` 运行，未直接通过 `libpipewire` 读取 `SPA_META_Cursor` 自定义光标位图。将 ST-444 色度纹理拓展至 `rg16Unorm` 并结合 `VAProfileHEVCMain10`（`P010`）与 Metal `rgba16Float` EDR 渲染，可平滑演进至 10-bit PQ HDR。此外，平台无关的 Swift 传输核心可直接支撑后续 iPadOS/iOS 触控与手柄前端而无需修改协议。
 
@@ -303,7 +338,7 @@ $$
 
 ## 9. 结论
 
-本文设计并实现了远程应用投射系统 **Kagami**，有效打破了远程桌面排版锐度与云游戏低延迟之间的传统权衡。通过将实时 `64×64` 语义分类、32 区域 VA-API 硬件 ROI、滚动感知 ST-444 色度融合、静态空闲跳帧、多平面 DCC 零拷贝合成、图集裁剪无根多窗口与 Gilbert-Elliott 突发感知 QUIC FEC 深度协同，Kagami 在保持与专用 3D 游戏串流系统同级硬件编码延迟下限的同时，实现了 `23.4×–95.1×` 的文字像素误差缩减、`58×–107×` 的静态带宽节省、相比双流 `AVC444v2` 低 `2.21×–3.71×` 的总码率、`0.0 ms` 本地 120 Hz 光标以及无线突发丢包下 `11.6×–62.5×` 的卡顿率下降。
+本文设计并实现了覆盖 Linux 与 Windows 11 双端主机以及 macOS 与 Windows 11 原生客户端的跨平台远程应用投射系统 **Kagami**，有效打破了远程桌面排版锐度与云游戏低延迟之间的传统权衡。通过将实时 `64×64` 语义分类、32 区域 VA-API 硬件 ROI 与 DXGI 脏矩形追踪（提速 `15.1×`）、滚动感知 ST-444 色度融合、静态空闲跳帧、多平面 DCC 与 D3D11 全显存零拷贝管线、任意像素级动态窗口分辨率与 Per-Monitor HiDPI 同步、图集裁剪无根多窗口与 Gilbert-Elliott 突发感知 QUIC FEC 深度协同，Kagami 在保持与专用 3D 游戏串流系统同级硬件编码延迟下限（1080p `3.45–3.63 ms`）的同时，实现了 `23.4×–95.1×` 的文字像素误差缩减、`58×–107×` 的静态带宽节省、相比双流 `AVC444v2` 低 `2.21×–3.71×` 的总码率、WinUI 3 客户端 `13.8×` 解码提速、`0.0 ms` 本地 120 Hz 光标以及无线突发丢包下 `11.6×–62.5×` 的卡顿率下降。
 
 ---
 
