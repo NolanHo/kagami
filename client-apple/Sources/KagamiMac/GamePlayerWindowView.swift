@@ -85,8 +85,10 @@ struct GamePlayerWindowView: View {
         }
         .padding(22)
         .background(
-          KagamiTheme.overlaySurface,
-          in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+          ZStack {
+            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.ultraThinMaterial)
+            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(KagamiTheme.overlaySurface)
+          }
         )
         .overlay(
           RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -159,8 +161,12 @@ struct GamePlayerWindowView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
             .background(
-              KagamiTheme.overlaySurface,
-              in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+              ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous).fill(.ultraThinMaterial)
+                RoundedRectangle(cornerRadius: 8, style: .continuous).fill(
+                  KagamiTheme.overlaySurface
+                )
+              }
             )
             .overlay(
               RoundedRectangle(cornerRadius: 8, style: .continuous)

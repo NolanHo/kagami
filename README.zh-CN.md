@@ -1,6 +1,12 @@
-# Kagami (鏡) — 原生云 App 投射引擎
+<p align="center">
+  <img src="docs/figures/kagami_icon.png" width="96" height="96" alt="Kagami 双镜折射图标" />
+</p>
 
-[**English**](README.md) | 简体中文
+<h1 align="center">Kagami (鏡) — 原生云 App 投射引擎</h1>
+
+<p align="center">
+  <a href="README.md">English</a> | <strong>简体中文</strong>
+</p>
 
 > 一款**无头化、窗口级、超低延迟的原生云 App 投射引擎（Native Cloud App Projection Engine）**，将 Linux 桌面应用、视觉小说（Galgame）、策略游戏（4X/SLG）与 3D FPS 游戏直接以原生窗口形态投射到 macOS——整合 **内嵌 `wlroots-0.20` 多平面 DCC 零拷贝 DMA-BUF**、**滚动感知 ST-444 选择性 4:4:4 色度融合 + 32 区域 VA-API 硬件 ROI**、**AV1 屏幕内容编码（SCC）与 HEVC**、**0 ms 本地 120 Hz 硬件光标**、**跨端 `CVDisplayLink` VSync 锁相环（PLL）**以及基于 **IETF QUIC v1** 的 **Gilbert-Elliott 突发丢包自适应柯西 Reed-Solomon `GF(2^8)` FEC**。
 
@@ -40,7 +46,7 @@
 
 **Kagami** 将远端 Linux 应用与游戏转变为**本地一等公民的原生云 App**：
 1. **无头按需生命周期（`kagami-host`）**：通过 `systemd --user` + linger 静默常驻，**待机 GPU 占用严格为 0%**（常驻内存 `20.7 MiB`）。在 macOS 控制台点击任意应用即在宿主机 GPU 渲染节点拉起独立无头 Wayland 沙箱（`labwc` / 内嵌 `wlroots-0.20` + XWayland），支持实时物理 Retina 分辨率缩放（`ResizeSession`）；在应用内点击“退出”后，远端沙箱立即彻底销毁并自动关闭本地 macOS 窗口。
-2. **和纸与墨原生 macOS 控制台 + 自动隐藏悬浮栏**：零第三方依赖纯 SwiftPM 构建，支持缓存缩略图、一键**窗口 / 全屏启动**、桌面单光标防重影模式、**macOS ↔ KDE Klipper 双向剪贴板同步**与 `⌘C/⌘V/⌘F/⌘S/⌘W/⌘T` → `Ctrl` 自动映射、平滑触控板/滚轮滚动，以及指数退避**断线自动重连与休眠唤醒恢复**。
+2. **澄澈水镜原生 macOS 控制台（浅色/深色系统自适应）+ 冷靛磨砂悬浮栏**：零第三方依赖纯 SwiftPM 构建，原生跟随 macOS 浅色/深色外观与 `NSVisualEffectView` 毛玻璃材质，配套双镜折射视觉标识，支持缓存缩略图、一键**窗口 / 全屏启动**、桌面单光标防重影模式、**macOS ↔ KDE Klipper 双向剪贴板同步**与 `⌘C/⌘V/⌘F/⌘S/⌘W/⌘T` → `Ctrl` 自动映射、平滑触控板/滚轮滚动，以及指数退避**断线自动重连与休眠唤醒恢复**。
 3. **滚动感知 ST-444 选择性 4:4:4 色度融合 + 32 区域 VA-API 硬件 ROI + 静态零带宽跳帧**：实时将 `64×64` 脏瓦片划分为文字/UI 与 3D 自然运动区，通过直连 `libva + libavcodec` 注入 AMD/Intel VCN 硬件 `VAEncMiscParameterTypeROI`（$\Delta\text{QP} \approx -14$），客户端用 `MTLBlitCommandEncoder` 直接在显存中平移滚屏后的色度纹理（将 720 px/s IDE 滚屏色度流量压缩 **`83.9×`** 至 `3.18 Mbps`），静态阅读画面自动跳帧（`0.06–0.11 Mbps`，省 **`58×–107×`**），同时相比 4:2:0 串流将文字 PSNR 提升 **`+13.7` 至 `+19.8 dB`**（误差缩小 **`23.4×–95.1×`**）。
 4. **内嵌 `wlroots-0.20` 多平面 DCC 零拷贝 DMA-BUF + Rootless 多窗口图集**：通过 `DRM_PRIME_2` 直接将 RDNA3 多平面 DCC 显存零拷贝导入 VA-API（`2560×1440` 主机编码提速 `1.54×` 至 `5.99 ms`），拦截 `wp_cursor_shape_v1` 提供 **0 ms 本地 120 Hz 硬件光标**，并在单条硬件编解码流上将多个远端 `xdg_toplevel` 窗口投射为独立的原生 macOS `NSWindow`。
 5. **跨层帧语义 QUIC 调度 + Gilbert-Elliott 自适应 RS-FEC + VSync PLL**：在线两状态马尔可夫突发丢包估计器在 `mini-GCC` 带宽预算内联合分配视频与 RFC 9221 柯西 `GF(2^8)` RS-FEC 冗余（干净局域网 `0%` 冗余；5% Wi-Fi 突发丢包下卡顿率 `0.8%`，较固定 15% FEC 稳 `11.6×`）；`CVDisplayLink` 相位反馈将主机采集锁定在 120 Hz ProMotion 垂直同步前 `~2.0 ms`。
@@ -100,10 +106,11 @@ kagami/
 │       └── test_source.rs             # 内置视觉小说与策略网格交互诊断画面生成器
 └── client-apple/                      # 纯 SwiftPM 原生 Apple 客户端（零第三方依赖）
     ├── .swift-format                  # Google Swift 风格规范（2 空格缩进，100 列）
+    ├── Resources/AppIcon-1024.png     # C1 双镜折射 1024px macOS HIG 透明图标原稿
     ├── Sources/StreamCore/            # QUIC + VideoToolbox (AV1/HEVC/H.264) + ST-444 + FEC + Opus
-    ├── Sources/KagamiMac/             # 和纸与墨控制台、CVDisplayLink Metal 4:4:4 融合、Rootless WM
+    ├── Sources/KagamiMac/             # 澄澈水镜自适应控制台、CVDisplayLink Metal 4:4:4 融合、Rootless WM
     ├── Tests/StreamCoreTests/         # Swift Testing 单元测试套件（AV1、ST-444 滚动头、光标、FEC）
-    └── scripts/bundle-mac-app.sh      # 编译打包并安装 /Applications/Kagami.app
+    └── scripts/bundle-mac-app.sh      # 编译打包并安装 /Applications/Kagami.app（含 C1 .icns）
 ```
 
 ---

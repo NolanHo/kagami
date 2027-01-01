@@ -27,7 +27,7 @@ struct HostEditorSheet: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
       HStack(spacing: 10) {
-        KagamiHankoSeal(size: 20)
+        KagamiGlassMark(size: 22)
         Text(editing == nil ? "添加远程主机" : "编辑主机配置")
           .font(.system(size: 15.5, weight: .semibold))
           .foregroundStyle(KagamiTheme.inkPrimary)
@@ -94,11 +94,11 @@ struct HostEditorSheet: View {
         }
         .buttonStyle(.plain)
         .font(.system(size: 12.5, weight: .medium))
-        .foregroundStyle(.white)
+        .foregroundStyle(KagamiTheme.primaryActionText)
         .padding(.horizontal, 16)
         .padding(.vertical, 7)
         .background(
-          KagamiTheme.inkPrimary,
+          KagamiTheme.primaryActionBg,
           in: RoundedRectangle(cornerRadius: 7, style: .continuous)
         )
       }
@@ -106,7 +106,6 @@ struct HostEditorSheet: View {
     .padding(22)
     .frame(width: 420)
     .background(KagamiTheme.canvas)
-    .preferredColorScheme(.light)
   }
 
   private func fieldRow(

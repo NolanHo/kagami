@@ -81,9 +81,9 @@ struct ConsoleView: View {
   private var rttAccent: Color {
     let rtt = session.telemetry.rttMs
     if rtt <= 0 { return KagamiTheme.inkSecondary }
-    if rtt < 15 { return KagamiTheme.matcha }
-    if rtt < 45 { return KagamiTheme.ochre }
-    return KagamiTheme.vermilion
+    if rtt < 15 { return KagamiTheme.live }
+    if rtt < 45 { return KagamiTheme.warn }
+    return KagamiTheme.danger
   }
 
   var body: some View {
@@ -97,7 +97,6 @@ struct ConsoleView: View {
     }
     .frame(minWidth: 860, minHeight: 560)
     .background(KagamiTheme.canvas.ignoresSafeArea())
-    .preferredColorScheme(.light)
     .sheet(isPresented: $showAddHostSheet) {
       HostEditorSheet(editing: nil) { profile in
         hostStore.upsert(profile)
@@ -140,20 +139,21 @@ struct ConsoleView: View {
     }
   }
 
-  // MARK: - Left Sidebar (Washi Stone Rail)
+  // MARK: - Left Sidebar (Clear Glass Vibrancy Rail)
 
   private var sidebar: some View {
     ZStack {
       NativeSidebarBackdrop()
-      KagamiTheme.sidebarWash.opacity(0.74)
+      KagamiTheme.sidebarWash
     }
     .ignoresSafeArea(.all, edges: .top)
     .overlay(alignment: .topLeading) {
       VStack(alignment: .leading, spacing: 0) {
         HStack(spacing: 9) {
-          KagamiHankoSeal(size: 24)
+          KagamiGlassMark(size: 24)
           Text("Kagami")
-            .font(.system(size: 16, weight: .semibold, design: .serif))
+            .font(.system(size: 15.5, weight: .semibold))
+            .tracking(-0.2)
             .foregroundStyle(KagamiTheme.inkPrimary)
           Spacer()
           Text("1.0")
@@ -161,7 +161,7 @@ struct ConsoleView: View {
             .foregroundStyle(KagamiTheme.inkMuted)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(KagamiTheme.hairline.opacity(0.45), in: RoundedRectangle(cornerRadius: 4))
+            .background(KagamiTheme.chipFill, in: RoundedRectangle(cornerRadius: 4))
         }
         .padding(.top, 36)
         .padding(.horizontal, 16)
@@ -237,8 +237,8 @@ struct ConsoleView: View {
       Circle()
         .fill(
           isLive
-            ? KagamiTheme.matcha
-            : (isSelected ? KagamiTheme.ochre : KagamiTheme.inkMuted.opacity(0.4))
+            ? KagamiTheme.live
+            : (isSelected ? KagamiTheme.warn : KagamiTheme.inkMuted.opacity(0.45))
         )
         .frame(width: 7, height: 7)
 
@@ -264,7 +264,7 @@ struct ConsoleView: View {
             .foregroundStyle(KagamiTheme.inkSecondary)
             .frame(width: 22, height: 22)
             .background(
-              Color.black.opacity(isHovered ? 0.06 : 0.0),
+              isHovered ? KagamiTheme.hoverPill : Color.clear,
               in: RoundedRectangle(cornerRadius: 5)
             )
         }
@@ -277,7 +277,7 @@ struct ConsoleView: View {
     .background(
       RoundedRectangle(cornerRadius: 8, style: .continuous)
         .fill(isSelected ? KagamiTheme.surface : Color.clear)
-        .shadow(color: isSelected ? Color.black.opacity(0.05) : .clear, radius: 2, y: 1)
+        .shadow(color: isSelected ? KagamiTheme.cardShadow : .clear, radius: 2, y: 1)
     )
     .overlay(
       RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -319,13 +319,13 @@ struct ConsoleView: View {
       selectedCategory = category
     } label: {
       HStack(spacing: 8) {
-        RoundedRectangle(cornerRadius: 1)
-          .fill(active ? KagamiTheme.vermilion : Color.clear)
+        RoundedRectangle(cornerRadius: 1.5)
+          .fill(active ? KagamiTheme.accent : Color.clear)
           .frame(width: 2.5, height: 13)
 
         Image(systemName: KagamiTheme.icon(for: category))
           .font(.system(size: 12, weight: active ? .semibold : .regular))
-          .foregroundStyle(active ? KagamiTheme.inkPrimary : KagamiTheme.inkSecondary)
+          .foregroundStyle(active ? KagamiTheme.accent : KagamiTheme.inkSecondary)
           .frame(width: 16)
 
         Text(KagamiTheme.categoryLabel(category))
@@ -336,13 +336,14 @@ struct ConsoleView: View {
 
         Text("\(count)")
           .font(.system(size: 11, design: .monospaced))
+          .monospacedDigit()
           .foregroundStyle(KagamiTheme.inkMuted)
       }
       .padding(.horizontal, 8)
       .padding(.vertical, 6)
       .background(
         RoundedRectangle(cornerRadius: 7, style: .continuous)
-          .fill(active ? Color.black.opacity(0.055) : Color.clear)
+          .fill(active ? KagamiTheme.selectionFill : Color.clear)
       )
       .contentShape(Rectangle())
     }
@@ -353,7 +354,7 @@ struct ConsoleView: View {
     VStack(alignment: .leading, spacing: 5) {
       HStack(spacing: 6) {
         Circle()
-          .fill(session.isConnected ? KagamiTheme.matcha : KagamiTheme.ochre)
+          .fill(session.isConnected ? KagamiTheme.live : KagamiTheme.warn)
           .frame(width: 6, height: 6)
         Text(
           session.isConnected
@@ -367,6 +368,7 @@ struct ConsoleView: View {
         if session.isConnected && session.telemetry.rttMs > 0 {
           Text(String(format: "%.1f ms", session.telemetry.rttMs))
             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+            .monospacedDigit()
             .foregroundStyle(rttAccent)
         }
       }
@@ -385,7 +387,7 @@ struct ConsoleView: View {
               .font(.system(size: 10, design: .monospaced))
               .lineLimit(1)
           }
-          .foregroundStyle(copiedFp ? KagamiTheme.matcha : KagamiTheme.inkMuted)
+          .foregroundStyle(copiedFp ? KagamiTheme.live : KagamiTheme.inkMuted)
         }
         .buttonStyle(.plain)
         .help("点击复制主机 TLS SHA-256 完整指纹")
@@ -564,7 +566,7 @@ struct ConsoleView: View {
         Toggle("", isOn: $enableAudio)
           .labelsHidden()
           .toggleStyle(.switch)
-          .tint(KagamiTheme.vermilion)
+          .tint(KagamiTheme.accent)
           .controlSize(.small)
       }
 
@@ -581,7 +583,7 @@ struct ConsoleView: View {
         Toggle("", isOn: $session.clipboardSyncEnabled)
           .labelsHidden()
           .toggleStyle(.switch)
-          .tint(KagamiTheme.vermilion)
+          .tint(KagamiTheme.accent)
           .controlSize(.small)
       }
 
@@ -598,7 +600,7 @@ struct ConsoleView: View {
         Toggle("", isOn: $session.hideLocalCursorInLiveDesktop)
           .labelsHidden()
           .toggleStyle(.switch)
-          .tint(KagamiTheme.vermilion)
+          .tint(KagamiTheme.accent)
           .controlSize(.small)
       }
 
@@ -618,7 +620,6 @@ struct ConsoleView: View {
     .padding(16)
     .frame(width: 296)
     .background(KagamiTheme.surface)
-    .preferredColorScheme(.light)
   }
 
   // MARK: - Section 1: Windows App-style Remote Desktop Hero Cards
@@ -774,11 +775,11 @@ struct ConsoleView: View {
             Text(isThisRunning ? "全屏进入" : "全屏连接")
               .font(.system(size: 11.5, weight: .medium))
           }
-          .foregroundStyle(.white)
+          .foregroundStyle(KagamiTheme.primaryActionText)
           .padding(.horizontal, 12)
           .padding(.vertical, 6)
           .background(
-            KagamiTheme.inkPrimary,
+            KagamiTheme.primaryActionBg,
             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
           )
         }
@@ -788,17 +789,17 @@ struct ConsoleView: View {
       .padding(.horizontal, 14)
       .padding(.vertical, 12)
     }
-    .background(KagamiTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .background(KagamiTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     .overlay(
-      RoundedRectangle(cornerRadius: 12, style: .continuous)
+      RoundedRectangle(cornerRadius: 10, style: .continuous)
         .strokeBorder(
-          isHovered ? KagamiTheme.inkMuted.opacity(0.65) : KagamiTheme.hairline,
+          isHovered ? KagamiTheme.accent.opacity(0.55) : KagamiTheme.hairline,
           lineWidth: 1
         )
     )
     .shadow(
-      color: Color.black.opacity(isHovered ? 0.08 : 0.035),
-      radius: isHovered ? 10 : 6,
+      color: KagamiTheme.cardShadow,
+      radius: isHovered ? 12 : 6,
       y: isHovered ? 4 : 2
     )
     .contentShape(Rectangle())
@@ -816,36 +817,44 @@ struct ConsoleView: View {
 
   private func desktopSchematicPlaceholder(isLivePhysical: Bool) -> some View {
     ZStack {
-      KagamiTheme.iconWell
-      // Minimal architectural Japanese desktop wireframe (no neon gradients)
-      VStack(spacing: 8) {
-        HStack(spacing: 6) {
-          RoundedRectangle(cornerRadius: 4, style: .continuous)
-            .fill(KagamiTheme.surface)
-            .overlay(
-              RoundedRectangle(cornerRadius: 4).strokeBorder(KagamiTheme.hairline, lineWidth: 0.75)
-            )
-            .frame(width: 112, height: 64)
-          RoundedRectangle(cornerRadius: 4, style: .continuous)
-            .fill(KagamiTheme.surface.opacity(0.75))
-            .overlay(
-              RoundedRectangle(cornerRadius: 4).strokeBorder(KagamiTheme.hairline, lineWidth: 0.75)
-            )
-            .frame(width: 68, height: 64)
-        }
-        Capsule()
-          .fill(KagamiTheme.hairline.opacity(0.9))
-          .frame(width: 96, height: 5)
-      }
-      .overlay {
-        Image(systemName: isLivePhysical ? "display" : "macwindow.on.rectangle")
-          .font(.system(size: 18, weight: .light))
-          .foregroundStyle(KagamiTheme.inkSecondary)
+      LinearGradient(
+        colors: [
+          KagamiTheme.iconWell,
+          KagamiTheme.accent.opacity(0.08),
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+      )
+      // Dual overlapping optical glass panes echoing the C1 icon silhouette
+      ZStack {
+        RoundedRectangle(cornerRadius: 7, style: .continuous)
+          .fill(KagamiTheme.accent.opacity(0.18))
+          .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+              .strokeBorder(KagamiTheme.accent.opacity(0.35), lineWidth: 1)
+          )
+          .frame(width: 92, height: 58)
+          .offset(x: -16, y: -7)
+
+        RoundedRectangle(cornerRadius: 7, style: .continuous)
+          .fill(KagamiTheme.surface.opacity(0.88))
+          .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+              .strokeBorder(KagamiTheme.hairline, lineWidth: 1)
+          )
+          .frame(width: 92, height: 58)
+          .offset(x: 16, y: 7)
+          .overlay {
+            Image(systemName: isLivePhysical ? "display" : "macwindow.on.rectangle")
+              .font(.system(size: 17, weight: .light))
+              .foregroundStyle(KagamiTheme.accent)
+              .offset(x: 16, y: 7)
+          }
       }
     }
   }
 
-  // MARK: - Section 2: Clean Paper App & Game Index
+  // MARK: - Section 2: Clean Glass App & Game Index
 
   private var librarySection: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -866,12 +875,12 @@ struct ConsoleView: View {
           }
         }
       }
-      .background(KagamiTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+      .background(KagamiTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
       .overlay(
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
           .strokeBorder(KagamiTheme.hairline, lineWidth: 1)
       )
-      .shadow(color: Color.black.opacity(0.035), radius: 6, y: 2)
+      .shadow(color: KagamiTheme.cardShadow, radius: 6, y: 2)
     }
   }
 
@@ -882,11 +891,11 @@ struct ConsoleView: View {
     return HStack(spacing: 14) {
       ZStack {
         RoundedRectangle(cornerRadius: 8, style: .continuous)
-          .fill(isThisRunning ? KagamiTheme.matcha.opacity(0.12) : KagamiTheme.iconWell)
+          .fill(isThisRunning ? KagamiTheme.live.opacity(0.14) : KagamiTheme.iconWell)
           .frame(width: 36, height: 36)
         Image(systemName: KagamiTheme.icon(for: app.category))
           .font(.system(size: 15, weight: .regular))
-          .foregroundStyle(isThisRunning ? KagamiTheme.matcha : KagamiTheme.inkPrimary)
+          .foregroundStyle(isThisRunning ? KagamiTheme.live : KagamiTheme.accent)
       }
 
       VStack(alignment: .leading, spacing: 3) {
@@ -898,11 +907,11 @@ struct ConsoleView: View {
 
           Text(isThisRunning ? "运行中" : KagamiTheme.categoryLabel(app.category))
             .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(isThisRunning ? KagamiTheme.matcha : KagamiTheme.inkSecondary)
+            .foregroundStyle(isThisRunning ? KagamiTheme.live : KagamiTheme.inkSecondary)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(
-              isThisRunning ? KagamiTheme.matcha.opacity(0.10) : KagamiTheme.chipFill,
+              isThisRunning ? KagamiTheme.live.opacity(0.12) : KagamiTheme.chipFill,
               in: RoundedRectangle(cornerRadius: 4, style: .continuous)
             )
         }
@@ -917,6 +926,7 @@ struct ConsoleView: View {
 
       Text("\(app.defaultWidth)×\(app.defaultHeight)")
         .font(.system(size: 11.5, design: .monospaced))
+        .monospacedDigit()
         .foregroundStyle(KagamiTheme.inkMuted)
 
       Button {
@@ -934,12 +944,12 @@ struct ConsoleView: View {
             .font(.system(size: 12, weight: .medium))
         }
         .foregroundStyle(
-          (isHovered || isThisRunning) ? .white : KagamiTheme.inkPrimary
+          (isHovered || isThisRunning) ? KagamiTheme.primaryActionText : KagamiTheme.inkPrimary
         )
         .padding(.horizontal, 13)
         .padding(.vertical, 6)
         .background(
-          (isHovered || isThisRunning) ? KagamiTheme.inkPrimary : KagamiTheme.surface,
+          (isHovered || isThisRunning) ? KagamiTheme.primaryActionBg : KagamiTheme.surface,
           in: RoundedRectangle(cornerRadius: 7, style: .continuous)
         )
         .overlay(
@@ -972,7 +982,7 @@ struct ConsoleView: View {
   private func errorNotice(_ message: String) -> some View {
     HStack(spacing: 10) {
       Image(systemName: "exclamationmark.circle")
-        .foregroundStyle(KagamiTheme.ochre)
+        .foregroundStyle(KagamiTheme.warn)
       Text(message)
         .font(.system(size: 12.5))
         .foregroundStyle(KagamiTheme.inkPrimary)
@@ -982,26 +992,26 @@ struct ConsoleView: View {
     .padding(.horizontal, 14)
     .padding(.vertical, 10)
     .background(
-      KagamiTheme.ochre.opacity(0.08),
+      KagamiTheme.warn.opacity(0.10),
       in: RoundedRectangle(cornerRadius: 9, style: .continuous)
     )
     .overlay(
       RoundedRectangle(cornerRadius: 9, style: .continuous)
-        .strokeBorder(KagamiTheme.ochre.opacity(0.28), lineWidth: 1)
+        .strokeBorder(KagamiTheme.warn.opacity(0.30), lineWidth: 1)
     )
   }
 
   private func runningSessionStrip(_ running: ActiveSessionInfo) -> some View {
     HStack(spacing: 14) {
       RoundedRectangle(cornerRadius: 1.5)
-        .fill(KagamiTheme.matcha)
+        .fill(KagamiTheme.live)
         .frame(width: 3, height: 34)
 
       VStack(alignment: .leading, spacing: 3) {
         HStack(spacing: 6) {
           Text(session.isStreaming ? "正在游玩" : "后台运行中")
             .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(KagamiTheme.matcha)
+            .foregroundStyle(KagamiTheme.live)
           Text("·")
             .foregroundStyle(KagamiTheme.inkMuted)
           Text(running.windowTitle)
@@ -1034,11 +1044,11 @@ struct ConsoleView: View {
       } label: {
         Text(session.isStreaming ? "切到窗口" : "打开窗口")
           .font(.system(size: 12, weight: .medium))
-          .foregroundStyle(.white)
+          .foregroundStyle(KagamiTheme.primaryActionText)
           .padding(.horizontal, 13)
           .padding(.vertical, 6)
           .background(
-            KagamiTheme.inkPrimary,
+            KagamiTheme.primaryActionBg,
             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
           )
       }
@@ -1049,28 +1059,28 @@ struct ConsoleView: View {
       } label: {
         Text("停止")
           .font(.system(size: 12, weight: .medium))
-          .foregroundStyle(KagamiTheme.vermilion)
+          .foregroundStyle(KagamiTheme.danger)
           .padding(.horizontal, 11)
           .padding(.vertical, 6)
           .background(
-            KagamiTheme.vermilion.opacity(0.08),
+            KagamiTheme.danger.opacity(0.10),
             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
           )
           .overlay(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-              .strokeBorder(KagamiTheme.vermilion.opacity(0.24), lineWidth: 1)
+              .strokeBorder(KagamiTheme.danger.opacity(0.28), lineWidth: 1)
           )
       }
       .buttonStyle(.plain)
     }
     .padding(.horizontal, 14)
     .padding(.vertical, 11)
-    .background(KagamiTheme.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+    .background(KagamiTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     .overlay(
-      RoundedRectangle(cornerRadius: 11, style: .continuous)
+      RoundedRectangle(cornerRadius: 10, style: .continuous)
         .strokeBorder(KagamiTheme.hairline, lineWidth: 1)
     )
-    .shadow(color: Color.black.opacity(0.03), radius: 5, y: 2)
+    .shadow(color: KagamiTheme.cardShadow, radius: 5, y: 2)
   }
 
   private var disconnectedEmptyState: some View {
@@ -1088,11 +1098,11 @@ struct ConsoleView: View {
           }
           .buttonStyle(.plain)
           .font(.system(size: 12.5, weight: .medium))
-          .foregroundStyle(.white)
+          .foregroundStyle(KagamiTheme.primaryActionText)
           .padding(.horizontal, 16)
           .padding(.vertical, 7)
           .background(
-            KagamiTheme.inkPrimary,
+            KagamiTheme.primaryActionBg,
             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
           )
 

@@ -4,44 +4,122 @@
 import AppKit
 import SwiftUI
 
-/// Restrained "Washi & Ink (和紙と墨)" palette inspired by Japanese stationery and native macOS craft.
+/// Adaptive "Clear Glass & Cool Indigo (澄澈水镜)" palette that tracks macOS Light & Dark Mode
+/// natively with zero warm beige tint and zero neon gradients.
 enum KagamiTheme {
-  // MARK: - Light Washi Console Surfaces
+  private static func adaptive(light: NSColor, dark: NSColor) -> Color {
+    Color(
+      nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+      }
+    )
+  }
 
-  static let canvas = Color(red: 0.969, green: 0.965, blue: 0.949)
-  static let sidebarWash = Color(red: 0.937, green: 0.929, blue: 0.910)
-  static let surface = Color(red: 0.996, green: 0.994, blue: 0.988)
-  static let surfaceHover = Color(red: 0.980, green: 0.976, blue: 0.964)
-  static let chipFill = Color(red: 0.933, green: 0.925, blue: 0.906)
-  static let iconWell = Color(red: 0.945, green: 0.937, blue: 0.918)
+  private static func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0) -> NSColor {
+    NSColor(srgbRed: r / 255.0, green: g / 255.0, blue: b / 255.0, alpha: a)
+  }
 
-  static let hairline = Color(red: 0.875, green: 0.863, blue: 0.839)
-  static let hairlineSubtle = Color(red: 0.918, green: 0.910, blue: 0.890)
+  // MARK: - Adaptive Console Glass Surfaces (Light: Clear Morning / Dark: Midnight Indigo)
 
-  // MARK: - Sumi Ink Typography
+  static let canvas = adaptive(
+    light: rgb(244, 248, 251),
+    dark: rgb(12, 19, 30)
+  )
+  static let sidebarWash = adaptive(
+    light: rgb(230, 239, 247, 0.48),
+    dark: rgb(15, 25, 40, 0.56)
+  )
+  static let surface = adaptive(
+    light: rgb(255, 255, 255),
+    dark: rgb(19, 30, 46)
+  )
+  static let surfaceHover = adaptive(
+    light: rgb(247, 251, 254),
+    dark: rgb(25, 39, 59)
+  )
+  static let chipFill = adaptive(
+    light: rgb(234, 241, 247),
+    dark: rgb(27, 42, 64)
+  )
+  static let iconWell = adaptive(
+    light: rgb(235, 243, 250),
+    dark: rgb(22, 36, 56)
+  )
+  static let selectionFill = adaptive(
+    light: rgb(2, 132, 199, 0.10),
+    dark: rgb(56, 189, 248, 0.16)
+  )
+  static let hoverPill = adaptive(
+    light: rgb(15, 29, 50, 0.06),
+    dark: rgb(255, 255, 255, 0.09)
+  )
+  static let hairline = adaptive(
+    light: rgb(214, 226, 238),
+    dark: rgb(186, 230, 253, 0.13)
+  )
+  static let hairlineSubtle = adaptive(
+    light: rgb(229, 238, 246),
+    dark: rgb(186, 230, 253, 0.07)
+  )
+  static let cardShadow = adaptive(
+    light: rgb(14, 28, 48, 0.06),
+    dark: rgb(0, 0, 0, 0.36)
+  )
 
-  static let inkPrimary = Color(red: 0.114, green: 0.110, blue: 0.102)
-  static let inkSecondary = Color(red: 0.392, green: 0.380, blue: 0.353)
-  static let inkMuted = Color(red: 0.569, green: 0.553, blue: 0.518)
+  // MARK: - Adaptive Typography
 
-  // MARK: - Restrained Natural Pigments
+  static let inkPrimary = adaptive(
+    light: rgb(14, 26, 43),
+    dark: rgb(239, 246, 252)
+  )
+  static let inkSecondary = adaptive(
+    light: rgb(74, 94, 120),
+    dark: rgb(154, 176, 201)
+  )
+  static let inkMuted = adaptive(
+    light: rgb(122, 143, 168),
+    dark: rgb(99, 122, 150)
+  )
 
-  /// Traditional vermilion seal accent (朱色 / Shu-iro).
-  static let vermilion = Color(red: 0.784, green: 0.243, blue: 0.169)
-  /// Kyoto matcha green for live/connected status.
-  static let matcha = Color(red: 0.176, green: 0.486, blue: 0.341)
-  /// Warm ochre for connecting or warning banners.
-  static let ochre = Color(red: 0.718, green: 0.447, blue: 0.125)
+  // MARK: - Optical Accents (Cerulean / Ice-Cyan / Aqua-Teal)
 
-  // MARK: - Dark Neutral Glass (Exclusively for Game Player & HUD Overlays)
+  /// Primary optical accent matching the C1 Dual Glass icon refraction.
+  static let accent = adaptive(
+    light: rgb(2, 132, 199),
+    dark: rgb(56, 189, 248)
+  )
+  /// Primary CTA button fill (deep midnight indigo in Light Mode; luminous cerulean in Dark Mode).
+  static let primaryActionBg = adaptive(
+    light: rgb(14, 28, 48),
+    dark: rgb(2, 132, 199)
+  )
+  static let primaryActionText = Color.white
+  /// Clear aqua-teal for active/connected status.
+  static let live = adaptive(
+    light: rgb(13, 148, 136),
+    dark: rgb(45, 212, 191)
+  )
+  /// Amber for connecting / warning notices.
+  static let warn = adaptive(
+    light: rgb(217, 119, 6),
+    dark: rgb(251, 191, 36)
+  )
+  /// Restrained coral-rose used strictly for destructive Stop actions.
+  static let danger = adaptive(
+    light: rgb(225, 29, 72),
+    dark: rgb(251, 113, 133)
+  )
 
-  static let overlaySurface = Color(red: 0.086, green: 0.086, blue: 0.090).opacity(0.86)
-  static let overlayBorder = Color.white.opacity(0.14)
-  static let overlayTextPrimary = Color(white: 0.96)
-  static let overlayTextSecondary = Color(white: 0.70)
-  static let overlayTextMuted = Color(white: 0.50)
-  static let overlayLive = Color(red: 0.34, green: 0.82, blue: 0.56)
-  static let overlayWarn = Color(red: 0.95, green: 0.72, blue: 0.32)
+  // MARK: - Smoked Midnight-Indigo Glass (Exclusively for Player Dock & HUD Overlays)
+
+  static let overlaySurface = Color(red: 0.043, green: 0.078, blue: 0.133).opacity(0.80)
+  static let overlayBorder = Color(red: 0.729, green: 0.902, blue: 0.992).opacity(0.18)
+  static let overlayTextPrimary = Color(red: 0.941, green: 0.973, blue: 1.0)
+  static let overlayTextSecondary = Color(red: 0.690, green: 0.780, blue: 0.875)
+  static let overlayTextMuted = Color(red: 0.486, green: 0.592, blue: 0.710)
+  static let overlayAccent = Color(red: 0.220, green: 0.741, blue: 0.973)
+  static let overlayLive = Color(red: 0.176, green: 0.831, blue: 0.749)
+  static let overlayWarn = Color(red: 0.984, green: 0.749, blue: 0.141)
 
   static func icon(for category: String) -> String {
     switch category.lowercased() {
@@ -81,18 +159,67 @@ struct NativeSidebarBackdrop: NSViewRepresentable {
   func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
 }
 
-/// Miniature traditional Japanese Hanko seal stamp (`鏡`).
-struct KagamiHankoSeal: View {
+/// Precision vector twin of the C1 "Dual Optical Glass Panes" macOS app icon.
+struct KagamiGlassMark: View {
   var size: CGFloat = 24
 
   var body: some View {
     ZStack {
-      RoundedRectangle(cornerRadius: size * 0.18, style: .continuous)
-        .fill(KagamiTheme.vermilion)
-        .frame(width: size, height: size)
-      Text("鏡")
-        .font(.system(size: size * 0.56, weight: .bold, design: .serif))
-        .foregroundStyle(Color(red: 0.99, green: 0.98, blue: 0.96))
+      // Deep midnight-indigo anodized squircle base
+      RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+        .fill(
+          LinearGradient(
+            colors: [
+              Color(red: 0.098, green: 0.180, blue: 0.302),
+              Color(red: 0.055, green: 0.106, blue: 0.188),
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+          )
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.16), lineWidth: max(0.5, size * 0.03))
+        )
+
+      // Rear cerulean optical glass pane
+      RoundedRectangle(cornerRadius: size * 0.13, style: .continuous)
+        .fill(
+          LinearGradient(
+            colors: [
+              Color(red: 0.220, green: 0.741, blue: 0.973),
+              Color(red: 0.012, green: 0.455, blue: 0.761),
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+          )
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: size * 0.13, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.45), lineWidth: max(0.45, size * 0.025))
+        )
+        .frame(width: size * 0.44, height: size * 0.48)
+        .offset(x: -size * 0.10, y: -size * 0.08)
+
+      // Front frosted glacial glass pane
+      RoundedRectangle(cornerRadius: size * 0.13, style: .continuous)
+        .fill(
+          LinearGradient(
+            colors: [
+              Color.white.opacity(0.72),
+              Color(red: 0.78, green: 0.89, blue: 0.98).opacity(0.36),
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+          )
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: size * 0.13, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.75), lineWidth: max(0.5, size * 0.028))
+        )
+        .frame(width: size * 0.44, height: size * 0.48)
+        .offset(x: size * 0.10, y: size * 0.09)
     }
+    .frame(width: size, height: size)
   }
 }

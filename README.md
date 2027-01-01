@@ -1,6 +1,12 @@
-# Kagami (鏡) — Native Cloud App Engine
+<p align="center">
+  <img src="docs/figures/kagami_icon.png" width="96" height="96" alt="Kagami Dual Optical Glass Icon" />
+</p>
 
-[English](README.md) | [**简体中文**](README.zh-CN.md)
+<h1 align="center">Kagami (鏡) — Native Cloud App Engine</h1>
+
+<p align="center">
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
 
 > A **headless, window-level, ultra-low-latency Cloud App projection engine（原生云 App 引擎）** that projects Linux desktop apps, visual novels, strategy games, and 3D FPS titles directly onto your Mac as native windows — combining **Embedded `wlroots-0.20` Zero-Copy DMA-BUF**, **ST-444 Selective 4:4:4 Chroma Fusion + 32-Region VA-API Hardware ROI**, **AV1 Screen Content Coding & HEVC**, **0 ms Local 120 Hz Hardware Cursor**, **Cross-Host `CVDisplayLink` VSync PLL**, and **Gilbert-Elliott Burst-Loss Adaptive Reed-Solomon `GF(2^8)` FEC** over **IETF QUIC v1**.
 
@@ -38,7 +44,7 @@ Existing remote tools optimize for the wrong extremes:
 
 **Kagami** turns remote Linux apps and games into **first-class local Cloud Apps（云 App）**:
 1. **Native Cloud App Lifecycle (`kagami-host`)**: Runs silently via `systemd --user` + linger with **0% GPU usage when idle**. Clicking any Cloud App in the macOS Console spins up an isolated headless Wayland compositor (`labwc -S` + XWayland) on the host GPU render node with live dynamic output resize (`wlr-randr`), dedicated zero-contention Wayland input thread, and **native auto-close** — clicking "Quit" inside the projected app immediately shuts down the remote sandbox (0% GPU) and closes the local macOS window automatically.
-2. **Washi & Ink Native macOS Console + Auto-Hide Floating Control Dock**: Calm Japanese-minimalist macOS client featuring live cached desktop/app thumbnails, one-click **Window / Full-Screen Launch**, **single-cursor mode** for KDE desktops (zero double-cursor ghosting), **bidirectional macOS ↔ KDE Klipper clipboard sync** with native `⌘C/⌘V/⌘F/⌘S/⌘W/⌘T` → `Ctrl` mapping, silky trackpad & wheel scrolling, and exponential-backoff **auto-reconnect + sleep/wake recovery**.
+2. **Clear Glass & Cool Indigo Native macOS Console (Adaptive Light & Dark Mode) + Smoked Glass Control Dock**: Zero-dependency SwiftPM macOS client that natively tracks macOS Light & Dark Mode with real `NSVisualEffectView` vibrancy, Dual Optical Glass identity, live cached desktop/app thumbnails, one-click **Window / Full-Screen Launch**, **single-cursor mode** for KDE desktops (zero double-cursor ghosting), **bidirectional macOS ↔ KDE Klipper clipboard sync** with native `⌘C/⌘V/⌘F/⌘S/⌘W/⌘T` → `Ctrl` mapping, silky trackpad & wheel scrolling, and exponential-backoff **auto-reconnect + sleep/wake recovery**.
 3. **Scroll-Aware ST-444 Selective 4:4:4 Chroma-Boost + 32-Region VA-API Hardware ROI + Zero-Bandwidth Static Skip**: Classifies `64×64` dirty tiles into `ActiveTextUi` vs. `NaturalMotion`, drives AMD/Intel VCN hardware `VAEncMiscParameterTypeROI` ($\Delta\text{QP} \approx -14$) via direct `libva + libavcodec`, reuses scrolled chroma in GPU VRAM (`MTLBlitCommandEncoder`, cutting 720 px/s IDE scrolling chroma traffic **`83.9×`** to `3.18 Mbps`), and skips unchanged static frames (`0.06–0.11 Mbps` idle reading — **`58×–114×`** lower than Sunshine & RDP AVC444v2) while boosting UI text PSNR **`+13.7` to `+19.8 dB`** over 4:2:0 streamers at **`2.2×–3.7×` lower total bitrate** than Dual-Stream Microsoft RDP `AVC444v2`.
 4. **Embedded `wlroots-0.20` Multi-Plane DCC Zero-Copy DMA-BUF + Rootless Multi-Window Atlas**: Imports GPU VRAM buffers directly via `DRM_PRIME_2` (`1.54×` faster host encode at `2560×1440`, `5.99 ms`), intercepts `wp_cursor_shape_v1` for **0 ms 120 Hz local hardware cursors**, and projects `xdg_toplevel` windows as independent native macOS `NSWindow`s from a single hardware encode/decode stream.
 5. **Cross-Layer Frame-Semantic QUIC + Gilbert-Elliott Adaptive RS-FEC + VSync PLL**: Online 2-state Markov burst-loss estimation jointly splits `mini-GCC` bandwidth between video and Cauchy `GF(2^8)` RS-FEC over RFC 9221 Datagrams (`0%` overhead on clean LAN; `11.6×` fewer stalls than static 15% FEC under 5% Wi-Fi bursts), while `CVDisplayLink` phase feedback locks host capture `~2.0 ms` ahead of macOS 120 Hz ProMotion VSync.
@@ -96,10 +102,11 @@ kagami/
 │       └── test_source.rs         # Built-in Visual Novel & Strategy Grid diagnostic generator
 └── client-apple/                  # Pure SwiftPM Apple Cloud App client (zero external deps)
     ├── .swift-format              # Google Swift Style Guide (2-space indent, 100 columns)
-    ├── Sources/StreamCore/        # QUIC + VideoToolbox (AV1/HEVC/H.264) + ST-444 + RS-FEC + Opus
-    ├── Sources/KagamiMac/         # Washi & Ink Console, CVDisplayLink Metal 4:4:4, Rootless WM
-    ├── Tests/StreamCoreTests/     # Swift Testing unit suite (AV1 av1C, ST-444, Cursor, RS-FEC)
-    └── scripts/bundle-mac-app.sh  # Builds & installs /Applications/Kagami.app with Washi icon
+    ├── Resources/AppIcon-1024.png      # C1 Dual Optical Glass Panes macOS HIG 1024px icon
+    ├── Sources/StreamCore/             # QUIC + VideoToolbox (AV1/HEVC/H.264) + ST-444 + RS-FEC + Opus
+    ├── Sources/KagamiMac/              # Adaptive Clear Glass Console, Metal 4:4:4, Rootless WM
+    ├── Tests/StreamCoreTests/          # Swift Testing unit suite (AV1 av1C, ST-444, Cursor, RS-FEC)
+    └── scripts/bundle-mac-app.sh       # Builds & installs /Applications/Kagami.app with C1 .icns icon
 ```
 
 ---
