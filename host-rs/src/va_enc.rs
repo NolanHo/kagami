@@ -1,6 +1,8 @@
 // Copyright 2026 NolanHo
 // SPDX-License-Identifier: Apache-2.0
 
+#![cfg_attr(target_os = "windows", allow(dead_code))]
+
 //! Safe Rust FFI wrapper over `csrc/kagami_va_enc.c` providing native 32-region
 //! VA-API hardware ROI (`VAEncMiscParameterTypeROI`), GPU BT.709 VPP CSC,
 //! and zero-copy DRM_PRIME_2 DMA-BUF encoding on AMD VCN / Intel QSV.

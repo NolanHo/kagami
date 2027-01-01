@@ -358,27 +358,23 @@ fn verify_bitstream_with_ffmpeg(
     if bs.is_empty() {
         bail!("empty {fmt} bitstream");
     }
-    let tmp_in = format!("/tmp/kagami_qa_{fmt}_{}.bin", std::process::id());
-    let tmp_out = format!("/tmp/kagami_qa_{fmt}_{}.rgb", std::process::id());
+    let tmp_dir = std::env::temp_dir();
+    let tmp_in = tmp_dir.join(format!("kagami_qa_{fmt}_{}.bin", std::process::id()));
+    let tmp_out = tmp_dir.join(format!("kagami_qa_{fmt}_{}.rgb", std::process::id()));
     std::fs::write(&tmp_in, bs)?;
 
     let status = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-f", fmt, "-i"])
+        .arg(&tmp_in)
         .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            fmt,
-            "-i",
-            &tmp_in,
             "-vf",
             &format!("crop={w}:{h}:0:0"),
             "-f",
             "rawvideo",
             "-pix_fmt",
             "rgb24",
-            &tmp_out,
         ])
+        .arg(&tmp_out)
         .status()
         .context("spawn ffmpeg for bitstream verification")?;
     let _ = std::fs::remove_file(&tmp_in);

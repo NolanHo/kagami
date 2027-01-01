@@ -9,26 +9,37 @@
 //! optional RFC 9221 QUIC Datagram + RS-FEC transport, and isolated PipeWire Opus audio.
 
 mod algo;
+#[cfg(target_os = "linux")]
 mod apps;
+#[cfg(target_os = "linux")]
 mod audio;
 mod cert;
+#[cfg(target_os = "linux")]
 mod clipboard;
 mod compositor;
+#[cfg(target_os = "linux")]
 mod headless;
+#[cfg(target_os = "linux")]
 mod pipeline;
+#[cfg(target_os = "linux")]
 mod portal;
 mod protocol;
 mod qa_suite;
 mod test_source;
 mod va_enc;
+#[cfg(target_os = "windows")]
+mod win;
 
 use anyhow::{anyhow, Context, Result};
+#[cfg(target_os = "linux")]
 use bytes::Bytes;
 use clap::{Parser, ValueEnum};
 use std::net::{IpAddr, SocketAddr};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
+#[cfg(target_os = "linux")]
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -39,14 +50,20 @@ use crate::algo::fec::{encode_frame_fec, run_fec_benchmark, DEFAULT_MAX_SHARD_BY
 use crate::algo::gcc::{MiniGccController, NetworkFeedbackSample};
 use crate::algo::scheduler::{run_transport_benchmark, CrossLayerScheduler, FrameSemanticTier};
 use crate::algo::st444::run_st444_benchmark;
+#[cfg(target_os = "linux")]
 use crate::apps::{discover_apps, AppLaunchKind, AppSpec};
+#[cfg(target_os = "linux")]
 use crate::audio::AudioSession;
+#[cfg(target_os = "linux")]
 use crate::clipboard::{read_host_clipboard, write_host_clipboard, MAX_CLIPBOARD_BYTES};
 use crate::compositor::run_dmabuf_benchmark;
+#[cfg(target_os = "linux")]
 use crate::headless::{HeadlessInputHandle, HeadlessLaunchSpec, HeadlessRunner};
+#[cfg(target_os = "linux")]
 use crate::pipeline::{
     detect_best_encoder_name, CaptureConfig, MediaPipeline, PipelineConfig, VideoCodec,
 };
+#[cfg(target_os = "linux")]
 use crate::portal::{PortalInput, PortalSession};
 use crate::protocol::{
     encode_audio_stream_header, read_control_msg, read_input_event, write_control_msg,
@@ -55,6 +72,17 @@ use crate::protocol::{
     PROTOCOL_VERSION, STREAM_CONTROL, STREAM_INPUT,
 };
 use crate::test_source::InteractiveTestState;
+#[cfg(target_os = "windows")]
+use crate::win::apps::{discover_apps, AppLaunchKind, AppSpec};
+#[cfg(target_os = "windows")]
+use crate::win::pipeline::{
+    detect_best_encoder_name, CaptureConfig, MediaPipeline, PipelineConfig, VideoCodec,
+};
+#[cfg(target_os = "windows")]
+use crate::win::{
+    read_host_clipboard, write_host_clipboard, AudioSession, WinAppProcess, WinInputHandle,
+    MAX_CLIPBOARD_BYTES,
+};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CodecArg {
@@ -125,17 +153,27 @@ struct Args {
 
 #[derive(Clone)]
 enum SessionInputSink {
+    #[cfg(target_os = "linux")]
     Headless(HeadlessInputHandle),
+    #[cfg(target_os = "linux")]
     Portal(PortalInput),
+    #[cfg(target_os = "windows")]
+    WinDesktop(WinInputHandle),
     Test(Arc<Mutex<InteractiveTestState>>),
 }
 
 impl SessionInputSink {
     async fn handle(&self, ev: InputEvent) {
         match self {
+            #[cfg(target_os = "linux")]
             SessionInputSink::Headless(h) => h.send(ev),
+            #[cfg(target_os = "linux")]
             SessionInputSink::Portal(p) => {
                 p.inject(ev).await;
+            }
+            #[cfg(target_os = "windows")]
+            SessionInputSink::WinDesktop(w) => {
+                w.inject(ev);
             }
             SessionInputSink::Test(state) => {
                 let mut st = state.lock().unwrap();
@@ -181,8 +219,14 @@ impl SessionInputSink {
 struct RunningSession {
     info: ActiveSessionInfo,
     media: Arc<MediaPipeline>,
+    #[cfg(target_os = "linux")]
     headless: Option<HeadlessRunner>,
+    #[cfg(target_os = "linux")]
     _portal: Option<PortalSession>,
+    #[cfg(target_os = "windows")]
+    win_app: Option<WinAppProcess>,
+    #[cfg(target_os = "windows")]
+    cursor_bcast: broadcast::Sender<(bool, String)>,
     _audio: Option<AudioSession>,
     input: SessionInputSink,
     lossless_enabled: Arc<AtomicBool>,
@@ -200,14 +244,33 @@ struct RunningSession {
 }
 
 impl RunningSession {
-    fn has_headless_exited(&self) -> bool {
-        self.headless
-            .as_ref()
-            .is_some_and(HeadlessRunner::has_exited)
+    fn has_watched_app_exited(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.headless
+                .as_ref()
+                .is_some_and(HeadlessRunner::has_exited)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.win_app.as_ref().is_some_and(WinAppProcess::has_exited)
+        }
+    }
+
+    fn has_watched_app(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.headless.is_some()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.win_app.is_some()
+        }
     }
 
     fn request_keyframe_and_refresh(&self) {
         self.media.request_keyframe();
+        #[cfg(target_os = "linux")]
         if let Some(h) = &self.headless {
             h.trigger_refresh();
         }
@@ -291,7 +354,10 @@ impl DaemonState {
         let fps = fps.clamp(15, 120);
 
         let is_fps = spec.entry.category.eq_ignore_ascii_case("fps");
+        #[cfg(target_os = "linux")]
         let is_live_desktop = matches!(spec.launch, AppLaunchKind::LiveDesktopPortal);
+        #[cfg(target_os = "windows")]
+        let is_live_desktop = matches!(spec.launch, AppLaunchKind::LiveDesktopWin);
         let pixels = u32::from(w) * u32::from(h);
         // Scale bitrate budgets with pixel density & framerate so Retina 3K/5K desktops
         // and 120fps games stay razor-sharp without starving on high-speed 5 GHz LANs.
@@ -328,6 +394,7 @@ impl DaemonState {
         let (video_bcast, _) = broadcast::channel::<Arc<VideoFramePacket>>(4);
         let (audio_bcast, _) = broadcast::channel::<AudioPacket>(32);
 
+        #[cfg(target_os = "linux")]
         let (
             capture_cfg,
             headless_guard,
@@ -517,6 +584,7 @@ impl DaemonState {
             }
         };
 
+        #[cfg(target_os = "linux")]
         let media = Arc::new(MediaPipeline::start(
             PipelineConfig {
                 source: capture_cfg,
@@ -531,6 +599,7 @@ impl DaemonState {
             frame_tx,
         )?);
 
+        #[cfg(target_os = "linux")]
         let input_sink = match input_sink_opt.take() {
             Some(s) => s,
             None => SessionInputSink::Portal(
@@ -540,6 +609,96 @@ impl DaemonState {
                     .input_handle(),
             ),
         };
+
+        #[cfg(target_os = "windows")]
+        let _ = scale;
+        #[cfg(target_os = "windows")]
+        let (cursor_bcast, _) = broadcast::channel::<(bool, String)>(16);
+        #[cfg(target_os = "windows")]
+        let (capture_cfg, win_app_guard, audio_guard, input_sink, audio_enabled) = match spec.launch
+        {
+            AppLaunchKind::BuiltinTest => {
+                let st = Arc::new(Mutex::new(InteractiveTestState::default()));
+                (
+                    CaptureConfig::TestPattern {
+                        width: w as u32,
+                        height: h as u32,
+                        interactive: st.clone(),
+                    },
+                    None,
+                    None,
+                    SessionInputSink::Test(st),
+                    false,
+                )
+            }
+            AppLaunchKind::LiveDesktopWin => {
+                let audio_session = if audio_requested {
+                    match AudioSession::start_system_monitor(audio_bcast.clone()) {
+                        Ok(a) => Some(a),
+                        Err(e) => {
+                            warn!(error = %e, "Failed starting WASAPI loopback Opus audio");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let audio_ok = audio_session.is_some();
+                (
+                    CaptureConfig::DxgiDesktop,
+                    None,
+                    audio_session,
+                    SessionInputSink::WinDesktop(WinInputHandle),
+                    audio_ok,
+                )
+            }
+            AppLaunchKind::WinCommand {
+                command,
+                args,
+                working_dir,
+                env,
+            } => {
+                let proc_guard =
+                    WinAppProcess::spawn(&command, &args, working_dir.as_deref(), &env)?;
+                let audio_session = if audio_requested {
+                    match AudioSession::start_system_monitor(audio_bcast.clone()) {
+                        Ok(a) => Some(a),
+                        Err(e) => {
+                            warn!(error = %e, "Failed starting WASAPI loopback Opus audio");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let audio_ok = audio_session.is_some();
+                (
+                    CaptureConfig::DxgiDesktop,
+                    Some(proc_guard),
+                    audio_session,
+                    SessionInputSink::WinDesktop(WinInputHandle),
+                    audio_ok,
+                )
+            }
+        };
+
+        #[cfg(target_os = "windows")]
+        let media = Arc::new(MediaPipeline::start(
+            PipelineConfig {
+                source: capture_cfg,
+                codec,
+                bitrate_kbps: effective_bitrate,
+                fps,
+                still_delay_ms: self.still_ms,
+                lossless_enabled: lossless_enabled.clone(),
+                roi_enabled: roi_enabled.clone(),
+                frame_counter,
+                cursor_tx: Some(cursor_bcast.clone()),
+            },
+            frame_tx,
+        )?);
+        #[cfg(target_os = "windows")]
+        let (eff_w, eff_h) = (media.width, media.height);
 
         let last_keyframe: Arc<Mutex<Option<Arc<VideoFramePacket>>>> = Arc::new(Mutex::new(None));
         let vb = video_bcast.clone();
@@ -584,8 +743,14 @@ impl DaemonState {
         let running = Arc::new(RunningSession {
             info,
             media,
+            #[cfg(target_os = "linux")]
             headless: headless_guard,
+            #[cfg(target_os = "linux")]
             _portal: portal_guard,
+            #[cfg(target_os = "windows")]
+            win_app: win_app_guard,
+            #[cfg(target_os = "windows")]
+            cursor_bcast,
             _audio: audio_guard,
             input: input_sink,
             lossless_enabled,
@@ -607,14 +772,14 @@ impl DaemonState {
 
         // Watch projected Cloud Apps so exiting from inside the app (e.g. "Quit Game")
         // immediately tears down the GPU/audio pipeline and closes the native client window!
-        if running.headless.is_some() && running.info.app_id != "desktop" {
+        if running.has_watched_app() && running.info.app_id != "desktop" {
             let daemon_watch = Arc::clone(self);
             let watched = Arc::clone(&running);
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_millis(250));
                 loop {
                     tick.tick().await;
-                    if watched.has_headless_exited() {
+                    if watched.has_watched_app_exited() {
                         let mut active_guard = daemon_watch.active.lock().await;
                         let is_still_active = active_guard
                             .as_ref()
@@ -690,14 +855,24 @@ async fn main() -> Result<()> {
         CodecArg::Av1 => VideoCodec::Av1,
     };
     let best_encoder = detect_best_encoder_name(default_codec);
+    #[cfg(target_os = "linux")]
     let headless_capable = std::process::Command::new("which")
         .arg("labwc")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
+    #[cfg(target_os = "windows")]
+    let headless_capable = true;
+
+    #[cfg(target_os = "linux")]
     let host_name = std::fs::read_to_string("/etc/hostname")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "kagami-host".to_string());
+    #[cfg(target_os = "windows")]
+    let host_name = std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "kagami-win-host".to_string());
 
     let (session_events, _) = broadcast::channel::<(String, String)>(16);
     let daemon = Arc::new(DaemonState {
@@ -1149,7 +1324,38 @@ async fn handle_client(
                                                 break;
                                             }
                                         }
-                                        att.lock().await.attach(c.clone(), sess);
+                                        att.lock().await.attach(c.clone(), sess.clone());
+                                        #[cfg(target_os = "windows")]
+                                        {
+                                            let cur_send = send_shared.clone();
+                                            let cur_conn = c.clone();
+                                            let mut cur_rx = sess.cursor_bcast.subscribe();
+                                            tokio::spawn(async move {
+                                                while let Ok((visible, named)) = cur_rx.recv().await
+                                                {
+                                                    if cur_conn.close_reason().is_some() {
+                                                        break;
+                                                    }
+                                                    let msg = ControlMessage::CursorShape {
+                                                        visible,
+                                                        hash: 0,
+                                                        named,
+                                                        width: 0,
+                                                        height: 0,
+                                                        hotspot_x: 0,
+                                                        hotspot_y: 0,
+                                                        rgba_base64: String::new(),
+                                                    };
+                                                    let mut s = cur_send.lock().await;
+                                                    if write_control_msg(&mut s, &msg)
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                            });
+                                        }
                                     }
                                     Err(e) => {
                                         warn!(error = %e, "LaunchApp failed");
@@ -1283,6 +1489,7 @@ async fn handle_client(
                                 scale,
                             } => {
                                 info!(width, height, scale, "Client requested live ResizeSession");
+                                #[cfg(target_os = "linux")]
                                 if let Some(s) = att.lock().await.session.as_ref() {
                                     if let Some(h) = &s.headless {
                                         if let Err(e) =
@@ -1353,11 +1560,15 @@ async fn handle_client(
 }
 
 fn default_config_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        return PathBuf::from(appdata).join("Kagami");
+    }
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         PathBuf::from(xdg).join("kagami")
     } else if let Ok(home) = std::env::var("HOME") {
         PathBuf::from(home).join(".config/kagami")
     } else {
-        PathBuf::from("/tmp/kagami")
+        std::env::temp_dir().join("kagami")
     }
 }

@@ -8,7 +8,7 @@
   <a href="README.md">English</a> | <strong>简体中文</strong>
 </p>
 
-> 一款**无头化、窗口级、超低延迟的原生云 App 投射引擎（Native Cloud App Projection Engine）**，将 Linux 桌面应用、视觉小说（Galgame）、策略游戏（4X/SLG）与 3D FPS 游戏直接以原生窗口形态投射到 **macOS（SwiftPM/Metal）** 与 **Windows 11（WinUI 3 Fluent 2 / Direct3D 11 零拷贝 HLSL）**——整合 **内嵌 `wlroots-0.20` 多平面 DCC 零拷贝 DMA-BUF**、**滚动感知 ST-444 选择性 4:4:4 色度融合 + 32 区域 VA-API 硬件 ROI**、**AV1 屏幕内容编码（SCC）与 HEVC**、**0 ms 本地硬件光标**、**跨端 `CVDisplayLink` VSync 锁相环（PLL）**以及基于 **IETF QUIC v1** 的 **Gilbert-Elliott 突发丢包自适应柯西 Reed-Solomon `GF(2^8)` FEC**。
+> 一款**无头化、窗口级、超低延迟的原生云 App 投射引擎（Native Cloud App Projection Engine）**，将 **Linux（Wayland/VA-API）** 与 **Windows 11（DXGI/AMF/NVENC/QSV/WASAPI）** 上的桌面应用、视觉小说（Galgame）、策略游戏（4X/SLG）与 3D FPS 游戏直接以原生窗口形态投射到 **macOS（SwiftPM/Metal）** 与 **Windows 11（WinUI 3 Fluent 2 / Direct3D 11 零拷贝 HLSL）**——整合 **内嵌 `wlroots-0.20` 多平面 DCC 零拷贝 DMA-BUF**、**滚动感知 ST-444 选择性 4:4:4 色度融合 + 32 区域 VA-API 硬件 ROI**、**AV1 屏幕内容编码（SCC）与 HEVC**、**0 ms 本地硬件光标**、**跨端 `CVDisplayLink` VSync 锁相环（PLL）**以及基于 **IETF QUIC v1** 的 **Gilbert-Elliott 突发丢包自适应柯西 Reed-Solomon `GF(2^8)` FEC**。
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![技术报告 (中文 PDF)](https://img.shields.io/badge/中文技术报告-PDF-1F6F54.svg)](docs/Kagami_Technical_Report_ZH.pdf) [![Technical Report (EN PDF)](https://img.shields.io/badge/Report_EN-PDF-C84B31.svg)](docs/Kagami_Technical_Report_EN.pdf) [![Markdown 文档](https://img.shields.io/badge/文档-中文_%7C_EN-374151.svg)](docs/TECHNICAL_REPORT.zh-CN.md)
 
@@ -79,11 +79,13 @@ kagami/
 │   └── results.json                   # AMD Radeon 780M VCN 4.0 真实硬件测试归档数据
 ├── protocol/
 │   └── SPEC.md                        # 语言无关的 kagami/1 QUIC 线缆协议规范
-├── host-rs/                           # Linux 无头云 App 守护进程（Rust + C 硬件垫片）
-│   ├── build.rs                       # 编译直连 libva/libavcodec ROI 与 wlroots-0.20 C 垫片
+├── host-rs/                           # 跨平台云 App 服务端守护进程（Rust + C/C++，支持 Linux & Windows 11）
+│   ├── build.rs                       # 按平台编译 Linux libva/wlroots C 垫片与 Windows DXGI/AMF/WASAPI C++17 垫片
 │   ├── csrc/
-│   │   ├── kagami_va_enc.c            # 直连 libva VPP BT.709 + 32 区域 ROI + DRM_PRIME_2 导入
-│   │   └── kagami_compositor.c        # 内嵌 wlroots-0.20 零拷贝 DMA-BUF + Rootless 多窗口图集
+│   │   ├── kagami_va_enc.c            # [Linux] 直连 libva VPP BT.709 + 32 区域 ROI + DRM_PRIME_2 导入
+│   │   ├── kagami_compositor.c        # [Linux] 内嵌 wlroots-0.20 零拷贝 DMA-BUF + Rootless 多窗口图集
+│   │   └── kagami_win_host.cpp        # [Windows] DXGI 桌面采集、AMF/NVENC/QSV/MF 硬编、WASAPI Opus、SendInput
+│   ├── scripts/install-win-host.ps1   # 一键安装 Windows 独立版 kagami-host.exe + FFmpeg DLL + UDP/48910 防火墙
 │   └── src/
 │       ├── algo/
 │       │   ├── st444.rs               # 64×64 语义分类、滚动检测、32-ROI 与 QOI-CbCr ST-444
@@ -91,6 +93,7 @@ kagami/
 │       │   ├── tile_hybrid.rs         # 64×64 脏瓦片混合无损补帧编码器
 │       │   ├── gcc.rs                 # 基于延迟梯度的自适应码率控制器（mini-GCC）
 │       │   └── fec.rs                 # 系统化 GF(2^8) 柯西 Reed-Solomon FEC 与微基准
+│       ├── win/                       # [Windows] 安全 Rust 宿主后端（DXGI 管线、应用目录、SendInput、WASAPI）
 │       ├── va_enc.rs                  # 直连 VA-API ROI 与 DMA-BUF 编码器安全封装
 │       ├── compositor.rs              # 内嵌 wlroots-0.20 零拷贝合成器与微基准
 │       ├── qa_suite.rs                # 零人工 8 场景全栈 QUIC v1 自动化 E2E 验证套件
@@ -123,9 +126,9 @@ kagami/
 
 ## 快速上手
 
-### 1. 编译、验证与运行 Linux 云 App 服务端（`host-rs`）
+### 1. 编译、验证与运行云 App 服务端（`host-rs` · 支持 Linux & Windows 11）
 
-依赖：Rust 工具链、`labwc`、`wlr-randr`、`xkbcli`、`pipewire-pulse`（`pactl`）、`libva` / `libavcodec` / `wlroots-0.20` 及 GStreamer VA 插件。
+**Linux** 依赖：Rust 工具链、`labwc`、`wlr-randr`、`xkbcli`、`pipewire-pulse`（`pactl`）、`libva` / `libavcodec` / `wlroots-0.20` 及 GStreamer VA 插件。
 
 ```bash
 cd host-rs
@@ -137,6 +140,16 @@ cargo build --release
 ./target/release/kagami-host --bench-fec
 ./target/release/kagami-host --qa-suite     # 零人工 8 场景全栈 QUIC E2E 回归验证（约 7.3s）
 ./target/release/kagami-host --bind 0.0.0.0:48910 --codec hevc
+```
+
+**Windows 11**（`kagami-host.exe` — 纯 Rust + C++17，支持 DXGI 桌面采集、AMD AMF / NVIDIA NVENC / Intel QSV / MediaFoundation 硬件编码、ST-444 4:4:4、WASAPI 回环 Opus 音频、`SendInput` 内核键鼠注入与原生双向剪贴板）：
+
+```powershell
+# 可在 Windows 本机编译（MSVC/MinGW）或从 Linux 交叉编译（--target x86_64-pc-windows-gnu）
+cd host-rs
+cargo build --release
+.\scripts\install-win-host.ps1
+& "$env:LOCALAPPDATA\KagamiHost\kagami-host.exe" --bind 0.0.0.0:48910 --codec hevc
 ```
 
 ### 2. 编译、测试与安装 macOS 原生客户端（`client-apple`）

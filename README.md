@@ -8,7 +8,7 @@
   <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-> A **headless, window-level, ultra-low-latency Cloud App projection engine（原生云 App 引擎）** that projects Linux desktop apps, visual novels, strategy games, and 3D FPS titles directly onto your **Mac (SwiftPM/Metal)** and **Windows 11 (WinUI 3 Fluent 2 / Direct3D 11 Zero-Copy HLSL)** as native windows — combining **Embedded `wlroots-0.20` Zero-Copy DMA-BUF**, **ST-444 Selective 4:4:4 Chroma Fusion + 32-Region VA-API Hardware ROI**, **AV1 Screen Content Coding & HEVC**, **0 ms Local Hardware Cursor**, **Cross-Host `CVDisplayLink` VSync PLL**, and **Gilbert-Elliott Burst-Loss Adaptive Reed-Solomon `GF(2^8)` FEC** over **IETF QUIC v1**.
+> A **headless, window-level, ultra-low-latency Cloud App projection engine（原生云 App 引擎）** that projects **Linux (Wayland/VA-API)** and **Windows 11 (DXGI/AMF/NVENC/QSV/WASAPI)** desktop apps, visual novels, strategy games, and 3D FPS titles directly onto your **Mac (SwiftPM/Metal)** and **Windows 11 (WinUI 3 Fluent 2 / Direct3D 11 Zero-Copy HLSL)** as native windows — combining **Embedded `wlroots-0.20` Zero-Copy DMA-BUF**, **ST-444 Selective 4:4:4 Chroma Fusion + 32-Region VA-API Hardware ROI**, **AV1 Screen Content Coding & HEVC**, **0 ms Local Hardware Cursor**, **Cross-Host `CVDisplayLink` VSync PLL**, and **Gilbert-Elliott Burst-Loss Adaptive Reed-Solomon `GF(2^8)` FEC** over **IETF QUIC v1**.
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![Technical Report (EN PDF)](https://img.shields.io/badge/Report_EN-PDF-C84B31.svg)](docs/Kagami_Technical_Report_EN.pdf) [![技术报告 (中文 PDF)](https://img.shields.io/badge/中文报告-PDF-1F6F54.svg)](docs/Kagami_Technical_Report_ZH.pdf) [![Markdown Docs](https://img.shields.io/badge/Docs-EN_%7C_中文-374151.svg)](docs/TECHNICAL_REPORT.md)
 
@@ -75,11 +75,13 @@ kagami/
 │   └── results.json               # Archived AMD Radeon 780M VCN 4.0 benchmark measurements
 ├── protocol/
 │   └── SPEC.md                    # Language-agnostic kagami/1 QUIC wire specification
-├── host-rs/                       # Rust headless Cloud App daemon (Linux)
-│   ├── build.rs                   # Compiles native libva/libavcodec ROI & wlroots-0.20 shims
+├── host-rs/                       # Cross-platform Rust + C/C++ Cloud App daemon (Linux & Windows 11)
+│   ├── build.rs                   # Compiles Linux libva/wlroots C shims & Windows DXGI/AMF/WASAPI C++17 shim
 │   ├── csrc/
-│   │   ├── kagami_va_enc.c        # Direct libva VPP BT.709 + 32-region VA-API ROI + DRM_PRIME_2
-│   │   └── kagami_compositor.c    # Embedded wlroots-0.20 zero-copy DMA-BUF + Rootless atlas
+│   │   ├── kagami_va_enc.c        # [Linux] Direct libva VPP BT.709 + 32-region VA-API ROI + DRM_PRIME_2
+│   │   ├── kagami_compositor.c    # [Linux] Embedded wlroots-0.20 zero-copy DMA-BUF + Rootless atlas
+│   │   └── kagami_win_host.cpp    # [Windows] DXGI Desktop Duplication, AMF/NVENC/QSV/MF, WASAPI Opus, SendInput
+│   ├── scripts/install-win-host.ps1   # Installs standalone Windows kagami-host.exe + FFmpeg DLLs + UDP/48910 firewall
 │   └── src/
 │       ├── algo/
 │       │   ├── st444.rs           # 64×64 semantic classifier, 32-ROI & QOI-CbCr ST-444 coder
@@ -87,6 +89,7 @@ kagami/
 │       │   ├── tile_hybrid.rs     # 64×64 dirty-tile hybrid lossless patch coder
 │       │   ├── gcc.rs             # Delay-gradient adaptive bitrate controller (mini-GCC)
 │       │   └── fec.rs             # Systematic GF(2^8) Cauchy Reed-Solomon FEC + benchmark
+│       ├── win/                   # [Windows] Safe Rust host backend (DXGI pipeline, app catalog, SendInput, WASAPI)
 │       ├── va_enc.rs              # Safe Rust wrapper for direct VA-API ROI & DMA-BUF encoder
 │       ├── compositor.rs          # Embedded wlroots-0.20 zero-copy compositor & benchmark
 │       ├── main.rs                # QUIC daemon, IDR cache, VSync PLL, native exit watcher
@@ -119,9 +122,9 @@ kagami/
 
 ## Quick Start
 
-### 1. Build, Test & Run Cloud App Host Daemon (`host-rs` on Linux)
+### 1. Build, Test & Run Cloud App Host Daemon (`host-rs` on Linux or Windows 11)
 
-Requirements: Rust toolchain, `labwc`, `wlr-randr`, `xkbcli`, `pipewire-pulse` (`pactl`), GStreamer (`gst-plugins-base`, `gst-plugins-good`, `gst-plugins-bad`, `gst-plugin-va`).
+**Linux** requirements: Rust toolchain, `labwc`, `wlr-randr`, `xkbcli`, `pipewire-pulse` (`pactl`), GStreamer (`gst-plugins-base`, `gst-plugins-good`, `gst-plugins-bad`, `gst-plugin-va`).
 
 ```bash
 cd host-rs
@@ -133,6 +136,16 @@ cargo build --release
 ./target/release/kagami-host --bench-fec
 ./target/release/kagami-host --qa-suite     # Verify all 8 live QUIC E2E invariants (~7.3s)
 ./target/release/kagami-host --bind 0.0.0.0:48910 --codec hevc
+```
+
+**Windows 11** (`kagami-host.exe` — Rust + C++17 DXGI Desktop Duplication, AMD AMF / NVIDIA NVENC / Intel QSV / MediaFoundation hardware encode, ST-444 4:4:4, WASAPI Loopback Opus, `SendInput` & Clipboard):
+
+```powershell
+# Build natively on Windows (MSVC/MinGW) or cross-compile from Linux (`--target x86_64-pc-windows-gnu`)
+cd host-rs
+cargo build --release
+.\scripts\install-win-host.ps1
+& "$env:LOCALAPPDATA\KagamiHost\kagami-host.exe" --bind 0.0.0.0:48910 --codec hevc
 ```
 
 ### 2. Build, Test & Install Native macOS Cloud App Client (`client-apple` on macOS)

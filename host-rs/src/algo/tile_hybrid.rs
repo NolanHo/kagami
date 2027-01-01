@@ -1,6 +1,8 @@
 // Copyright 2026 NolanHo
 // SPDX-License-Identifier: Apache-2.0
 
+#![cfg_attr(target_os = "windows", allow(dead_code))]
+
 //! 64×64 dirty-tile hybrid coder for pixel-perfect static UI/text over 60fps video.
 //!
 //! Traditional full-frame stillness refinement never triggers when part of the

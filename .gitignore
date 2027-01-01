@@ -1,5 +1,6 @@
 # Target & build artifacts
 /host-rs/target/
+/host-rs/Cargo.lock
 /client-apple/.build/
 /client-apple/.swiftpm/
 /client-win/**/bin/

@@ -8,13 +8,18 @@
 //! [`VaRoiEncoder::encode_dmabuf`], while intercepting `wp_cursor_shape_v1` (0 ms hardware
 //! cursor sync) and `xdg_toplevel` lifecycle events (`WindowOpened` / `WindowUpdated` / `WindowClosed`).
 
+#[cfg(has_embedded_compositor)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(has_embedded_compositor)]
 use std::sync::{Arc, Mutex};
+#[cfg(has_embedded_compositor)]
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
+#[cfg(has_embedded_compositor)]
 use tracing::{debug, info, warn};
 
+#[cfg(has_embedded_compositor)]
 use crate::va_enc::{VaDmabufDesc, VaRoiEncoder};
 
 /// Rootless window lifecycle event emitted by the embedded compositor.
@@ -124,9 +129,9 @@ pub const fn is_embedded_compositor_supported() -> bool {
 pub fn run_dmabuf_benchmark() -> Result<()> {
     #[cfg(not(all(has_embedded_compositor, has_va_roi_enc)))]
     {
-        return Err(anyhow!(
+        Err(anyhow!(
             "built without embedded wlroots-0.20 + libva DMA-BUF support"
-        ));
+        ))
     }
 
     #[cfg(all(has_embedded_compositor, has_va_roi_enc))]

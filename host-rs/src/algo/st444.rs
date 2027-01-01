@@ -1022,6 +1022,7 @@ mod tests {
                 for x in 0..w {
                     let gx = x % 11;
                     let off = ((y * w + x) * 4) as usize;
+                    #[allow(clippy::manual_is_multiple_of)]
                     let glyph = (3..=14).contains(&gy)
                         && (1..=8).contains(&gx)
                         && (gx == 1 || gy == 3 || gy == 9)
