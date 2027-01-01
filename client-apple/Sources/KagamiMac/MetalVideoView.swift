@@ -22,7 +22,7 @@ private let metalShaderSource = """
       float2 scale;
       float2 texSize;
       float pixelExact;
-      float pad;
+      float st444Active;
   };
 
   vertex VertexOut kagamiVertex(uint vid [[vertex_id]], constant Uniforms &u [[buffer(0)]]) {
@@ -47,24 +47,41 @@ private let metalShaderSource = """
   fragment float4 kagamiFragment(
       VertexOut in [[stage_in]],
       texture2d<float> tex [[texture(0)]],
+      texture2d<float> st444Chroma [[texture(1)]],
+      texture2d<float> st444Mask [[texture(2)]],
       constant Uniforms &u [[buffer(0)]]
   ) {
+      constexpr sampler sn(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
+      float3 baseRgb;
       if (u.pixelExact > 0.5) {
           // True 1:1 physical Retina alignment: zero bilinear softening!
-          constexpr sampler sn(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
-          return float4(tex.sample(sn, in.texCoord).rgb, 1.0);
+          baseRgb = tex.sample(sn, in.texCoord).rgb;
+      } else {
+          // Subtle contrast-adaptive sharpening (CAS-style) over bilinear for crisp scaled text.
+          constexpr sampler sl(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+          float2 px = 1.0 / max(u.texSize, float2(1.0, 1.0));
+          float3 c = tex.sample(sl, in.texCoord).rgb;
+          float3 n = tex.sample(sl, in.texCoord + float2(0.0, -px.y)).rgb;
+          float3 s = tex.sample(sl, in.texCoord + float2(0.0,  px.y)).rgb;
+          float3 w = tex.sample(sl, in.texCoord + float2(-px.x, 0.0)).rgb;
+          float3 e = tex.sample(sl, in.texCoord + float2( px.x, 0.0)).rgb;
+          float3 blur = 0.25 * (n + s + w + e);
+          baseRgb = clamp(c + (c - blur) * 0.28, 0.0, 1.0);
       }
-      // Subtle contrast-adaptive sharpening (CAS-style) over bilinear for crisp scaled text.
-      constexpr sampler sl(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-      float2 px = 1.0 / max(u.texSize, float2(1.0, 1.0));
-      float3 c = tex.sample(sl, in.texCoord).rgb;
-      float3 n = tex.sample(sl, in.texCoord + float2(0.0, -px.y)).rgb;
-      float3 s = tex.sample(sl, in.texCoord + float2(0.0,  px.y)).rgb;
-      float3 w = tex.sample(sl, in.texCoord + float2(-px.x, 0.0)).rgb;
-      float3 e = tex.sample(sl, in.texCoord + float2( px.x, 0.0)).rgb;
-      float3 blur = 0.25 * (n + s + w + e);
-      float3 sharpened = clamp(c + (c - blur) * 0.28, 0.0, 1.0);
-      return float4(sharpened, 1.0);
+
+      if (u.st444Active > 0.5) {
+          float mask = st444Mask.sample(sn, in.texCoord).r;
+          if (mask > 0.5) {
+              // Single-Pass BT.709 4:4:4 Fusion: full-res ROI Luma Y + full-res ST-444 (Cb, Cr)
+              float y = dot(baseRgb, float3(0.2126, 0.7152, 0.0722));
+              float2 cbcr = (st444Chroma.sample(sn, in.texCoord).rg * 255.0 - 128.0) / 255.0;
+              float r = clamp(y + 1.5748 * cbcr.y, 0.0, 1.0);
+              float g = clamp(y - 0.187324 * cbcr.x - 0.468124 * cbcr.y, 0.0, 1.0);
+              float b = clamp(y + 1.8556 * cbcr.x, 0.0, 1.0);
+              return float4(r, g, b, 1.0);
+          }
+      }
+      return float4(baseRgb, 1.0);
   }
   """
 
@@ -72,7 +89,7 @@ private struct Uniforms {
   var scale: SIMD2<Float>
   var texSize: SIMD2<Float>
   var pixelExact: Float
-  var pad: Float
+  var st444Active: Float
 }
 
 private let machTimebaseInfo: mach_timebase_info_data_t = {
@@ -94,6 +111,12 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
   private var commandQueue: MTLCommandQueue?
   private var pipelineState: MTLRenderPipelineState?
   private var textureCache: CVMetalTextureCache?
+  private var st444ChromaTex: MTLTexture?
+  private var st444MaskTex: MTLTexture?
+  private var dummyRgTex: MTLTexture?
+  private var dummyR8Tex: MTLTexture?
+  private var st444TexDims: (Int, Int) = (0, 0)
+  private var hasSt444Overlay: Bool = false
 
   private let frameLock = NSLock()
   private var latestPixelBuffer: CVPixelBuffer?
@@ -180,6 +203,7 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
       self.commandQueue = dev.makeCommandQueue()
       CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &textureCache)
       setupPipeline(device: dev)
+      setupDummySt444Textures(device: dev)
     }
     // Double-buffering + displaySyncEnabled cuts 1 full frame of lag while staying tear-free
     if let metalLayer = self.layer as? CAMetalLayer {
@@ -282,9 +306,110 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     return latestPixelBuffer != nil
   }
 
+  private func setupDummySt444Textures(device: MTLDevice) {
+    let rgDesc = MTLTextureDescriptor.texture2DDescriptor(
+      pixelFormat: .rg8Unorm, width: 1, height: 1, mipmapped: false
+    )
+    rgDesc.usage = .shaderRead
+    if let rg = device.makeTexture(descriptor: rgDesc) {
+      let neutral: [UInt8] = [128, 128]
+      rg.replace(
+        region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: neutral, bytesPerRow: 2
+      )
+      self.dummyRgTex = rg
+    }
+    let r8Desc = MTLTextureDescriptor.texture2DDescriptor(
+      pixelFormat: .r8Unorm, width: 1, height: 1, mipmapped: false
+    )
+    r8Desc.usage = .shaderRead
+    if let r8 = device.makeTexture(descriptor: r8Desc) {
+      let zero: [UInt8] = [0]
+      r8.replace(
+        region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: zero, bytesPerRow: 1
+      )
+      self.dummyR8Tex = r8
+    }
+  }
+
+  /// Uploads only the changed ST-444 `64×64` `(Cb, Cr)` chroma tiles into Metal GPU textures
+  /// for single-pass BT.709 4:4:4 fusion with zero CPU framebuffer copying.
+  public func applySt444Overlay(_ frame: St444OverlayFrame) {
+    guard let dev = self.device, frame.fullWidth > 0, frame.fullHeight > 0 else { return }
+    let cols = (frame.fullWidth + 63) / 64
+    let rows = (frame.fullHeight + 63) / 64
+
+    frameLock.lock()
+    defer { frameLock.unlock() }
+
+    if st444ChromaTex == nil || st444TexDims != (frame.fullWidth, frame.fullHeight) {
+      let cDesc = MTLTextureDescriptor.texture2DDescriptor(
+        pixelFormat: .rg8Unorm, width: frame.fullWidth, height: frame.fullHeight, mipmapped: false
+      )
+      cDesc.usage = .shaderRead
+      st444ChromaTex = dev.makeTexture(descriptor: cDesc)
+
+      let mDesc = MTLTextureDescriptor.texture2DDescriptor(
+        pixelFormat: .r8Unorm, width: max(cols, 1), height: max(rows, 1), mipmapped: false
+      )
+      mDesc.usage = .shaderRead
+      st444MaskTex = dev.makeTexture(descriptor: mDesc)
+      st444TexDims = (frame.fullWidth, frame.fullHeight)
+      if let mTex = st444MaskTex {
+        let zeros = [UInt8](repeating: 0, count: max(cols, 1) * max(rows, 1))
+        mTex.replace(
+          region: MTLRegionMake2D(0, 0, max(cols, 1), max(rows, 1)),
+          mipmapLevel: 0,
+          withBytes: zeros,
+          bytesPerRow: max(cols, 1)
+        )
+      }
+    } else if frame.resetMask, let mTex = st444MaskTex {
+      let zeros = [UInt8](repeating: 0, count: max(cols, 1) * max(rows, 1))
+      mTex.replace(
+        region: MTLRegionMake2D(0, 0, max(cols, 1), max(rows, 1)),
+        mipmapLevel: 0,
+        withBytes: zeros,
+        bytesPerRow: max(cols, 1)
+      )
+    }
+
+    guard let chromaTex = st444ChromaTex, let maskTex = st444MaskTex else { return }
+    let onByte: [UInt8] = [255]
+    for tile in frame.tiles {
+      guard tile.x + tile.width <= frame.fullWidth,
+        tile.y + tile.height <= frame.fullHeight
+      else {
+        continue
+      }
+      tile.cbCrBytes.withUnsafeBytes { ptr in
+        if let base = ptr.baseAddress {
+          chromaTex.replace(
+            region: MTLRegionMake2D(tile.x, tile.y, tile.width, tile.height),
+            mipmapLevel: 0,
+            withBytes: base,
+            bytesPerRow: tile.width * 2
+          )
+        }
+      }
+      let tx = tile.x / 64
+      let ty = tile.y / 64
+      if tx < cols && ty < rows {
+        maskTex.replace(
+          region: MTLRegionMake2D(tx, ty, 1, 1),
+          mipmapLevel: 0,
+          withBytes: onByte,
+          bytesPerRow: 1
+        )
+      }
+    }
+    hasSt444Overlay = true
+    frameDirty = true
+  }
+
   public func clearPixelBuffer() {
     frameLock.lock()
     latestPixelBuffer = nil
+    hasSt444Overlay = false
     frameLock.unlock()
 
     DispatchQueue.main.async { [weak self] in
@@ -618,6 +743,11 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     let pb = latestPixelBuffer
     let vw = videoWidth
     let vh = videoHeight
+    let useSt444 =
+      hasSt444Overlay && st444TexDims == (Int(vw), Int(vh))
+      && st444ChromaTex != nil && st444MaskTex != nil
+    let chromaTex = useSt444 ? st444ChromaTex : dummyRgTex
+    let maskTex = useSt444 ? st444MaskTex : dummyR8Tex
     frameLock.unlock()
 
     guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else { return }
@@ -658,13 +788,15 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
           scale: scale,
           texSize: SIMD2<Float>(Float(max(vw, 1)), Float(max(vh, 1))),
           pixelExact: isExact ? 1.0 : 0.0,
-          pad: 0.0
+          st444Active: useSt444 ? 1.0 : 0.0
         )
 
         encoder.setRenderPipelineState(pipelineState)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
         encoder.setFragmentTexture(metalTex, index: 0)
+        encoder.setFragmentTexture(chromaTex, index: 1)
+        encoder.setFragmentTexture(maskTex, index: 2)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
       }
     }
@@ -1048,6 +1180,9 @@ public struct MetalVideoRepresentable: NSViewRepresentable {
     }
     session.onDecodedPixelBuffer = { [weak view] pb in
       view?.updatePixelBuffer(pb)
+    }
+    session.onSt444Overlay = { [weak view] overlay in
+      view?.applySt444Overlay(overlay)
     }
     session.onForceRedrawRequested = { [weak view] in
       view?.forceRedraw()

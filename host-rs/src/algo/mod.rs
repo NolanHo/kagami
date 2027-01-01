@@ -15,4 +15,5 @@
 
 pub mod fec;
 pub mod gcc;
+pub mod st444;
 pub mod tile_hybrid;

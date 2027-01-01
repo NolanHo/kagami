@@ -127,6 +127,7 @@ public final class KagamiSession: ObservableObject {
   }
 
   public var onDecodedPixelBuffer: ((CVPixelBuffer) -> Void)?
+  public var onSt444Overlay: ((St444OverlayFrame) -> Void)?
   public var onForceRedrawRequested: (() -> Void)?
   public var onCursorShape: ((CursorShapeMessage) -> Void)?
 
@@ -508,7 +509,22 @@ public final class KagamiSession: ObservableObject {
         let gen = self.sessionGeneration
         let recvNow = CFAbsoluteTimeGetCurrent()
         let isKeyframe = header.flags.contains(.keyframe)
+        let isSt444 = (header.frameKind == .st444Chroma)
         let isLossless = (header.frameKind == .losslessPNG)
+
+        // Handle ST-444 Selective 4:4:4 Chroma-Boost sideband packets directly without touching VideoToolbox
+        if isSt444 {
+          if let overlay = St444Decoder.decodePacket(
+            payload: payload,
+            fullWidth: Int(header.width),
+            fullHeight: Int(header.height)
+          ) {
+            guard gen == self.sessionGeneration else { return }
+            self.tracker.recordSt444Tiles(overlay.tiles.count)
+            self.onSt444Overlay?(overlay)
+          }
+          return
+        }
 
         // Compute inter-arrival one-way delay gradient for host mini-GCC rate control
         if !isLossless {

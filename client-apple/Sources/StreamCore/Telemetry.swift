@@ -15,6 +15,8 @@ public struct TelemetrySnapshot: Sendable {
   public var audioEnabled: Bool = false
   public var losslessCount: UInt64 = 0
   public var hybridPatchCount: UInt64 = 0
+  public var st444TileCount: UInt64 = 0
+  public var st444Active: Bool = false
   public var videoFramesCount: UInt64 = 0
   public var isLosslessActive: Bool = false
   public var gccTargetKbps: UInt32 = 0
@@ -39,6 +41,8 @@ public final class TelemetryTracker {
     snapshot.encoderName = started.encoderName
     snapshot.audioEnabled = started.audioEnabled
     snapshot.losslessCount = 0
+    snapshot.st444TileCount = 0
+    snapshot.st444Active = false
     snapshot.videoFramesCount = 0
     framesInWindow = 0
     bytesInWindow = 0
@@ -57,6 +61,11 @@ public final class TelemetryTracker {
     snapshot.gccTargetKbps = upd.targetBitrateKbps
     snapshot.gccState = upd.congestionState
     snapshot.fecOverheadPct = upd.fecOverheadPct
+  }
+
+  public func recordSt444Tiles(_ count: Int) {
+    snapshot.st444TileCount += UInt64(count)
+    snapshot.st444Active = count > 0 || snapshot.st444TileCount > 0
   }
 
   public func recordVSync(waitMs: Double, displayHz: Double) {

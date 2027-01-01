@@ -19,6 +19,7 @@ pub const FRAME_KIND_H264_ANNEXB: u8 = 0;
 pub const FRAME_KIND_HEVC_ANNEXB: u8 = 1;
 pub const FRAME_KIND_LOSSLESS_PNG: u8 = 2;
 pub const FRAME_KIND_AV1_OBU: u8 = 3;
+pub const FRAME_KIND_ST444_CHROMA: u8 = 4;
 
 pub const FLAG_KEYFRAME: u8 = 0x01;
 pub const FLAG_FULL_FRAME: u8 = 0x02;
@@ -121,6 +122,12 @@ pub enum ControlMessage {
     },
     SetLosslessRefinement {
         enabled: bool,
+    },
+    /// Toggle ST-444 Selective 4:4:4 Chroma-Boost and 32-region VA-API hardware ROI.
+    SetSt444Mode {
+        enabled: bool,
+        #[serde(default = "default_true")]
+        roi_enabled: bool,
     },
     SetCursorOverlay {
         visible: bool,

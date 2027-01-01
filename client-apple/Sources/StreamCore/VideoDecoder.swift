@@ -73,6 +73,8 @@ public final class KagamiVideoDecoder {
       pixelBuffer = decodeAV1(
         obuPayload: payload, width: header.width, height: header.height, ptsUs: header.captureTsUs
       )
+    case .st444Chroma:
+      return nil
     }
     guard let pb = pixelBuffer else { return nil }
     lastBaseBuffer = pb

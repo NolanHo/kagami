@@ -164,4 +164,34 @@ struct StreamCoreTests {
     #expect(cur.named == "text")
     #expect(cur.hotspotX == 8)
   }
+
+  @Test("ST-444 Selective 4:4:4 QOI-CbCr decoder roundtrips RUN, INDEX, DIFF, and LITERAL opcodes")
+  func st444DecoderRoundtripsAllOpcodes() throws {
+    // Construct a 4x2 tile (8 pixels):
+    // px0: LITERAL (200, 90), px1..2: RUN(2), px3: SMALL_DIFF (+1, -2) -> (201, 88),
+    // px4: INDEX(hash(200,90)), px5..7: RUN(3)
+    let h0 = UInt8((200 * 3 + 90 * 5) & 63)
+    let diffOp: UInt8 = 0x80 | (UInt8(1 + 4) << 3) | UInt8(-2 + 4)
+    let tileBytes: [UInt8] = [
+      0xFE, 200, 90,  // px0: (200, 90)
+      0x01,  // px1..2: RUN 2 of (200, 90)
+      diffOp,  // px3: (201, 88)
+      0x40 | h0,  // px4: INDEX -> (200, 90)
+      0x02,  // px5..7: RUN 3 of (200, 90)
+    ]
+
+    var pkt = Data()
+    pkt.append(contentsOf: [0x00, 0x01, 0x01, 0x00])  // tileCount=1, resetMask=true
+    pkt.append(contentsOf: [0x00, 0x40, 0x00, 0x80])  // x=64, y=128
+    pkt.append(contentsOf: [0x00, 0x04, 0x00, 0x02])  // w=4, h=2
+    pkt.append(contentsOf: [0x00, 0x00, 0x00, UInt8(tileBytes.count)])
+    pkt.append(contentsOf: tileBytes)
+
+    let overlay = try #require(St444Decoder.decodePacket(payload: pkt, fullWidth: 256, fullHeight: 256))
+    #expect(overlay.resetMask)
+    #expect(overlay.tiles.count == 1)
+    let t = overlay.tiles[0]
+    #expect(t.x == 64 && t.y == 128 && t.width == 4 && t.height == 2)
+    #expect(t.cbCrBytes == [200, 90, 200, 90, 200, 90, 201, 88, 200, 90, 200, 90, 200, 90, 200, 90])
+  }
 }

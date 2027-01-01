@@ -18,6 +18,7 @@ mod pipeline;
 mod portal;
 mod protocol;
 mod test_source;
+mod va_enc;
 
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
@@ -34,6 +35,7 @@ use tracing::{debug, info, warn};
 
 use crate::algo::fec::{encode_frame_fec, run_fec_benchmark, DEFAULT_MAX_SHARD_BYTES};
 use crate::algo::gcc::{MiniGccController, NetworkFeedbackSample};
+use crate::algo::st444::run_st444_benchmark;
 use crate::apps::{discover_apps, AppLaunchKind, AppSpec};
 use crate::audio::AudioSession;
 use crate::clipboard::{read_host_clipboard, write_host_clipboard, MAX_CLIPBOARD_BYTES};
@@ -45,7 +47,8 @@ use crate::portal::{PortalInput, PortalSession};
 use crate::protocol::{
     encode_audio_stream_header, read_control_msg, read_input_event, write_control_msg,
     ActiveSessionInfo, AudioPacket, ControlMessage, InputEvent, VideoFramePacket, ALPN_PROTOCOL,
-    FLAG_KEYFRAME, FRAME_KIND_LOSSLESS_PNG, PROTOCOL_VERSION, STREAM_CONTROL, STREAM_INPUT,
+    FLAG_KEYFRAME, FRAME_KIND_LOSSLESS_PNG, FRAME_KIND_ST444_CHROMA, PROTOCOL_VERSION,
+    STREAM_CONTROL, STREAM_INPUT,
 };
 use crate::test_source::InteractiveTestState;
 
@@ -94,6 +97,10 @@ struct Args {
     /// Run built-in Reed-Solomon GF(2^8) FEC vs NACK Wi-Fi loss benchmark and exit
     #[arg(long, default_value_t = false)]
     bench_fec: bool,
+
+    /// Run built-in ST-444 Selective 4:4:4 + VA-API 32-Region Hardware ROI benchmark and exit
+    #[arg(long, default_value_t = false)]
+    bench_st444: bool,
 }
 
 #[derive(Clone)]
@@ -159,6 +166,7 @@ struct RunningSession {
     _audio: Option<AudioSession>,
     input: SessionInputSink,
     lossless_enabled: Arc<AtomicBool>,
+    roi_enabled: Arc<AtomicBool>,
     cursor_overlay: Arc<AtomicBool>,
     vsync_phase_adjust_us: Arc<AtomicI64>,
     use_datagram_fec: Arc<AtomicBool>,
@@ -280,6 +288,7 @@ impl DaemonState {
             self.default_lossless
         };
         let lossless_enabled = Arc::new(AtomicBool::new(initial_lossless));
+        let roi_enabled = Arc::new(AtomicBool::new(!is_fps));
         let cursor_overlay = Arc::new(AtomicBool::new(false));
         let vsync_phase_adjust_us = Arc::new(AtomicI64::new(0));
         let use_datagram_fec = Arc::new(AtomicBool::new(false));
@@ -494,6 +503,7 @@ impl DaemonState {
                 fps,
                 still_delay_ms: self.still_ms,
                 lossless_enabled: lossless_enabled.clone(),
+                roi_enabled: roi_enabled.clone(),
                 frame_counter,
             },
             frame_tx,
@@ -516,6 +526,7 @@ impl DaemonState {
             while let Some(pkt) = frame_rx.recv().await {
                 let arc_pkt = Arc::new(pkt);
                 let is_video_kf = arc_pkt.frame_kind != FRAME_KIND_LOSSLESS_PNG
+                    && arc_pkt.frame_kind != FRAME_KIND_ST444_CHROMA
                     && (arc_pkt.flags & FLAG_KEYFRAME) != 0;
                 if is_video_kf {
                     if let Ok(mut guard) = kf_cache.lock() {
@@ -556,6 +567,7 @@ impl DaemonState {
             _audio: audio_guard,
             input: input_sink,
             lossless_enabled,
+            roi_enabled,
             cursor_overlay,
             vsync_phase_adjust_us,
             use_datagram_fec,
@@ -633,6 +645,9 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     if args.bench_fec {
         return run_fec_benchmark();
+    }
+    if args.bench_st444 {
+        return run_st444_benchmark();
     }
     let config_dir = default_config_dir();
     let identity = cert::load_or_generate(&config_dir, &args.san_ip)?;
@@ -805,19 +820,20 @@ impl ClientStreams {
 
                 let header = pkt.encode_header();
                 let payload = pkt.payload.clone();
-                let is_lossless = pkt.frame_kind == FRAME_KIND_LOSSLESS_PNG;
+                let is_sideband = pkt.frame_kind == FRAME_KIND_LOSSLESS_PNG
+                    || pkt.frame_kind == FRAME_KIND_ST444_CHROMA;
                 let is_keyframe = (pkt.flags & FLAG_KEYFRAME) != 0;
 
                 if await_fresh_idr {
-                    if is_keyframe && !is_lossless {
+                    if is_keyframe && !is_sideband {
                         await_fresh_idr = false;
-                    } else if !is_lossless {
+                    } else if !is_sideband {
                         continue;
                     }
                 }
 
                 // Optional RFC 9221 QUIC Datagram + Reed-Solomon GF(2^8) FEC mode for lossy Wi-Fi
-                if !is_lossless && v_sess.use_datagram_fec.load(Ordering::Relaxed) {
+                if !is_sideband && v_sess.use_datagram_fec.load(Ordering::Relaxed) {
                     if let Some(mtu) = v_conn.max_datagram_size() {
                         if mtu > 128 {
                             let mut combined = Vec::with_capacity(header.len() + payload.len());
@@ -838,7 +854,7 @@ impl ClientStreams {
                 }
 
                 if video_stream.is_none() {
-                    if !is_keyframe || is_lossless {
+                    if !is_keyframe || is_sideband {
                         // Always open a fresh video uni-stream on a video IDR keyframe so the
                         // client initializes VideoToolbox before any partial tile PNG arrives.
                         v_sess.request_keyframe_and_refresh();
@@ -1127,9 +1143,24 @@ async fn handle_client(
                                 }
                             }
                             ControlMessage::SetLosslessRefinement { enabled } => {
-                                info!(enabled, "Client toggled Progressive Lossless Sharpening");
+                                info!(enabled, "Client toggled ST-444 & Lossless Sharpening");
                                 if let Some(s) = att.lock().await.session.as_ref() {
                                     s.lossless_enabled.store(enabled, Ordering::Relaxed);
+                                    s.roi_enabled.store(enabled, Ordering::Relaxed);
+                                    s.request_keyframe_and_refresh();
+                                }
+                            }
+                            ControlMessage::SetSt444Mode {
+                                enabled,
+                                roi_enabled,
+                            } => {
+                                info!(
+                                    enabled,
+                                    roi_enabled, "Client updated ST-444 & Hardware ROI mode"
+                                );
+                                if let Some(s) = att.lock().await.session.as_ref() {
+                                    s.lossless_enabled.store(enabled, Ordering::Relaxed);
+                                    s.roi_enabled.store(roi_enabled, Ordering::Relaxed);
                                     s.request_keyframe_and_refresh();
                                 }
                             }

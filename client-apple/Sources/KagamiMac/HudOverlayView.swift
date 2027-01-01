@@ -78,10 +78,10 @@ struct HudOverlayView: View {
 
       dockButton(
         icon: "sparkles",
-        label: "无损",
+        label: session.telemetry.st444Active ? "4:4:4" : "无损",
         active: session.losslessRefinementEnabled,
         accent: KagamiTheme.overlayLive,
-        help: "切换 64×64 静止无损文字锐化"
+        help: "切换 ST-444 选择性 4:4:4 色度增强与 VA-API 32 区硬件 ROI 文字锐化"
       ) {
         session.toggleLosslessRefinement()
       }
@@ -237,6 +237,13 @@ struct CompactTelemetryHudView: View {
             session.telemetry.displayHz
           )
         )
+      }
+
+      if session.telemetry.st444Active {
+        sep
+        Text("ST-444")
+          .font(.system(size: 10, weight: .semibold, design: .monospaced))
+          .foregroundStyle(KagamiTheme.overlayLive)
       }
 
       if session.fpsPointerLock {

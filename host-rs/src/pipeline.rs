@@ -18,12 +18,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::algo::st444::{encode_st444_packet, ContentClassifier};
 use crate::algo::tile_hybrid::{encode_tile_patch_png, TileHybridTracker, TileRect};
 use crate::protocol::{
     VideoFramePacket, FLAG_FULL_FRAME, FLAG_KEYFRAME, FLAG_STILL_REFINEMENT, FRAME_KIND_AV1_OBU,
     FRAME_KIND_H264_ANNEXB, FRAME_KIND_HEVC_ANNEXB, FRAME_KIND_LOSSLESS_PNG,
+    FRAME_KIND_ST444_CHROMA,
 };
 use crate::test_source::{InteractiveTestState, TestPatternGenerator};
+use crate::va_enc::VaRoiEncoder;
 
 /// Cap single lossless PNG refinement bursts on high-res streams so QUIC RTT stays flat.
 const MAX_LOSSLESS_PATCH_BYTES: usize = 512 * 1024;
@@ -89,6 +92,7 @@ pub struct PipelineConfig {
     pub fps: u32,
     pub still_delay_ms: u64,
     pub lossless_enabled: Arc<AtomicBool>,
+    pub roi_enabled: Arc<AtomicBool>,
     pub frame_counter: Arc<AtomicU64>,
 }
 
@@ -97,16 +101,48 @@ pub struct StreamDimensions {
     pub height: AtomicU32,
 }
 
+enum PipelineBackend {
+    GStreamer {
+        pipeline: gst::Pipeline,
+        video_sink_pad: gst::Pad,
+        encoder_element: Option<gst::Element>,
+    },
+    DirectVaRoi {
+        target_bitrate_kbps: Arc<AtomicU32>,
+        force_idr: Arc<AtomicBool>,
+    },
+}
+
 pub struct MediaPipeline {
-    pipeline: gst::Pipeline,
-    video_sink_pad: gst::Pad,
-    encoder_element: Option<gst::Element>,
+    backend: PipelineBackend,
     pub encoder_name: String,
     running: Arc<AtomicBool>,
 }
 
 impl MediaPipeline {
     pub fn start(cfg: PipelineConfig, frame_tx: mpsc::Sender<VideoFramePacket>) -> Result<Self> {
+        // Fast path: Direct libva + libavcodec 32-Region Hardware ROI + ST-444 Selective 4:4:4
+        // for ExternalBgra (Headless Wayland) & TestPattern when AMD/Intel VA-API is available.
+        if VaRoiEncoder::is_supported() && !matches!(cfg.source, CaptureConfig::PipeWire { .. }) {
+            let (init_w, init_h) = match &cfg.source {
+                CaptureConfig::TestPattern { width, height, .. }
+                | CaptureConfig::ExternalBgra { width, height, .. } => (*width, *height),
+                CaptureConfig::PipeWire { .. } => unreachable!(),
+            };
+            let codec_id = i32::from(cfg.codec.frame_kind());
+            if let Ok(enc) = VaRoiEncoder::new(
+                "/dev/dri/renderD128",
+                init_w,
+                init_h,
+                cfg.fps,
+                codec_id,
+                cfg.bitrate_kbps,
+            ) {
+                return Self::start_direct_va_roi(cfg, enc, frame_tx);
+            }
+            warn!("Direct VaRoiEncoder init failed; falling back to GStreamer VA-API pipeline");
+        }
+
         gst::init().context("initialize GStreamer")?;
 
         let (init_w, init_h) = match &cfg.source {
@@ -497,39 +533,267 @@ impl MediaPipeline {
         let encoder_element = pipeline.by_name("vid_enc");
 
         Ok(Self {
-            pipeline,
-            video_sink_pad,
-            encoder_element,
+            backend: PipelineBackend::GStreamer {
+                pipeline,
+                video_sink_pad,
+                encoder_element,
+            },
             encoder_name,
             running,
         })
     }
 
-    /// Dynamically adjusts the hardware encoder's target bitrate in PLAYING state
-    /// without restarting the pipeline or dropping frames (used by mini-GCC).
+    /// Direct VA-API hardware encoder thread combining GPU BT.709 VPP CSC,
+    /// 32-region `VAEncMiscParameterTypeROI`, and real-time ST-444 Selective 4:4:4 Chroma.
+    fn start_direct_va_roi(
+        cfg: PipelineConfig,
+        mut enc: VaRoiEncoder,
+        frame_tx: mpsc::Sender<VideoFramePacket>,
+    ) -> Result<Self> {
+        let running = Arc::new(AtomicBool::new(true));
+        let target_bitrate_kbps = Arc::new(AtomicU32::new(cfg.bitrate_kbps));
+        let force_idr = Arc::new(AtomicBool::new(true));
+
+        let encoder_name = format!("vaapi-roi-st444-{}", cfg.codec.as_str());
+        info!(
+            encoder = %encoder_name,
+            bitrate_kbps = cfg.bitrate_kbps,
+            fps = cfg.fps,
+            "Started direct VA-API 32-region Hardware ROI + ST-444 pipeline"
+        );
+
+        let run_flag = running.clone();
+        let bitrate_flag = target_bitrate_kbps.clone();
+        let idr_flag = force_idr.clone();
+        let lossless_flag = cfg.lossless_enabled.clone();
+        let roi_flag = cfg.roi_enabled.clone();
+        let frame_counter = cfg.frame_counter.clone();
+        let codec = cfg.codec;
+        let fps = cfg.fps.max(1);
+        let source = cfg.source;
+
+        std::thread::Builder::new()
+            .name("kagami-va-roi".into())
+            .spawn(move || {
+                let epoch = Instant::now();
+                let mut classifier = ContentClassifier::new();
+                let mut last_bitrate = bitrate_flag.load(Ordering::Relaxed);
+                let mut reset_st444_mask = true;
+
+                let mut encode_one = |raw: &[u8], w: u32, h: u32, is_rgbx: bool| {
+                    if w != enc.width() || h != enc.height() {
+                        let cur_br = bitrate_flag.load(Ordering::Relaxed);
+                        match VaRoiEncoder::new(
+                            "/dev/dri/renderD128",
+                            w,
+                            h,
+                            fps,
+                            enc.codec_id(),
+                            cur_br,
+                        ) {
+                            Ok(new_enc) => {
+                                enc = new_enc;
+                                classifier.invalidate_all();
+                                reset_st444_mask = true;
+                                idr_flag.store(true, Ordering::Release);
+                            }
+                            Err(e) => {
+                                warn!(error = %e, w, h, "VaRoiEncoder resize recreate failed");
+                                return;
+                            }
+                        }
+                    }
+
+                    let desired_br = bitrate_flag.load(Ordering::Relaxed);
+                    if desired_br != last_bitrate {
+                        enc.set_bitrate_kbps(desired_br);
+                        last_bitrate = desired_br;
+                    }
+
+                    let want_idr = idr_flag.swap(false, Ordering::AcqRel);
+                    if want_idr {
+                        classifier.invalidate_all();
+                        reset_st444_mask = true;
+                    }
+
+                    let st444_on = lossless_flag.load(Ordering::Relaxed);
+                    let roi_on = roi_flag.load(Ordering::Relaxed);
+
+                    let t0 = Instant::now();
+                    let analysis = if st444_on || roi_on {
+                        Some(classifier.analyze(raw, w, h, is_rgbx, &[]))
+                    } else {
+                        None
+                    };
+                    let rois = if roi_on {
+                        analysis
+                            .as_ref()
+                            .map(|a| a.roi_boxes.as_slice())
+                            .unwrap_or(&[])
+                    } else {
+                        &[]
+                    };
+
+                    match enc.encode_cpu(raw, w * 4, is_rgbx, rois, want_idr) {
+                        Ok(Some(encoded)) => {
+                            let enc_us = t0.elapsed().as_micros().min(250_000) as u32;
+                            let flags = (if encoded.is_keyframe {
+                                FLAG_KEYFRAME
+                            } else {
+                                0
+                            }) | FLAG_FULL_FRAME;
+                            let pkt = VideoFramePacket {
+                                frame_kind: codec.frame_kind(),
+                                flags,
+                                frame_id: frame_counter.fetch_add(1, Ordering::Relaxed),
+                                capture_ts_us: epoch.elapsed().as_micros() as u64,
+                                encode_us: enc_us,
+                                width: w as u16,
+                                height: h as u16,
+                                rect_x: 0,
+                                rect_y: 0,
+                                rect_w: w as u16,
+                                rect_h: h as u16,
+                                payload: encoded.data,
+                            };
+                            let _ = frame_tx.try_send(pkt);
+
+                            // Emit compact ST-444 Selective 4:4:4 Chroma-Boost packet ONLY for
+                            // active UI/text tiles so scrolling & animated text stays 4:4:4 sharp!
+                            if st444_on {
+                                if let Some(a) = &analysis {
+                                    if !a.text_tiles.is_empty() {
+                                        let t_st = Instant::now();
+                                        if let Some((st_payload, _cnt)) = encode_st444_packet(
+                                            raw,
+                                            w,
+                                            is_rgbx,
+                                            &a.text_tiles,
+                                            reset_st444_mask,
+                                        ) {
+                                            reset_st444_mask = false;
+                                            let st_pkt = VideoFramePacket {
+                                                frame_kind: FRAME_KIND_ST444_CHROMA,
+                                                flags: FLAG_STILL_REFINEMENT,
+                                                frame_id: frame_counter
+                                                    .fetch_add(1, Ordering::Relaxed),
+                                                capture_ts_us: epoch.elapsed().as_micros() as u64,
+                                                encode_us: t_st.elapsed().as_micros() as u32,
+                                                width: w as u16,
+                                                height: h as u16,
+                                                rect_x: 0,
+                                                rect_y: 0,
+                                                rect_w: w as u16,
+                                                rect_h: h as u16,
+                                                payload: st_payload,
+                                            };
+                                            let _ = frame_tx.try_send(st_pkt);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => warn!(error = %e, "VaRoiEncoder frame encode warning"),
+                    }
+                };
+
+                match source {
+                    CaptureConfig::TestPattern {
+                        width,
+                        height,
+                        interactive,
+                    } => {
+                        let mut gen = TestPatternGenerator::new(width, height, interactive);
+                        let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+                        let mut next_tick = Instant::now();
+                        while run_flag.load(Ordering::Relaxed) {
+                            let data = gen.next_frame();
+                            encode_one(&data, width, height, false);
+                            next_tick += interval;
+                            let now = Instant::now();
+                            if next_tick > now {
+                                std::thread::sleep(next_tick - now);
+                            } else {
+                                next_tick = now;
+                            }
+                        }
+                    }
+                    CaptureConfig::ExternalBgra { rx, .. } => {
+                        while run_flag.load(Ordering::Relaxed) {
+                            match rx.recv_timeout(Duration::from_millis(200)) {
+                                Ok((raw, w, h, fmt)) => {
+                                    let is_rgbx = fmt.eq_ignore_ascii_case("RGBx")
+                                        || fmt.eq_ignore_ascii_case("RGBA");
+                                    encode_one(&raw, w, h, is_rgbx);
+                                }
+                                Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    }
+                    CaptureConfig::PipeWire { .. } => {}
+                }
+            })?;
+
+        Ok(Self {
+            backend: PipelineBackend::DirectVaRoi {
+                target_bitrate_kbps,
+                force_idr,
+            },
+            encoder_name,
+            running,
+        })
+    }
+
+    /// Dynamically adjusts the hardware encoder's target bitrate without restarting.
     pub fn set_bitrate_kbps(&self, bitrate_kbps: u32) -> bool {
-        let Some(enc) = &self.encoder_element else {
-            return false;
-        };
         let clamped = bitrate_kbps.clamp(1_000, 100_000);
-        enc.set_property("bitrate", clamped);
-        debug!(bitrate_kbps = clamped, encoder = %self.encoder_name, "Live-updated encoder bitrate (mini-GCC)");
-        true
+        match &self.backend {
+            PipelineBackend::GStreamer {
+                encoder_element, ..
+            } => {
+                let Some(enc) = encoder_element else {
+                    return false;
+                };
+                enc.set_property("bitrate", clamped);
+                debug!(bitrate_kbps = clamped, encoder = %self.encoder_name, "Live-updated GStreamer bitrate");
+                true
+            }
+            PipelineBackend::DirectVaRoi {
+                target_bitrate_kbps,
+                ..
+            } => {
+                target_bitrate_kbps.store(clamped, Ordering::Relaxed);
+                debug!(bitrate_kbps = clamped, encoder = %self.encoder_name, "Live-updated VaRoiEncoder bitrate");
+                true
+            }
+        }
     }
 
     pub fn request_keyframe(&self) {
-        let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
-            .all_headers(true)
-            .build();
-        let ok = self.video_sink_pad.push_event(ev);
-        debug!(ok, "Pushed ForceKeyUnit (PLI) upstream");
+        match &self.backend {
+            PipelineBackend::GStreamer { video_sink_pad, .. } => {
+                let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
+                    .all_headers(true)
+                    .build();
+                let ok = video_sink_pad.push_event(ev);
+                debug!(ok, "Pushed ForceKeyUnit (PLI) upstream");
+            }
+            PipelineBackend::DirectVaRoi { force_idr, .. } => {
+                force_idr.store(true, Ordering::Release);
+                debug!("Armed direct VaRoiEncoder IDR keyframe");
+            }
+        }
     }
 }
 
 impl Drop for MediaPipeline {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
-        let _ = self.pipeline.set_state(gst::State::Null);
+        if let PipelineBackend::GStreamer { pipeline, .. } = &self.backend {
+            let _ = pipeline.set_state(gst::State::Null);
+        }
     }
 }
 

@@ -21,6 +21,7 @@ public enum FrameKind: UInt8, Sendable {
   case hevcAnnexB = 1
   case losslessPNG = 2
   case av1OBU = 3
+  case st444Chroma = 4
 
   public var label: String {
     switch self {
@@ -28,6 +29,7 @@ public enum FrameKind: UInt8, Sendable {
     case .hevcAnnexB: return "HEVC"
     case .losslessPNG: return "LOSSLESS"
     case .av1OBU: return "AV1"
+    case .st444Chroma: return "ST-444"
     }
   }
 }
