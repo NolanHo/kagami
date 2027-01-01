@@ -1,352 +1,326 @@
-# Kagami: Breaking the Pareto Frontier Between Remote Desktop Fidelity and Cloud Gaming Latency
+# Kagami: Selective 4:4:4 Chroma Fusion and Cross-Layer QUIC for Low-Latency Remote Application Projection
 
-**Author**: NolanHo  
-**Repository**: `https://github.com/NolanHo/kagami` (Apache-2.0)  
-**Testbed Hardware**: AMD Ryzen 7 8840HS + Radeon 780M (VCN 4.0 / RDNA3, Mesa 26.3.3, CachyOS Linux 7.4) ↔ Apple M5 (Liquid Retina XDR `3024×1964 @ 120 Hz` ProMotion + 5K `120 Hz` HiDPI, macOS) over 5 GHz Wi-Fi 6 LAN.
+**Nolan Ho**  
+Technical Report · January 2027
 
 ---
 
 ## Abstract
 
-Interactive remote computing has historically split into two incompatible extremes. **Remote desktop systems** (Microsoft RDP + Windows App, KRDP, RustDesk) prioritize text legibility, 0 ms local hardware cursors, and dynamic Retina DPI scaling, yet collapse under 60/120 fps motion or Wi-Fi burst loss due to TCP Head-of-Line (HoL) blocking and heavy dual-stream chroma overhead. Conversely, **game streamers** (Sunshine + Moonlight, Parsec) deliver low-latency 3D video via hardware YUV 4:2:0 encoding, but visibly blur small colored UI fonts, hijack physical monitors, and lack native window lifecycle integration.
+Interactive remote computing systems have historically occupied two disjoint regions of the fidelity–latency design space. Remote desktop protocols (e.g., Microsoft RDP [1], KRDP, RustDesk) emphasize sub-pixel text clarity, zero-latency local cursors, and dynamic high-DPI scaling, yet suffer severe stalls under 60–120 Hz motion or wireless burst loss due to TCP head-of-line (HoL) blocking and dual-stream chroma overhead. Conversely, low-latency game streamers (e.g., Sunshine/Moonlight [6], Parsec) exploit hardware YUV 4:2:0 encoding for sub-frame 3D latency, but visibly degrade colored UI typography, hijack physical host displays, and lack window-level lifecycle semantics.
 
-We present **Kagami (鏡)**, an open-source **Native Cloud App Projection Engine** written in Rust and Swift that breaks this Pareto frontier across five tightly coupled mechanisms:
+We present **Kagami**, an end-to-end remote application projection system designed to break this Pareto frontier across five co-designed layers: (1) **Scroll-Aware ST-444**, a semantic `64×64` tile classifier that couples 32-region VA-API hardware Region-of-Interest (ROI) encoding ($\Delta\text{QP} \approx -14$) with a lossless QOI-inspired `(Cb, Cr)` chroma sideband, GPU-side VRAM scroll shifting (`83.9×` scrolling traffic reduction), and zero-bandwidth static frame suppression (`58×–107×` idle reduction); (2) an **embedded `wlroots-0.20` headless compositor** exporting multi-plane RDNA3 Delta Color Compression (DCC) buffers zero-copy via `DRM_PRIME_2` while packing $N$ remote `xdg_toplevel` surfaces onto a single $O(1)$ hardware stream for rootless multi-window projection; (3) **zero-latency local 120 Hz cursor synchronization** (`wp_cursor_shape_v1`), pixel-exact HiDPI scaling, and a cross-host `CVDisplayLink` VSync phase-locked loop (PLL); (4) **cross-layer frame-semantic QUIC scheduling** combining a Gilbert-Elliott burst-loss estimator [14] with systematic Cauchy Reed-Solomon `GF(2^8)` FEC over RFC 9221 datagrams [11] under a joint rate constraint ($R_v + R_f \le B_{\text{gcc}}$); and (5) an **automated 8-scenario end-to-end QUIC verification suite** that validates real decoded bitstreams, input-to-pixel causality, dynamic HiDPI resizing, audio delivery, and congestion control in `7.33 s`.
 
-1. **Scroll-Aware ST-444 Selective 4:4:4 Chroma-Boost + 32-Region VA-API Hardware ROI + Zero-Bandwidth Static Skip**: A real-time `64×64` semantic tile classifier separates active text/UI from 3D/natural motion, drives native AMD VCN 4.0 `VAEncMiscParameterTypeROI` ($\Delta\text{QP} \approx -14$) for sharp full-resolution luma, and transmits QOI-compressed BT.709 `(Cb, Cr)` chroma *exclusively* for newly exposed or mutated text tiles — reusing scrolled chroma directly in client GPU VRAM via `MTLBlitCommandEncoder` (cutting scrolling chroma traffic **`83.9×`**, from `266.89` down to **`3.18 Mbps`**) and skipping unchanged static frames (cutting idle reading bandwidth **`58×–114×`** to **`0.06–0.11 Mbps`**).
-2. **Embedded `wlroots-0.20` Multi-Plane DCC Zero-Copy Compositor & Atlas-Cropped Rootless Multi-Windowing**: Eliminates `wl_shm` CPU copies by importing RDNA3 multi-plane DCC GPU buffers directly into VA-API (`DRM_PRIME_2`), while packing `N` remote `xdg_toplevel` windows onto a single hardware encode/decode stream projected as `N` independent native macOS `NSWindow`s.
-3. **0 ms Local 120 Hz Hardware Cursor + Pixel-Exact Retina 1:1 Dynamic Scaling + Cross-Host VSync PLL**: Strips cursors from video (`cursor_mode=1` / `wp_cursor_shape_v1`), negotiates physical Retina `backingScaleFactor` dynamically, and phase-locks host capture to macOS `CVDisplayLink` (`2.0 ms` arrival lead).
-4. **Cross-Layer Frame-Semantic QUIC Scheduling + Gilbert-Elliott Adaptive RS-FEC**: Pairs an online 2-state Markov burst-loss estimator with systematic Cauchy Reed-Solomon `GF(2^8)` FEC over RFC 9221 QUIC Datagrams and Temporal SVC disposable frames, allocating video and parity budgets jointly ($R_v + R_f \le B_{\text{gcc}}$).
-5. **Reproducible Silicon Evaluation (`KagamiBench`) & Zero-Human Automated E2E QA (`--qa-suite`)**: Across 1.0 s (60-frame) real AMD Radeon 780M bitstreams (`1080p60`), Kagami improves UI/text RGB PSNR over Sunshine/Moonlight HEVC 4:2:0 by **`+13.70 dB`** on visual novels (`29.73 → 43.43 dB`, SSIM `0.9988`), **`+19.78 dB`** on 720 px/s scrolling dark-mode IDE code (`23.16 → 42.94 dB`, SSIM `0.9986`), and **`+17.79 dB`** on 3D FPS corner HUDs (`+0.59 Mbps`), while using **`2.21×–3.71×` less bandwidth** and **`~2×` lower GPU encode cost** than a steel-manned hardware implementation of Microsoft's dual-stream `[MS-RDPEGFX]` `AVC444v2`. Multi-plane DMA-BUF zero-copy cuts `2560×1440` host encode latency **`1.54×`** (`9.24 → 5.99 ms`), Cross-Layer QUIC slashes stalls **`11.6×`** under 5% Wi-Fi burst loss (`9.3% → 0.8%`), and a built-in 8-scenario QUIC v1 QA harness (`kagami-host --qa-suite`) verifies the entire stack automatically in **`7.33 s`** without manual GUI testing.
+Evaluated on real AMD Radeon 780M (VCN 4.0) ↔ Apple M5 hardware over 5 GHz Wi-Fi 6 across 60-frame 1080p60 workloads, Kagami raises text-region RGB PSNR over HEVC 4:2:0 streaming by **`+13.70 dB`** on visual novels (`23.4×` lower MSE, SSIM `0.9988`), **`+19.78 dB`** on 720 px/s scrolling dark-mode IDE code (`95.1×` lower MSE, SSIM `0.9986`), and **`+17.79 dB`** on 3D HUD overlays (`60.1×` lower MSE), while consuming **`2.21×–3.71×` less bandwidth** and **`~2×` less GPU encode time** than a hardware dual-stream implementation of `[MS-RDPEGFX]` `AVC444v2` [1]. Multi-plane DMA-BUF zero-copy accelerates `2560×1440` host encoding by **`1.54×`** (`9.24 → 5.99 ms`), and cross-layer QUIC reduces 5% burst-loss stalls by **`11.6×`** over fixed 15% FEC (`9.3% → 0.8%`) and **`62.5×`** over TCP/RDP (`50.0%`, P99 `172.2 ms`).
 
 ---
 
-## 1. Motivation & Empirical Deconstruction of Industry Baselines
+## 1. Introduction
 
-![Fig 6. Breaking the Remote Desktop vs. Game Streaming Pareto Frontier](figures/fig6_pareto_frontier.svg)
+Modern interactive workloads frequently mix high-frequency natural motion with razor-sharp, sub-pixel colored typography—for example, visual novels with animated scenes beneath CJK/Latin dialogue boxes, grand strategy titles with dense telemetry grids, dark-mode IDEs during continuous scrolling, and 3D applications overlaid with corner HUDs. Projecting such applications remotely from a Linux workstation to a high-DPI 120 Hz laptop display exposes a fundamental architectural split between existing remote display paradigms.
 
-Evaluating Kagami directly against our two target baselines — **RDP + Windows App (KRDP 6.8.4)** and **Sunshine 2026 + Moonlight** — on an **Apple M5 Liquid Retina XDR (`3024×1964`, `2.0×`, `120 Hz` ProMotion)** display clarifies *both* where game streamers already hit the hardware floor and where Kagami opens an **order-of-magnitude / 0→1 gap**:
+**Remote desktop protocols** such as Microsoft RDP (`[MS-RDPEGFX]` `AVC444v2`) [1] and Citrix HDX [3] preserve text crispness, dynamic HiDPI negotiation, and zero-latency local pointer rendering. However, desktop-oriented designs suffer two structural limitations: (i) reliable TCP framing introduces catastrophic head-of-line (HoL) stalls under correlated wireless packet loss, and (ii) full-screen dual-stream 4:4:4 chroma coding doubles hardware encode/decode cost while wasting chroma bandwidth over motion-heavy regions where 4:2:0 subsampling is imperceptible.
 
-- **Silicon Floor Parity (3D Hardware Encode)**: On pure full-screen 3D motion, both Sunshine and Kagami drive the exact same AMD Radeon 780M VCN 4.0 hardware encoder (`~3–6 ms/frame`). Kagami's embedded `wlroots-0.20` zero-copy DMA-BUF (`3.63 ms` @ 1080p, `5.99 ms` @ 1440p) + `CVDisplayLink` VSync PLL (`2.0 ms` display wait) matches Sunshine's raw 3D latency floor without overhead.
-- **Order-of-Magnitude & 0→1 Breakthroughs**: Because PSNR is a **logarithmic** scale ($\text{MSE Ratio} = 10^{\Delta\text{PSNR}/10}$), Kagami's **`+13.7` to `+19.8 dB`** gain over Sunshine 4:2:0 is not a modest percentage bump — it represents **`23.4×` to `95.1×` lower pixel error**, lifting colored UI text from the `22–30 dB` chroma-blur zone into the **`> 40 dB` perceptually lossless Retina-grade regime** (`SSIM 0.9985+`) while adding **0 ms local 120 Hz cursors**, **`58×–107×` lower static idle bandwidth**, **Retina 1:1 headless Cloud Apps / Rootless windows**, and **`11.6×–62×` fewer Wi-Fi burst stalls**.
+**Game streaming systems** such as Sunshine/Moonlight [6] and Wolf [7] approach the hardware silicon latency floor (`3–6 ms` per frame) via zero-copy GPU capture and UDP transport, yet remain constrained by YUV 4:2:0 video-only pipelines. On consumer GPUs (AMD VCN, Intel QSV), hardware video encoders discard 75% of chroma samples, imposing a hard reconstruction ceiling of `~22–30 dB` PSNR on colored 1–2 px text regardless of bitrate. Furthermore, full-monitor capture hijacks physical displays, imposes 20–35 ms end-to-end latency on video-embedded cursors, and continuously transmits `3–6 Mbps` even on completely static screens.
 
-| Dimension | Microsoft RDP / KRDP + Windows App | Sunshine + Moonlight | Kagami 1.0 | Effective Advantage |
+![Figure 1: Pareto frontier analysis and multi-metric improvement factors across canonical workloads.](figures/fig6_pareto_frontier.svg)
+
+Figure 1 illustrates how **Kagami** reconciles these competing requirements. On pure 3D motion, Kagami matches the single-encoder VCN 4.0 silicon floor (`3.63 ms` at 1080p, `5.99 ms` at 1440p) through an embedded `wlroots-0.20` multi-plane DCC zero-copy pipeline. Simultaneously, because PSNR is logarithmic ($\text{MSE Ratio} = 10^{\Delta\text{PSNR}/10}$), Kagami's `+13.7` to `+19.8 dB` gains over 4:2:0 streamers correspond to **`23.4×` to `95.1×` lower pixel mean-squared error**, crossing the `40 dB` perceptually lossless threshold while adding `0.0 ms` local 120 Hz cursors, `58×–107×` static idle bandwidth reduction, rootless multi-windowing, and burst-resilient QUIC FEC.
+
+| Dimension | MS RDP / KRDP [1] | Sunshine / Moonlight [6] | Kagami | Quantitative Gap |
 |---|---|---|---|---|
-| **Pure 3D HW Encode Speed** | Limited (KRDP Linux: H.264 only, no audio) | `~3–6 ms` (VCN 4.0 floor) | **`3.63 ms` (1080p) / `5.99 ms` (1440p)** | **Matches Sunshine silicon floor** |
-| **Text / UI Sharpness (Log MSE)** | `21.8–33.4 dB` (AVC444v2 dual-stream) | `22.6–29.7 dB` (4:2:0 ceiling) | **`40.4–43.4 dB` (`SSIM 0.9986`)** | **`23.4×–95.1×` less pixel error** |
-| **Static Reading Bandwidth** | `6.81 Mbps` (AVC444v2 continuous) | `6.41 Mbps` (60fps continuous) | **`0.06–0.11 Mbps` (1 Hz skip)** | **`58×–107×` less idle traffic** |
-| **Pointer Feel (120 Hz Mac)** | **0 ms** local 120 Hz hardware cursor | Video-embedded / captured (`20–35 ms`) | **0.0 ms local 120 Hz + `wp_cursor_shape_v1`** | **0 → 1 (RDP-grade pointer)** |
-| **Retina 1:1 & Windowing** | Dynamic `DISPLAYCONTROL` / RAIL | Hijacks monitor; fullscreen stretch | **Headless `0%` idle GPU + Retina 1:1 + Rootless** | **0 → 1 (Native Cloud App)** |
-| **Wi-Fi Burst Loss (5%, $L_b=3$)** | **50.0% stall, 172.2 ms P99** (TCP HoL) | `9.3%` (Fixed-15% FEC) / `87.3%` (PLI) | **`0.8%` stall, `12.4 ms` P99** (0% LAN FEC) | **`11.6×–62.5×` fewer stalls** |
+| 3D HW Encode Latency | H.264 only (KRDP) | `~3–6 ms` (VCN floor) | **`3.63 ms` (1080p) / `5.99 ms` (1440p)** | Silicon-floor parity |
+| Text / UI Fidelity (Log MSE) | `21.8–33.4 dB` (dual H.264) | `22.6–29.7 dB` (4:2:0) | **`40.4–43.4 dB` (`SSIM 0.9986`)** | **`23.4×–95.1×` lower MSE** |
+| Static Reading Bandwidth | `6.81 Mbps` (continuous) | `6.41 Mbps` (60 fps) | **`0.06–0.11 Mbps` (1 Hz skip)** | **`58×–107×` lower idle BW** |
+| Local Pointer Latency | `0.0 ms` (HW cursor) | `20–35 ms` (video cursor) | **`0.0 ms` (`wp_cursor_shape_v1`)** | Zero-latency pointer |
+| Display / Window Model | Full desktop or RAIL | Physical monitor hijack | **Headless `0%` idle GPU + Rootless** | Per-app window projection |
+| 5% Wi-Fi Burst ($L_b=3$) | `50.0%` stall (`172.2 ms` P99) | `9.3%` (Fixed FEC) / `87.3%` (PLI) | **`0.8%` stall (`12.4 ms` P99)** | **`11.6×–62.5×` fewer stalls** |
 
-During early prototyping (`Kagami v0.3`), five concrete implementation bottlenecks accounted for the perceptual gap against Windows App:
-
-1. **Baked-In Video Cursor (`cursor_mode=2`)**: Compositing the cursor into PipeWire frames forced hiding `NSCursor`, imposing full input-capture-encode-network-decode-present latency (~20–35 ms) at 60 Hz onto every pointer motion on a 120 Hz display.
-2. **Logical vs. Physical Retina Mismatch**: Resizing headless outputs to macOS logical points (`1512×982`) instead of physical Retina pixels (`3024×1964 @ 2.0×`) caused 2× bilinear upscaling blur.
-3. **Chroma Subsampling + Low-Quality Encoder Defaults**: `format=NV12` (4:2:0) with `target-usage=7` visibly softened dark-mode syntax highlighting and CJK strokes during scrolling, where static PNG refinement cannot fire.
-4. **Hidden Capture Copies & Pipeline Queuing**: `wl_shm` GPU→CPU readbacks copied `16 MiB` three times per frame at 2.5K, while GStreamer `pipewiresrc ! video/x-raw` discarded `memory:DMABuf` and buffered up to 4 frames (`66 ms`).
-5. **Asynchronous Off-VSync Presentation**: Triggering `MTKView.draw()` directly from network decode callbacks fought macOS `CAMetalLayer` VSync cadence, introducing 8–16 ms beat-frequency judder.
-
-Kagami 1.0 eliminates all five root causes systematically.
+This report makes four primary contributions:
+1. **Scroll-Aware ST-444 + 32-Region Hardware ROI**: A tile-selective hybrid chroma architecture that achieves `>40 dB` 4:4:4 text fidelity on consumer 4:2:0 silicon while cutting scrolling chroma traffic `83.9×` via GPU VRAM blitting and suppressing static idle traffic to `0.06–0.11 Mbps`.
+2. **Embedded Multi-Plane DCC Zero-Copy Compositing & Rootless Atlas**: A headless `wlroots-0.20` compositor importing AMD RDNA3 multi-plane DCC buffers directly into VA-API (`DRM_PRIME_2`) and projecting $N$ remote windows over one $O(1)$ hardware video stream.
+3. **Cross-Layer Frame-Semantic QUIC Transport & VSync PLL**: Joint `mini-GCC` rate-FEC allocation driven by an online Gilbert-Elliott burst estimator over RFC 9221 datagrams, coupled with display-synchronized capture pacing.
+4. **Reproducible Silicon Evaluation & Automated E2E QA**: Rigorous hardware evaluation on AMD Radeon 780M ↔ Apple M5—including a steel-manned hardware dual-stream `[MS-RDPEGFX]` `AVC444v2` baseline—and an 8-scenario zero-human verification harness.
 
 ---
 
-## 1.5 Related Work & Competitive Landscape Positioning
+## 2. Background and Related Work
 
-To situate Kagami against both **enterprise commercial remote display engines** and **open-source Linux/gaming projects** (as well as 2023–2026 multimedia systems literature), we audited 14 production baselines across transport, hybrid text coding, headless capture, and multi-windowing:
+Table 1 positions Kagami relative to fourteen representative commercial remote display engines, open-source Linux/gaming streaming stacks, and recent networked multimedia systems.
 
-| System / Protocol | License | Transport | Text / 4:4:4 Strategy | Headless Zero-Copy Linux | Rootless Windows | Key Gap Addressed by Kagami |
+| System / Protocol | Availability | Transport | Text / 4:4:4 Coding | Zero-Copy Headless Linux | Rootless Windows | Primary Architectural Limitation |
 |---|---|---|---|---|---|---|
-| **Amazon DCV (NICE DCV)** | Proprietary | QUIC (Streams + Datagrams) | Adaptive ROI + full-frame 4:4:4 + static skip | Partial (X11/NVENC focus) | No | Closed-source AWS-tied; no open rootless Atlas or Wayland DCC DMA-BUF |
-| **Citrix HDX Thinwire + BUD** | Proprietary | EDT (UDP) / TCP | Selective H.264/H.265 + Build-to-Lossless | Enterprise VDA | Seamless Apps | Closed-source enterprise VDI; heavy licensing & desktop stack |
-| **MS RDP (`[MS-RDPEGFX]` AVC444v2)** | Open Spec / Prop. | TCP / UDP-FEC | Dual full-screen H.264 4:2:0 streams | KRDP lacks AVC444v2/HEVC/audio | Windows RAIL | 2× encode/decode load; wastes chroma stream on 3D areas; fragile TCP HoL |
-| **HP Anyware (PCoIP Ultra)** | Proprietary | UDP | CPU/GPU hybrid progressive lossless | Workstation agent | No | Closed-source; workstation/enterprise focus |
-| **Parsec / AnyDesk (`DeskRT`) / Jump (`Fluid`)** | Proprietary | Custom UDP / DTLS | Paid 4:4:4 (Parsec); scroll/static codec (`DeskRT`) | Weak Linux Wayland | No | Closed-source; Parsec locks to full-screen continuous 4:2:0 on free tier |
-| **Sunshine / Apollo + Moonlight** | Open Source | RTP/UDP (GameStream) | YUV 4:2:0 video only | KMS / PipeWire | No | No ST-444, no 32-ROI, no 0 ms cursor sync, hijacks desktop session |
-| **Wolf (Games on Whales)** | Open Source | Moonlight RTP/UDP | YUV 4:2:0 video only | `gst-wayland-display` DMA-BUF | No | Constrained by Moonlight client (no 4:4:4, no Retina scale, no Rootless) |
-| **Xpra / Waypipe / WSLg / Selkies** | Open Source | TCP / SSH / WebRTC | Per-window PNG/scroll (Xpra); WebRTC 4:4:4 (Selkies) | X11/Wayland/VM | Yes (Xpra/Waypipe/WSLg) | Xpra lacks 120 Hz Metal+QUIC; Waypipe is Linux-only TCP; Selkies is browser-bound |
-| **Kagami 1.0 (This Work)** | **Apache-2.0** | **QUIC v1 + RFC 9221 GE RS-FEC** | **Scroll-Aware ST-444 + 32-ROI + Static Skip** | **Embedded `wlroots-0.20` DCC DMA-BUF** | **Atlas-Cropped Native `NSWindow`s** | **First OSS engine unifying all five pillars natively (Linux ↔ Apple Silicon)** |
+| Amazon DCV [2] | Proprietary | QUIC (Streams+Dgram) | Adaptive ROI + full 4:4:4 + skip | Partial (X11/NVENC) | No | Closed-source; lacks Wayland DCC DMA-BUF & rootless atlas |
+| Citrix HDX [3] | Proprietary | EDT (UDP) / TCP | Selective H.264/H.265 + BUD | Enterprise VDA | Seamless | Proprietary enterprise VDI stack |
+| MS RDP AVC444v2 [1] | Open Spec / Prop. | TCP / UDP-FEC | Dual full-screen H.264 4:2:0 | KRDP lacks AVC444/HEVC | Windows RAIL | 2× encode/decode load; wastes chroma on 3D; TCP HoL |
+| HP PCoIP Ultra [4] | Proprietary | UDP | CPU/GPU progressive lossless | Workstation agent | No | Proprietary workstation licensing |
+| Parsec / AnyDesk [5] | Proprietary | UDP / DTLS | Paid 4:4:4; `DeskRT` scroll/skip | Limited Wayland | No | Closed-source; continuous 4:2:0 on free tier |
+| Sunshine / Apollo [6] | Open Source | RTP/UDP | YUV 4:2:0 video only | KMS / PipeWire | No | No 4:4:4, no ROI, no 0 ms cursor, hijacks monitor |
+| Wolf [7] | Open Source | Moonlight RTP/UDP | YUV 4:2:0 video only | `gst-wayland-display` | No | Bound to Moonlight client (4:2:0, no HiDPI/rootless) |
+| Xpra [8] / Waypipe [9] | Open Source | TCP / SSH | Per-window PNG/scroll (Xpra) | X11 / Wayland | Yes | Lacks 120 Hz Metal+QUIC (Xpra); Linux-only TCP (Waypipe) |
+| **Kagami (This Work)** | **Open Source** | **QUIC v1 + GE RS-FEC** | **Scroll ST-444 + 32-ROI + Skip** | **Embedded `wlroots-0.20`** | **Atlas `NSWindow`** | **Unifies all five pillars natively (Linux ↔ Apple Silicon)** |
 
-Three specific techniques from commercial leaders directly informed Kagami 1.0's latest optimizations:
-1. **Scroll-Aware Chroma Reuse (inspired by AnyDesk `DeskRT` & Xpra Scroll Encoding)**: Naive tile-based 4:4:4 bursts during continuous IDE scrolling (`266.89 Mbps`); detecting uniform vertical scroll shifts and executing a GPU-to-GPU VRAM texture shift (`MTLBlitCommandEncoder`) eliminates `97%+` of scrolled chroma pixels, transmitting only a tight `|scroll_dy|`-pixel newly exposed edge strip (`3.18 Mbps`, **`83.9×` reduction**).
-2. **Zero-Bandwidth Static Idle Frame Skipping (inspired by Amazon DCV & `DeskRT`)**: Unlike game streamers (Sunshine/Parsec) that burn `3.4–6.4 Mbps` re-encoding unchanged reading screens at 60 fps, Kagami suppresses redundant VA-API hardware encodes when zero tiles mutate (`~0.06–0.11 Mbps` with 1 Hz keepalive).
-3. **Media-over-QUIC (MoQ) & Content-Aware ROI Research (MMSys / NSDI 2023–2026)**: Recent academic work demonstrates low-latency QUIC frame-semantic dropping (*Salsify*, MoQ) and gaze/content ROI (*EyeNexus* 2025). Kagami extends this line into a complete production Cloud App system fusing 32-region VA-API ROI, selective BT.709 chroma fusion, and Gilbert-Elliott burst-loss RS-FEC.
+**Commercial Hybrid & Scroll-Aware Codecs.** Amazon DCV [2] pioneered QUIC multiplexing with static frame suppression, while Citrix HDX Thinwire [3] and HP PCoIP Ultra [4] introduced build-to-lossless text refinement. AnyDesk's `DeskRT` [5] and Xpra [8] demonstrated scroll-region reuse to avoid retransmitting shifted viewports. Kagami adapts both static frame suppression and vertical scroll reuse into a modern GPU-accelerated pipeline: instead of CPU-side bitmap compositing, scroll shifts execute directly in client Metal VRAM (`MTLBlitCommandEncoder`) over an underlying hardware HEVC/AV1 video stream.
+
+**Dual-Stream 4:4:4 vs. Selective Chroma Fusion.** Microsoft's `[MS-RDPEGFX]` `AVC444v2` [1] achieves 4:4:4 reproduction on 4:2:0 hardware by encoding a second full-resolution auxiliary H.264 stream carrying the remaining three-quarters of `(Cb, Cr)` phases. As our hardware measurements in Section 7.2 confirm, this doubles GPU encoder latency and expends up to `27.63 Mbps` coding chroma residuals across high-motion 3D backgrounds. By restricting lossless `(Cb, Cr)` coding strictly to classifier-selected `ActiveTextUi` tiles and tight newly-exposed scroll strips, Kagami attains higher text fidelity at `2.21×–3.71×` lower total bitrate.
+
+**Low-Latency Video over QUIC & ROI Coding.** Fouladi et al. (*Salsify*, NSDI '18) [12] established tight codec–transport integration to prevent frame-level queuing, inspiring IETF QUIC datagrams (RFC 9221) [11] and Media-over-QUIC (MoQ) architectures. Recent ROI systems such as *EyeNexus* [15] steer encoder quantization budgets via saliency/gaze priors. Kagami extends this paradigm to interactive desktop-plus-gaming projection by combining semantic `64×64` text ROI with Gilbert-Elliott [14] burst-aware Reed-Solomon FEC under a unified `mini-GCC` [13] rate budget.
 
 ---
 
-## 2. System Architecture & `kagami/1` Wire Protocol
+## 3. System Architecture and Wire Protocol
 
-Kagami decouples the Linux host daemon (`host-rs`, idle footprint `20.7 MiB` RAM, `0%` GPU) from the native Apple client (`client-apple`, pure SwiftPM with zero third-party dependencies) across the language-agnostic `kagami/1` protocol over **IETF QUIC v1 (RFC 9000)** with **TLS 1.3** certificate pinning and optional **RFC 9221 QUIC Datagrams**.
+Kagami cleanly separates the Linux headless daemon (implemented in Rust; idle footprint `20.7 MiB` RSS, `0%` GPU utilization) from the native macOS client (implemented in zero-dependency Swift over `Network.framework`, `VideoToolbox`, `AudioToolbox`, and `Metal`) via the language-agnostic `kagami/1` wire protocol over IETF QUIC v1 (RFC 9000) [10] with TLS 1.3 certificate pinning and RFC 9221 datagrams [11].
 
 ```mermaid
 flowchart LR
     subgraph Host["Linux Host (AMD Ryzen 7 8840HS + Radeon 780M VCN 4.0)"]
-        App["Linux / Wine / Steam App"] --> Comp["Embedded wlroots-0.20 Compositor (Headless + Rootless Atlas)"]
-        Comp -->|"Multi-Plane DCC DMA-BUF"| Enc["Direct libva + libavcodec Encoder (HEVC / AV1 SCC, 32-Region ROI)"]
-        Comp -->|"wp_cursor_shape_v1 + xdg_toplevel"| Ctrl["Priority-100 Control Plane"]
-        Comp -->|"Dirty 64x64 Tiles"| Cls["ContentClassifier + ST-444 QOI-CbCr"]
-        Enc --> Sched["Cross-Layer QUIC Scheduler (mini-GCC + Gilbert-Elliott RS-FEC)"]
+        App["Linux / Wine / Steam App"] --> Comp["Embedded wlroots-0.20 Compositor"]
+        Comp --> Enc["Direct libva + libavcodec Encoder (32-ROI)"]
+        Comp --> Cls["ContentClassifier + Scroll ST-444"]
+        Enc --> Sched["Cross-Layer QUIC Scheduler"]
         Cls --> Sched
     end
-
-    subgraph Wire["5 GHz Wi-Fi 6 / LAN (IETF QUIC v1 + RFC 9221)"]
-        Ctrl -->|"0x01 Reliable Pri-100"| Rx["Swift StreamCore"]
-        Sched -->|"0x10 Stream / 0x20 RS-FEC Datagrams"| Rx
-    end
-
-    subgraph Client["macOS Client (Apple M5 + 120 Hz Liquid Retina XDR)"]
-        Rx --> VT["VideoToolbox HW Decode (HEVC / AV1)"]
-        Rx --> StDec["St444Decoder (RG8 Chroma + R8 Mask)"]
-        VT --> Metal["Single-Pass Metal BT.709 4:4:4 Fusion + UV Crop"]
+    subgraph Client["macOS Client (Apple M5 + 120 Hz Retina)"]
+        Sched --> Rx["Swift StreamCore"]
+        Rx --> VT["VideoToolbox HW Decode"]
+        Rx --> StDec["St444Decoder + VRAM Shift"]
+        VT --> Metal["Single-Pass Metal BT.709 4:4:4 Fusion"]
         StDec --> Metal
-        Metal --> Win["Native NSWindow / Rootless Multi-Window"]
-        PLL["CVDisplayLink 120Hz VSync PLL"] -.->|"Phase Error + Burst Stats"| Sched
+        Metal --> Win["Native NSWindow / Rootless WM"]
     end
 ```
 
-Key protocol planes in [protocol/SPEC.md](../protocol/SPEC.md):
-- **`0x01` Control Plane (Bidirectional, Priority 100)**: Handshake, app catalog, `LaunchApp(width, height, fps, codec, scale)`, `ResizeSession(width, height, scale)`, `NetworkFeedback` (RTT, delay gradient, loss, burst length, VSync phase error, display Hz), `CursorShape`, `ClipboardSync`, and Rootless window lifecycle (`WindowOpened`, `WindowUpdated`, `WindowClosed`, `ResizeWindow`, `CloseWindow`, `FocusWindow`).
-- **`0x02` Input Plane (Bidirectional, Priority 100)**: Compact 4–11 byte binary events with 250 Hz zero-initial-latency motion coalescing and atomic click+move batching.
-- **`0x10` Video & ST-444 Plane (Persistent Uni-Stream, Priority 0)**: 40-byte big-endian header carrying `H264_ANNEXB (0)`, `HEVC_ANNEXB (1)`, `LOSSLESS_PNG (2)`, `AV1_OBU (3)`, and `ST444_CHROMA (4)`.
-- **`0x20` Adaptive FEC Datagrams (RFC 9221)**: Systematic Cauchy Reed-Solomon `GF(2^8)` shards dynamically engaged under Wi-Fi loss.
-- **`0x11` Audio Plane (Persistent Uni-Stream)**: Isolated per-app stereo 48 kHz 20 ms PipeWire Opus packets decoded natively via Apple AudioToolbox.
+Five logical planes share a single QUIC connection with strict stream prioritization:
+
+| Discriminator | QUIC Transport & Priority | Direction | Payload Semantics |
+|---|---|---|---|
+| `0x01` | Reliable Bi-Stream (Pri 100) | Client ↔ Host | Length-prefixed JSON control: handshake, catalog, `ResizeSession(w, h, scale)`, `NetworkFeedback`, `CursorShape`, clipboard, rootless WM lifecycle |
+| `0x02` | Reliable Bi-Stream (Pri 100) | Client → Host | Compact 4–11 B binary input events; 250 Hz zero-initial-latency motion coalescing & atomic click+move batching |
+| `0x10` | Persistent Uni-Stream (Pri 0) | Host → Client | 40 B big-endian header + `H264_ANNEXB (0)`, `HEVC_ANNEXB (1)`, `LOSSLESS_PNG (2)`, `AV1_OBU (3)`, or `ST444_CHROMA (4)` |
+| `0x20` | Unreliable Datagram (RFC 9221) | Host → Client | Systematic Cauchy Reed-Solomon `GF(2^8)` video shards dynamically engaged under measured packet loss |
+| `0x11` | Persistent Uni-Stream | Host → Client | Per-session isolated PipeWire 48 kHz stereo 20 ms Opus audio frames |
+
+Using one persistent video uni-stream—rotated only upon genuine broadcast lag—prevents exhausting Apple `Network.framework`'s default 512 unidirectional stream credit window during long sessions, while Priority-100 scheduling isolates control, input, and ST-444 packets from video burst queuing.
 
 ---
 
-## 3. ST-444 Selective 4:4:4 Chroma-Boost & 32-Region Hardware ROI
+## 4. Selective Tile 4:4:4 Coding and Hardware ROI
 
-### 3.1 The Consumer Silicon Chroma Constraint
-Probing `vainfo` on AMD Radeon 780M (VCN 4.0, Mesa 26.3.3) confirmed a fundamental hardware constraint shared across nearly all consumer GPUs (AMD VCN, Intel QSV, older NVENC): hardware H.264, HEVC, and AV1 encoders expose **`VA_RT_FORMAT_YUV420` exclusively**, while simultaneously exposing **`VAConfigAttribEncROI: num_roi_regions=32`**.
+### 4.1 Consumer GPU Chroma Subsampling Constraints
+Inspecting `vainfo` capabilities on AMD Radeon 780M (VCN 4.0, Mesa 26.3.3) confirms a constraint common across consumer silicon: hardware H.264, HEVC, and AV1 encoders exclusively expose `VA_RT_FORMAT_YUV420`, yet simultaneously support `VAConfigAttribEncROI` with up to `32` independent quantization regions per frame. Because 4:2:0 subsampling halves horizontal and vertical chroma resolution, colored 1–2 px text strokes incur irreversible color bleeding regardless of target bitrate.
 
-Microsoft RDP's `AVC444v2` works around 4:2:0 silicon by encoding a *second full-screen* 4:2:0 stream containing chroma residuals — doubling encode/decode load and wasting 40–70% extra bandwidth on natural textures and 3D game regions where 4:2:0 chroma subsampling is perceptually invisible.
+### 4.2 Real-Time `64×64` Semantic Classification and Direct `libva` 32-ROI
+Kagami's `ContentClassifier` inspects only compositor-damaged `64×64` tiles ($O(\text{dirty area})$, `2.09 ms` worst-case full-1080p scan on AMD Ryzen 7 8840HS) using three lightweight spatial statistics:
+1. **Sharp Luma Edge Density**: fraction of strided horizontal pixel pairs satisfying $|\Delta Y| \ge 28$.
+2. **Chroma Step Energy**: fraction of pairs satisfying $|\Delta(R-G)| \ge 22$ or $|\Delta(B-G)| \ge 22$, directly isolating colored glyphs against high-contrast backgrounds.
+3. **Coarse 4-Bit Palette Cardinality**: unique 12-bit quantized RGB entries tracked in a 24-slot open table (`<= 18` characterizes synthetic UI/text; `> 22` indicates continuous natural/3D shading).
 
-### 3.2 Real-Time `64×64` Semantic Tile Classification & Direct `libva` 32-ROI
-In [host-rs/src/algo/st444.rs](../host-rs/src/algo/st444.rs), `ContentClassifier` inspects only compositor-dirty `64×64` tiles ($O(\text{dirty area})$, `1.78 ms` full-1080p scan on AMD 8840HS) using three sub-microsecond features:
-1. **Sharp Luma Edge Density**: Fraction of strided horizontal pairs with $|\Delta Y| \ge 28$.
-2. **Chroma Step Energy**: Fraction of pairs with $|\Delta(R-G)| \ge 22$ or $|\Delta(B-G)| \ge 22$ (specifically targeting colored UI text on dark/light backgrounds destroyed by 4:2:0).
-3. **Coarse 4-Bit Palette Cardinality**: Number of distinct 12-bit quantized RGB colors in a 24-slot open table (`<= 18` indicates synthetic UI/text; `> 22` indicates continuous 3D/photo shading).
+Connected `ActiveTextUi` tiles are flood-filled into at most `32` tight bounding boxes and passed directly through a zero-dependency C shim into `libavcodec`/`libva` via `AV_FRAME_DATA_REGIONS_OF_INTEREST` (`qoffset = -35/100`, corresponding to $\Delta\text{QP} \approx -14$ on AMD VCN `VAEncMiscParameterTypeROI`), bypassing GStreamer's `gst-plugin-va` which lacks ROI metadata forwarding.
 
-Connected `ActiveTextUi` tiles are flood-filled into up to **32 tight bounding boxes** and passed directly via our zero-dependency C shim ([host-rs/csrc/kagami_va_enc.c](../host-rs/csrc/kagami_va_enc.c)) as `AV_FRAME_DATA_REGIONS_OF_INTEREST` (`qoffset = -35/100`, $\Delta\text{QP} \approx -14$) into AMD VCN 4.0 `VAEncMiscParameterTypeROI` (bypassing GStreamer's `gst-plugin-va`, which does not expose VA-API ROI metadata).
+### 4.3 QOI-CbCr Sideband and Single-Pass Metal 4:4:4 Fusion
+Because hardware ROI preserves full-resolution luma $Y$ in the main 4:2:0 stream during continuous 60/120 Hz motion, `ActiveTextUi` tiles lack only full-resolution `(Cb, Cr)`. Kagami extracts exact BT.709 `(Cb, Cr)` strictly for mutated text tiles and encodes them with a symmetric four-opcode QOI-inspired stream (`RUN` 1..64, `INDEX` 64-entry hash table, `SMALL_DIFF` $\Delta \in [-4, +3]$, and `LITERAL`), achieving `25.9×` lossless compression over raw 4:4:4 chroma due to UI palette sparsity.
 
-### 3.3 QOI-Style CbCr Sideband & Single-Pass Metal BT.709 4:4:4 Fusion
-Because hardware ROI protects full-resolution luma $Y$ in the main 4:2:0 stream even while scrolling at 60/120 fps, the *only* missing signal in `ActiveTextUi` tiles is full-resolution `(Cb, Cr)`. Kagami extracts exact BT.709 `(Cb, Cr)` strictly for changed `ActiveTextUi` tiles and compresses them using a symmetric 4-opcode QOI-inspired stream (`RUN` 1..64, `INDEX` 64-entry hash table, `SMALL_DIFF` $\Delta \in [-4, +3]$, and `LITERAL`), achieving **`25.9×` lossless chroma compression** over raw 4:4:4 chroma because UI text tiles contain few distinct foreground/background chroma pairs.
-
-On macOS ([St444Decoder.swift](../client-apple/Sources/StreamCore/St444Decoder.swift) + [MetalVideoView.swift](../client-apple/Sources/KagamiMac/MetalVideoView.swift)), decoded tiles upload via `MTLTexture.replace(region:)` into a persistent `rg8Unorm` chroma texture + `r8Unorm` `64×64` mask texture. A single-pass Metal fragment shader fuses hardware-decoded full-resolution luma $Y$ with exact ST-444 `(Cb, Cr)` in three GPU FMA instructions (`< 0.05 ms` on Apple M5):
+On the client, decoded tiles update a persistent `rg8Unorm` chroma texture and `r8Unorm` tile mask via `MTLTexture.replace(region:)`. A single-pass Metal fragment shader reconstructs 4:4:4 RGB in three GPU FMA instructions (`< 0.05 ms` on Apple M5):
 
 $$
 \begin{aligned}
-Y &= 0.2126 R_{420} + 0.7152 G_{420} + 0.0722 B_{420} \\
+Y &= 0.2126 R_{420} + 0.7152 G_{420} + 0.0722 B_{420} \qquad (1) \\
 \begin{bmatrix} R_{444} \\ G_{444} \\ B_{444} \end{bmatrix}
 &= \text{clamp}_{[0,1]}\!\left(
 \begin{bmatrix} Y \\ Y \\ Y \end{bmatrix}
 + \begin{bmatrix} 0 & 1.5748 \\ -0.187324 & -0.468124 \\ 1.8556 & 0 \end{bmatrix}
 \begin{bmatrix} C_b - 0.5 \\ C_r - 0.5 \end{bmatrix}
-\right)
+\right) \qquad (2)
 \end{aligned}
 $$
 
-This works identically across **H.264, HEVC, and AV1** on any 4:2:0 hardware encoder without a second VideoToolbox decode session.
+Eqs. (1)–(2) operate identically across H.264, HEVC, and AV1 without opening a second hardware video decoder.
 
-### 3.4 Scroll-Aware GPU Chroma Reuse & Zero-Bandwidth Static Idle Skipping
-Two practical remote-desktop workloads stress naive tile-based 4:4:4 coders:
-1. **Continuous Full-Screen Scrolling (IDE / Browser / Documentation)**: Scrolling 1080p colored syntax text at `12 px/frame` (`720 px/s` @ 60 fps) mutates 100% of `64×64` tile hashes every frame. Naive ST-444 would re-transmit all `510` tiles every frame (`266.89 Mbps`). Instead, `ContentClassifier` computes strided FNV-1a scanline signatures (`~0.12 ms` @ 1080p) and matches non-solid central scanlines at prime stride (`step_by(3)`, avoiding aliasing with 16/20/24 px font line heights) followed by dense verification (`detect_vertical_scroll`). When a uniform vertical shift `scroll_dy` is detected, Kagami emits a backward-compatible 6-byte ST-444 header (`flags & 0x02`, `i16 scroll_dy`) plus **only a tight `|scroll_dy|`-pixel-tall newly exposed edge strip**. On macOS, `KagamiMetalNSView` shifts its persistent `rg8Unorm` chroma texture vertically in VRAM via `MTLBlitCommandEncoder` and uploads only the narrow edge strip — slashing scrolling ST-444 overhead **`83.9×`** (`266.89 → 3.18 Mbps`).
-2. **Static Reading & Pause Screens**: When `changed_tiles_in_frame == 0 && scroll_dy == 0` and no IDR is pending, `kagami-host` skips hardware VA-API re-encoding while retaining a 1 Hz keepalive frame — dropping idle reading bandwidth from `6.41–6.81 Mbps` (Sunshine / RDP AVC444v2) down to **`0.06–0.11 Mbps`** (`58×–114×` savings) at `43.36 dB` 4:4:4 fidelity.
+### 4.4 Scroll-Aware VRAM Chroma Reuse and Static Frame Suppression
+Naive tile-based 4:4:4 coding exhibits a pathological case during full-screen vertical scrolling (e.g., scrolling an IDE at `12 px/frame` = `720 px/s`), which invalidates 100% of tile hashes every frame and balloons naive ST-444 traffic to `266.89 Mbps`. To eliminate this bottleneck, `ContentClassifier` computes strided FNV-1a scanline signatures (`~0.12 ms` at 1080p) and matches non-solid central scanlines at prime stride (`step_by(3)`, preventing aliasing with 16/20/24 px font line heights) followed by dense verification across the central 60% viewport. Upon detecting a uniform vertical shift `scroll_dy`, the host emits a backward-compatible 6-byte ST-444 header (`flags & 0x02`, `i16 scroll_dy`) accompanied solely by a tight `|scroll_dy|`-pixel-tall newly exposed edge strip. The client shifts its persistent `rg8Unorm` chroma texture vertically in VRAM via `MTLBlitCommandEncoder` and uploads only the narrow edge strip, reducing scrolling ST-444 overhead **`83.9×`** (`266.89 → 3.18 Mbps`).
 
----
-
-## 4. Embedded Zero-Copy Compositor & Atlas-Cropped Rootless Multi-Windowing
-
-### 4.1 Multi-Plane RDNA3 DCC Zero-Copy DMA-BUF (`wlroots-0.20` → VA-API)
-In [host-rs/csrc/kagami_compositor.c](../host-rs/csrc/kagami_compositor.c) and [host-rs/src/compositor.rs](../host-rs/src/compositor.rs), Kagami embeds a headless `wlroots-0.20` Wayland compositor directly inside `kagami-host`. On every GPU output commit (`output->events.commit`), `wlr_buffer_get_dmabuf` exports the composited VRAM buffer directly to `kagami_va_encode_dmabuf`.
-
-Crucially, AMD RDNA3 (GFX11) headless GBM buffers allocate with Delta Color Compression (`modifier = 0x0200000010401b04`), producing **multi-plane DMA-BUFs** (color plane + DCC metadata plane) with DRM fourcc `XR24` (`DRM_FORMAT_XRGB8888`). Importing these zero-copy into `libva` requires:
-1. Mapping `DRM_FORMAT_XRGB8888` → `VA_FOURCC_BGRX` on `VADRMPRIMESurfaceDescriptor.fourcc` while preserving `DRM_FORMAT_XRGB8888` on `layers[0].drm_format`;
-2. Passing all `n_planes` descriptors (`fds`, `offsets`, `strides`, and true GEM BO size via `lseek(..., SEEK_END)`) with `VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2`;
-3. Executing GPU hardware RGB→NV12 BT.709 conversion in VRAM via `VAProfileNone / VAEntrypointVideoProc` (`VAProcPipelineParameterBuffer`).
-
-### 4.2 Atlas-Cropped Rootless Multi-Window Projection
-Rather than spawning $N$ independent hardware encoders for $N$ remote Linux windows, Kagami's embedded compositor shelf-packs all mapped `xdg_toplevel` surfaces onto a single zero-copy DMA-BUF GPU canvas and streams lightweight geometry metadata (`WindowOpened`, `WindowUpdated`, `WindowClosed`). On macOS ([RootlessWindowManager.swift](../client-apple/Sources/KagamiMac/RootlessWindowManager.swift)), each `window_id` spawns an independent native floating `NSWindow` whose Metal vertex shader samples a normalized UV sub-rectangle (`texCoord = uvOrigin + uv * uvSize`) from the **single shared `CVPixelBuffer` Metal texture** — giving native Mission Control, shadows, per-window dragging/resizing, and `wp_cursor_shape_v1` hardware cursor synchronization at $O(1)$ encoder/decoder cost.
+Complementarily, when zero tiles mutate (`changed_tiles == 0` and `scroll_dy == 0`) and no IDR keyframe is pending, the encoder suppresses redundant VA-API hardware encodes while maintaining a `1 Hz` keepalive—reducing static reading bitrate from `6.41–6.81 Mbps` down to **`0.06–0.11 Mbps`** (`58×–107×` reduction) at `43.36 dB` 4:4:4 fidelity.
 
 ---
 
-## 5. Cross-Layer QUIC Scheduling, Adaptive RS-FEC & Cross-Host VSync PLL
+## 5. Embedded Zero-Copy Compositing and Atlas-Cropped Multi-Windowing
 
-### 5.1 Gilbert-Elliott Burst-Loss Joint Rate-FEC Allocation
-Real home Wi-Fi interference produces correlated burst drops rather than i.i.d. packet losses. In [host-rs/src/algo/scheduler.rs](../host-rs/src/algo/scheduler.rs), `GilbertElliottEstimator` tracks a 2-state Markov chain (`Good`/`Bad`) from client feedback (`packet_loss_pct`, `mean_burst_len` $L_b$) via stationary transitions $r = 1/L_b$ and $p = \frac{\pi_B r}{1 - \pi_B}$. Because correlated bursts amplify lost-shard variance by $(2 L_b - 1)$ over an i.i.d. binomial channel, Kagami computes the minimum Reed-Solomon parity count $m^*$ for $k$ data shards as:
+### 5.1 Multi-Plane RDNA3 DCC Zero-Copy DMA-BUF (`wlroots-0.20` → VA-API)
+Kagami embeds a headless `wlroots-0.20` Wayland compositor directly inside the host daemon. On each `output->events.commit`, `wlr_buffer_get_dmabuf` exports GPU VRAM directly into our VA-API encoder shim without CPU readback. On AMD RDNA3 (GFX11), headless GBM surfaces allocate with Delta Color Compression (`modifier = 0x0200000010401b04`), yielding multi-plane DMA-BUFs (color + DCC metadata planes) tagged `DRM_FORMAT_XRGB8888`. Zero-copy `libva` import requires three invariants: (1) setting `VADRMPRIMESurfaceDescriptor.fourcc = VA_FOURCC_BGRX` while keeping `layers[0].drm_format = DRM_FORMAT_XRGB8888`; (2) querying exact GEM BO sizes via `lseek(fd, 0, SEEK_END)` and forwarding all `n_planes` descriptors under `VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2`; and (3) converting RGB→NV12 BT.709 strictly in VRAM via `VAEntrypointVideoProc`.
 
-$$
-m^* = \left\lceil k \pi_B + z_{\text{tier}} \sqrt{k \pi_B (1 - \pi_B) (2 L_b - 1)} + 0.5 L_b \right\rceil
-$$
-
-with $z_{\text{tier}} = 3.2$ (`~99.93%` recovery) for IDR / base temporal layer `T0` and $z_{\text{tier}} = 2.6$ (`~99.5%`) for `T1` inter-frames, while disposable `T2` frames use reduced parity and deadline dropping (never breaking reference chains). Given `mini-GCC`'s total link budget $B_{\text{gcc}}$, video bitrate and FEC parity are allocated jointly without self-inflicted congestion:
-
-$$
-R_v = \left\lfloor \frac{B_{\text{gcc}}}{1 + m^*/k} \right\rfloor, \qquad R_f = B_{\text{gcc}} - R_v
-$$
-
-On clean LANs ($\pi_B < 0.3\%$), $m^* = 0$ and **100% of $B_{\text{gcc}}$ goes to video sharpness**; when Wi-Fi burst loss appears, Kagami automatically engages RFC 9221 QUIC Datagrams + Cauchy `GF(2^8)` RS-FEC (`1,492 MB/s` decode throughput on AMD 8840HS) while keeping Control, Input, CursorShape, and ST-444 chroma pinned to Priority-100 reliable streams.
-
-### 5.2 Cross-Host `CVDisplayLink` VSync Phase-Locked Loop (PLL)
-On macOS ([MetalVideoView.swift](../client-apple/Sources/KagamiMac/MetalVideoView.swift)), presentation is paced strictly by a per-display `CVDisplayLink` (tracking 120 Hz ProMotion Built-in XDR, 120 Hz external Mi Monitor, and 60 Hz 4K monitors dynamically). For each presented frame, the client measures arrival-to-VSync wait $\Delta \phi = t_{\text{vsync}} - t_{\text{arrival}}$ and reports it every 200 ms. Host capture applies a clamped proportional nudge ($\pm 1.5\text{ ms}$/cycle) targeting $\Delta \phi^* = 2.0\text{ ms}$, eliminating beat-frequency judder and cutting average display wait from `8.3 ms` to **`~2.0 ms`**.
+### 5.2 $O(1)$ Atlas-Cropped Rootless Multi-Window Projection
+To project $N$ independent Linux application windows without instantiating $N$ hardware encoder/decoder sessions, the embedded compositor shelf-packs mapped `xdg_toplevel` surfaces onto a single zero-copy DMA-BUF atlas and streams compact geometry updates (`WindowOpened`, `WindowUpdated`, `WindowClosed`). On macOS, each remote `window_id` instantiates a native floating `NSWindow` whose Metal vertex shader samples a normalized sub-rectangle (`texCoord = uvOrigin + uv * uvSize`) from the single shared decoded `CVPixelBuffer` texture—delivering native window management, shadows, independent resize/focus, and `wp_cursor_shape_v1` cursor synchronization at $O(1)$ codec cost.
 
 ---
 
-## 6. Experimental Evaluation (`KagamiBench`)
+## 6. Cross-Layer QUIC Scheduling and Presentation VSync Locking
 
-All experiments are reproducible via [bench/run_kagami_bench.py](../bench/run_kagami_bench.py), [bench/generate_figures.py](../bench/generate_figures.py), and `kagami-host --bench-{st444,dmabuf,fec,transport}`. Raw outputs are archived in [bench/results.json](../bench/results.json).
+### 6.1 Gilbert-Elliott Burst Estimator and Joint Rate-FEC Allocation
+Wireless LAN interference induces temporally correlated burst drops rather than independent Bernoulli losses. Our scheduler models channel state via a two-state Gilbert-Elliott Markov chain (`Good`/`Bad`) [14] updated continuously from client-reported loss rate $\pi_B$ and mean burst length $L_b$, with stationary transition probabilities $r = 1/L_b$ and $p = \frac{\pi_B r}{1 - \pi_B}$. Because correlated bursts inflate lost-shard variance by $(2 L_b - 1)$ relative to an i.i.d. channel, Kagami computes the minimum Cauchy Reed-Solomon `GF(2^8)` parity count $m^*$ for $k$ systematic data shards as:
 
-### 6.1 Decoded Bitstream Text/UI Fidelity & Bandwidth vs. Dual-Stream RDP `AVC444v2` (1080p60)
+$$
+m^* = \left\lceil k \pi_B + z_{\text{tier}} \sqrt{k \pi_B (1 - \pi_B) (2 L_b - 1)} + 0.5 L_b \right\rceil \qquad (3)
+$$
 
-![Fig 1. Decoded UI/Text-Region Visual Fidelity](figures/fig1_text_psnr.svg)
+where $z_{\text{tier}} = 3.2$ (`~99.93%` single-shot recovery) protects IDR and base temporal-layer frames (`T0`), $z_{\text{tier}} = 2.6$ (`~99.5%`) protects `T1` reference inter-frames, and non-reference `T2` frames employ reduced parity with deadline dropping to preserve reference-chain integrity. Given the link capacity estimate $B_{\text{gcc}}$ from our delay-gradient controller (`mini-GCC` [13]), video bitrate $R_v$ and parity overhead $R_f$ are jointly partitioned to avoid FEC-induced self-congestion:
 
-![Fig 5. Total Bandwidth: Dual-Stream RDP AVC444v2 vs. Scroll-Aware ST-444 & Static Skip](figures/fig5_scroll_st444_vs_avc444.svg)
+$$
+R_v = \left\lfloor \frac{B_{\text{gcc}}}{1 + m^*/k} \right\rfloor, \qquad R_f = B_{\text{gcc}} - R_v \qquad (4)
+$$
 
-To avoid a strawman comparison against 4:2:0-only streamers, `KagamiBench` implements a **real dual-stream AMD VA-API hardware encoder** faithful to Microsoft's `[MS-RDPEGFX]` §2.2.4.4.3 `AVC444v2` specification (Stream 1: full-screen `h264_vaapi` NV12 carrying `Y` + even/even `Cb,Cr`; Stream 2: full-screen `h264_vaapi` NV12 carrying all remaining 3/4 full-resolution `Cb,Cr` phases across its Luma and UV planes). All codecs were encoded and decoded over **1.0 s (60 frames @ `1920×1080`, 60 fps, BT.709)** on real AMD Radeon 780M VCN 4.0 silicon:
+Under clean LAN conditions ($\pi_B < 0.3\%$), Eq. (3) yields $m^* = 0$, dedicating 100% of $B_{\text{gcc}}$ to video quality. Under burst loss, video frames transition seamlessly onto RFC 9221 datagrams (`0x20`) while control, input, cursor shape, and ST-444 chroma remain protected on Priority-100 reliable streams.
 
-| Workload (1.0 s / 60 frames @ 1080p60) | System / Codec | UI/Text PSNR (dB) | Pixel Error vs. Sunshine ($\text{MSE}^{-1}$) | UI/Text SSIM | Total Bitrate (Mbps) | Host Enc (ms/f) |
+### 6.2 Cross-Host `CVDisplayLink` VSync Phase-Locked Loop
+Client rendering is paced strictly by a per-display `CVDisplayLink` tracking active refresh rates (60–120 Hz ProMotion). Every `200 ms`, the client reports the arrival-to-VSync phase wait $\Delta \phi = t_{\text{vsync}} - t_{\text{arrival}}$. Host capture applies a clamped proportional correction ($\pm 1.5\text{ ms}$/cycle) targeting $\Delta \phi^* = 2.0\text{ ms}$, eliminating beat-frequency presentation judder and reducing average display wait from `8.3 ms` to `~2.0 ms`.
+
+---
+
+## 7. Evaluation
+
+### 7.1 Experimental Setup and Workloads
+All hardware measurements were collected on a dedicated testbed comprising a Linux host (**AMD Ryzen 7 8840HS**, **AMD Radeon 780M iGPU / VCN 4.0**, Mesa 26.3.3, Linux 7.4) and a macOS client (**Apple M5**, `3024×1964 @ 120 Hz` Liquid Retina XDR) connected over a 5 GHz Wi-Fi 6 LAN (`1200.9 Mbps` PHY, `-19 dBm`).
+
+We evaluate four canonical 1080p60 workloads over `1.0 s` (`60 frames`, BT.709):
+1. **Visual Novel (`28.9%` text area)**: Animated pastel background above a high-contrast dark dialogue panel with one dialogue page transition per second.
+2. **Dark IDE Smooth Scroll (`100%` text area)**: Full-screen multi-color syntax-highlighted code scrolling continuously at `12 px/frame` (`720 px/s`).
+3. **3D Motion + Corner HUD (`5.4%` text area)**: High-entropy 60 fps full-screen motion overlaid with dual corner telemetry HUDs updating at `4 Hz`.
+4. **Static Reading (`100%` text area, `0%` change)**: Unchanging dark-mode documentation viewport over `1.0 s`.
+
+To establish a rigorous 4:4:4 baseline alongside 4:2:0 streamers (**KRDP H.264 4:2:0**, **Sunshine HEVC 4:2:0**), we implemented a hardware dual-stream encoder strictly following Microsoft's `[MS-RDPEGFX]` §2.2.4.4.3 **`AVC444v2`** specification [1]: Stream 1 encodes standard NV12 `h264_vaapi` (`Y` + even/even `Cb,Cr`), while Stream 2 packs all remaining three-quarters of full-resolution `(Cb, Cr)` phases into a second `h264_vaapi` NV12 stream; both bitstreams are hardware-decoded and fused into 4:4:4 RGB.
+
+### 7.2 Visual Fidelity and Bandwidth vs. 4:2:0 and Dual-Stream `AVC444v2`
+
+![Figure 3: Decoded text-region RGB PSNR across canonical 1080p60 workloads on AMD Radeon 780M.](figures/fig1_text_psnr.svg)
+
+![Figure 4: Steady-state total bitrate comparing dual-stream AVC444v2, Sunshine 4:2:0, and Scroll-Aware ST-444.](figures/fig5_scroll_st444_vs_avc444.svg)
+
+Table 2 reports real decoded bitstream fidelity, equivalent linear pixel MSE reduction relative to Sunshine HEVC 4:2:0 ($\text{MSE}^{-1} = 10^{\Delta\text{PSNR}/10}$), SSIM, total bitrate (including exact measured QOI-CbCr sideband), and hardware encode latency.
+
+| Workload (1.0 s / 60 f @ 1080p60) | System / Codec | Text PSNR (dB) | MSE Reduction vs. HEVC 4:2:0 | Text SSIM | Total Bitrate (Mbps) | Host Enc (ms/f) |
 |---|---|---|---|---|---|---|
-| **Galgame / Visual Novel** (`28.9%` text box, 1 page-turn/s) | KRDP H.264 4:2:0 | `29.40` | `0.93×` (`-0.33 dB`) | `0.9806` | `4.93` | `2.92` |
-| | Sunshine HEVC 4:2:0 | `29.73` | `1.0×` (Baseline) | `0.9823` | `3.89` | `2.90` |
-| | MS RDP `AVC444v2` (2× H.264) | `33.42` | `2.3×` (`+3.69 dB`) | `0.9839` | `11.44` (`4.93+6.51`) | `5.75` |
-| | **Kagami HEVC + ST-444** | **`43.43`** | **`23.4×` less err** (`+13.70 dB`) | **`0.9988`** | `4.81` (`+0.93`) | `2.90` |
-| | **Kagami AV1 + ST-444** | **`43.15`** | **`22.0×` less err** (`+13.42 dB`) | **`0.9982`** | **`3.08` (`-20.8%`)** | **`2.73`** |
-| **Dark IDE Smooth Scroll** (`12 px/f = 720 px/s`, `100%` text) | KRDP H.264 4:2:0 | `23.10` | `0.99×` (`-0.06 dB`) | `0.9251` | `18.13` | `3.03` |
-| | Sunshine HEVC 4:2:0 | `23.16` | `1.0×` (Baseline) | `0.9282` | `16.80` | `2.91` |
-| | MS RDP `AVC444v2` (2× H.264) | `21.81` | `0.73×` (`-1.35 dB`) | `0.8230` | `44.14` (`18.13+26.01`) | `5.86` |
-| | Naive ST-444 (no scroll shift) | `42.94` | `95.1×` less err (`+19.78 dB`) | `0.9986` | `283.69` (`+266.89`) | — |
-| | **Kagami HEVC + Scroll ST-444** | **`42.94`** | **`95.1×` less err** (`+19.78 dB`) | **`0.9986`** | **`19.98` (`+3.18`)** | `2.91` |
-| | **Kagami AV1 + Scroll ST-444** | **`42.49`** | **`85.7×` less err** (`+19.33 dB`) | **`0.9985`** | **`17.72` (`+3.18`)** | `2.92` |
-| **3D FPS + Corner HUD** (`5.4%` HUD @ 4 Hz, 60fps 3D) | KRDP H.264 4:2:0 | `22.33` | `0.95×` (`-0.23 dB`) | `0.7729` | `16.73` | `2.95` |
-| | Sunshine HEVC 4:2:0 | `22.56` | `1.0×` (Baseline) | `0.7624` | `17.30` | `2.91` |
-| | MS RDP `AVC444v2` (2× H.264) | `23.33` | `1.2×` (`+0.77 dB`) | `0.5939` | `44.36` (`16.73+27.63`) | `5.79` |
-| | **Kagami HEVC + ST-444** | **`40.35`** | **`60.1×` less err** (`+17.79 dB`) | `0.7669` | `17.89` (`+0.59`) | `2.91` |
-| | **Kagami AV1 + ST-444** | **`34.48`** | **`15.6×` less err** (`+11.92 dB`) | `0.6656` | **`16.15` (`-6.6%`)** | `2.85` |
-| **Static Reading / Idle** (`0%` pixel change, 1.0 s) | KRDP H.264 4:2:0 | `29.26` | `0.98×` (`-0.07 dB`) | `0.9685` | `5.33` | `2.92` |
-| | Sunshine HEVC 4:2:0 | `29.33` | `1.0×` (Baseline) | `0.9688` | `6.41` | `2.88` |
-| | MS RDP `AVC444v2` (2× H.264) | `33.04` | `2.3×` (`+3.71 dB`) | `0.9808` | `6.81` (`5.33+1.49`) | `5.71` |
-| | **Kagami HEVC + Static Skip** | **`43.36`** | **`25.3×` less err** (`+14.03 dB`) | **`0.9985`** | **`0.11` (`58×` less)** | `0.05` |
-| | **Kagami AV1 + Static Skip** | **`43.02`** | **`23.4×` less err** (`+13.69 dB`) | **`0.9983`** | **`0.06` (`107×` less)** | `0.05` |
+| **Visual Novel** (`28.9%` text) | KRDP H.264 4:2:0 | `29.40` | `0.93×` (`-0.33 dB`) | `0.9806` | `4.93` | `2.92` |
+| | Sunshine HEVC 4:2:0 | `29.73` | `1.0×` (baseline) | `0.9823` | `3.89` | `2.90` |
+| | MS-RDPEGFX `AVC444v2` | `33.42` | `2.3×` (`+3.69 dB`) | `0.9839` | `11.44` (`4.93+6.51`) | `5.75` |
+| | **Kagami HEVC + ST-444** | **`43.43`** | **`23.4×`** (`+13.70 dB`) | **`0.9988`** | `4.81` (`+0.93`) | `2.90` |
+| | **Kagami AV1 + ST-444** | **`43.15`** | **`22.0×`** (`+13.42 dB`) | **`0.9982`** | **`3.08`** (`-20.8%`) | **`2.73`** |
+| **Dark IDE Scroll** (`720 px/s`) | KRDP H.264 4:2:0 | `23.10` | `0.99×` (`-0.06 dB`) | `0.9251` | `18.13` | `3.03` |
+| | Sunshine HEVC 4:2:0 | `23.16` | `1.0×` (baseline) | `0.9282` | `16.80` | `2.91` |
+| | MS-RDPEGFX `AVC444v2` | `21.81` | `0.73×` (`-1.35 dB`) | `0.8230` | `44.14` (`18.13+26.01`) | `5.86` |
+| | Naive ST-444 (no shift) | `42.94` | `95.1×` (`+19.78 dB`) | `0.9986` | `283.69` (`+266.89`) | — |
+| | **Kagami HEVC + Scroll ST-444** | **`42.94`** | **`95.1×`** (`+19.78 dB`) | **`0.9986`** | **`19.98`** (`+3.18`) | `2.91` |
+| | **Kagami AV1 + Scroll ST-444** | **`42.49`** | **`85.7×`** (`+19.33 dB`) | **`0.9985`** | **`17.72`** (`+3.18`) | `2.92` |
+| **3D Motion + HUD** (`5.4%` HUD) | KRDP H.264 4:2:0 | `22.33` | `0.95×` (`-0.23 dB`) | `0.7729` | `16.73` | `2.95` |
+| | Sunshine HEVC 4:2:0 | `22.56` | `1.0×` (baseline) | `0.7624` | `17.30` | `2.91` |
+| | MS-RDPEGFX `AVC444v2` | `23.33` | `1.2×` (`+0.77 dB`) | `0.5939` | `44.36` (`16.73+27.63`) | `5.79` |
+| | **Kagami HEVC + ST-444** | **`40.35`** | **`60.1×`** (`+17.79 dB`) | `0.7669` | `17.89` (`+0.59`) | `2.91` |
+| | **Kagami AV1 + ST-444** | **`34.48`** | **`15.6×`** (`+11.92 dB`) | `0.6656` | **`16.15`** (`-6.6%`) | `2.85` |
+| **Static Reading** (`0%` change) | KRDP H.264 4:2:0 | `29.26` | `0.98×` (`-0.07 dB`) | `0.9685` | `5.33` | `2.92` |
+| | Sunshine HEVC 4:2:0 | `29.33` | `1.0×` (baseline) | `0.9688` | `6.41` | `2.88` |
+| | MS-RDPEGFX `AVC444v2` | `33.04` | `2.3×` (`+3.71 dB`) | `0.9808` | `6.81` (`5.33+1.49`) | `5.71` |
+| | **Kagami HEVC + Static Skip** | **`43.36`** | **`25.3×`** (`+14.03 dB`) | **`0.9985`** | **`0.11`** (`58.3×` less) | `0.05` |
+| | **Kagami AV1 + Static Skip** | **`43.02`** | **`23.4×`** (`+13.69 dB`) | **`0.9983`** | **`0.06`** (`106.8×` less) | `0.05` |
 
-> **Interpreting Logarithmic dB Gains**: Because $\text{PSNR} = 10 \log_{10}(255^2 / \text{MSE})$, every `+10 dB` cuts pixel mean-squared error by **10×**. `22–30 dB` (YUV 4:2:0 hardware ceiling, capped at `25.08 dB` on colored syntax text even at infinite bitrate) exhibits visible color fringing and soft glyph edges, whereas **`> 40 dB` (`SSIM 0.9985+`)** crosses the broadcast perceptually-lossless threshold — making **`+13.7` to `+19.8 dB`** a **`23.4×` to `95.1×`** reduction in reconstruction error.
+Three findings stand out from Table 2 and Figures 3–4:
+- **Selective ST-444 outperforms dual-stream `AVC444v2` on all axes.** Dual-stream H.264 doubles hardware encode latency (`2.9 → 5.8 ms/f`) and expends `27.63 Mbps` encoding chroma residuals across animated 3D backgrounds (`44.36 Mbps` total vs. Kagami's `17.89 Mbps`, **`2.48×` less bandwidth** and **`+17.02 dB`** higher HUD PSNR). Under 720 px/s IDE scrolling, lossy quantization in `AVC444v2`'s auxiliary H.264 stream blurs dense 1–2 px glyphs (`21.81 dB` at `44.14 Mbps`), whereas Kagami's lossless QOI-CbCr edge strip preserves **`42.94 dB` (`SSIM 0.9986`) at `19.98 Mbps` (`2.21×` lower bitrate)**.
+- **Ablation of scroll-aware VRAM reuse.** Disabling vertical scroll shifting forces ST-444 to emit `266.89 Mbps` during 720 px/s full-screen IDE scrolling; tight `|scroll_dy|`-tall edge strips cut chroma traffic **`83.9×`** to **`3.18 Mbps`**.
+- **AV1 + ST-444 strictly dominates 4:2:0 game streaming.** On Visual Novel (`-20.8%`), 3D+HUD (`-6.6%`), and Static Reading (`-99.1%`), Kagami AV1 + ST-444 simultaneously achieves **`15.6×` to `85.7×` lower text MSE** at **lower total bitrate** than Sunshine HEVC 4:2:0. In isolated silicon microbenchmarks, direct `hevc_vaapi` with 11 merged hardware ROI regions executed in `4.09 ms/frame` (`39.7 KiB/f`, steering `+12.5%` bits into text areas vs. `35.3 KiB/f` unguided).
 
-**Key Takeaways**:
-- **Why Dual-Stream `AVC444v2` Loses to Selective ST-444**: Encoding a second full-screen H.264 auxiliary chroma stream doubles VCN 4.0 GPU encode latency (`2.9 → 5.8 ms/f`) and wastes **`27.63 Mbps`** encoding chroma residuals of fast 3D background motion (`44.36 Mbps` total vs. Kagami HEVC+ST-444's `17.89 Mbps` — **`2.48×` less bandwidth** and **`+17.02 dB`** crisper HUDs). Even on 100% scrolling code, H.264 quantization in Stream 2 blurs dense 1–2 px chroma (`21.81 dB` at `44.14 Mbps`), whereas Kagami's lossless QOI-CbCr edge strip maintains **`42.94 dB` (`SSIM 0.9986`) at `19.98 Mbps` (`2.21×` less bandwidth)**.
-- **Ablation Proof of Tight-Strip Scroll-Aware ST-444**: Without GPU scroll shifting, naive ST-444 emits `266.89 Mbps` during 720 px/s full-screen IDE scrolling; tight `|scroll_dy|`-tall edge strips slash chroma overhead **`83.9×`** to **`3.18 Mbps`**.
-- **AV1 + ST-444 Strictly Dominates 4:2:0 Game Streamers**: On Galgame (`3.08` vs `3.89 Mbps`, `-20.8%`), 3D FPS+HUD (`16.15` vs `17.30 Mbps`, `-6.6%`), and Static Reading (`0.06` vs `6.41 Mbps`, `-99.1%`), **Kagami AV1 + ST-444** delivers **`+11.92` to `+19.33 dB`** higher text clarity at **lower total bitrate** than Sunshine HEVC 4:2:0.
-- In the isolated `kagami-host --bench-st444` silicon microbenchmark, direct `hevc_vaapi` with 11 merged hardware ROI boxes ran in **`4.09 ms/frame`** (`39.7 KiB/f`, shifting +12.5% bits into text regions vs `35.3 KiB/f` unguided) and `av1_vaapi` in **`8.45 ms/frame`** (`27.5 KiB/f`).
+### 7.3 Zero-Copy Multi-Plane DCC DMA-BUF Capture Latency
 
-### 6.2 Zero-Copy Multi-Plane DCC DMA-BUF vs. `wl_shm` CPU-Copy
+![Figure 5: Host capture and hardware encode latency comparing zero-copy DMA-BUF against wl_shm CPU readback.](figures/fig2_dmabuf_speedup.svg)
 
-![Fig 2. Host Capture + Encode Latency: Zero-Copy DMA-BUF vs. wl_shm CPU-Copy](figures/fig2_dmabuf_speedup.svg)
+Table 3 compares our embedded `wlroots-0.20` multi-plane DCC `DRM_PRIME_2` path against `wl_shm` CPU readback across 30 frames per configuration on AMD Radeon 780M:
 
-Measured via `kagami-host --bench-dmabuf` (30 frames/run, real AMD Radeon 780M RDNA3 DCC buffers):
-
-| Resolution | Codec | Legacy `wl_shm` CPU-Copy (ms) | Embedded `wlroots-0.20` DMA-BUF (ms) | Speedup |
+| Resolution | Hardware Codec | `wl_shm` CPU-Copy (ms) | Embedded `wlroots-0.20` DMA-BUF (ms) | Speedup |
 |---|---|---|---|---|
 | `1920×1080` | `hevc_vaapi` | `5.05` | **`3.63`** | **`1.39×`** (`-1.42 ms`) |
 | `1920×1080` | `av1_vaapi` | `9.04` | **`7.03`** | **`1.29×`** (`-2.01 ms`) |
 | `2560×1440` | `hevc_vaapi` | `9.24` | **`5.99`** | **`1.54×`** (`-3.25 ms`) |
 | `2560×1440` | `av1_vaapi` | `13.54` | **`10.89`** | **`1.24×`** (`-2.65 ms`) |
 
-At `2560×1440`, eliminating CPU readback moves HEVC encoding from `9.24 ms` (exceeding 120 fps's `8.33 ms` frame budget) cleanly down to **`5.99 ms`**, unlocking native 120 fps streaming on ProMotion Retina screens.
+At `2560×1440`, eliminating CPU readback brings HEVC encoding from `9.24 ms` (exceeding a 120 fps `8.33 ms` budget) down to **`5.99 ms`**, enabling native 120 Hz HiDPI streaming.
 
-### 6.3 Cross-Layer QUIC Transport Ablation Under Gilbert-Elliott Burst Loss
+### 7.4 Cross-Layer Transport Ablation Under Gilbert-Elliott Burst Loss
 
-![Fig 3. Cross-Layer QUIC vs. Baselines Under Gilbert-Elliott Wi-Fi Burst Loss](figures/fig3_transport_ablation.svg)
+![Figure 6: P99 frame latency and stall ratio under Gilbert-Elliott burst loss (60 fps, 36 KiB/frame, 6.0 ms RTT).](figures/fig3_transport_ablation.svg)
 
-Measured via `kagami-host --bench-transport` (`60 fps`, `36 KiB/frame`, `RTT = 6.0 ms`, `600 frames/run`):
+Table 4 reports 600-frame transport ablations across four channel regimes (`60 fps`, `36 KiB/frame`, `6.0 ms` RTT):
 
-| Channel Profile | Mode | P50 (ms) | P95 (ms) | P99 (ms) | Stall Ratio | Avg FEC |
+| Channel Regime | Transport Strategy | P50 (ms) | P95 (ms) | P99 (ms) | Stall Ratio | Avg FEC |
 |---|---|---|---|---|---|---|
-| **Clean LAN (`0%`)** | TCP/Reliable (RDP) | `3.7` | `4.4` | `4.5` | `0.0%` | `0.0%` |
+| Clean LAN (`0%`) | TCP/Reliable (RDP) | `3.7` | `4.4` | `4.5` | `0.0%` | `0.0%` |
 | | Fixed-15% RS-FEC | `4.1` | `4.8` | `4.9` | `0.0%` | `15.0%` |
 | | **Kagami Cross-Layer** | **`3.7`** | **`4.4`** | **`4.5`** | **`0.0%`** | **`0.0%`** |
-| **Mild Random (`2%`, $L_b=1.2$)** | TCP/Reliable (RDP) | `10.3` | `41.5` | `57.0` | `45.7%` | `0.0%` |
+| Mild Random (`2%`, $L_b=1.2$) | TCP/Reliable (RDP) | `10.3` | `41.5` | `57.0` | `45.7%` | `0.0%` |
 | | UDP+PLI (No FEC) | `14.9` | `21.0` | `21.1` | `83.3%` | `0.0%` |
 | | Fixed-15% RS-FEC | `4.1` | `4.8` | `4.9` | `0.0%` | `15.0%` |
 | | **Kagami Cross-Layer** | **`4.1`** | **`4.8`** | **`4.9`** | **`0.0%`** | **`10.4%`** |
-| **Wi-Fi Burst (`5%`, $L_b=3.0$)** | TCP/Reliable (RDP) | `69.2` | `153.1` | `172.2` | `50.0%` | `0.0%` |
+| Wi-Fi Burst (`5%`, $L_b=3.0$) | TCP/Reliable (RDP) | `69.2` | `153.1` | `172.2` | `50.0%` | `0.0%` |
 | | UDP+PLI (No FEC) | `15.0` | `20.9` | `21.1` | `87.3%` | `0.0%` |
 | | Fixed-15% RS-FEC | `4.3` | `13.2` | `13.9` | `9.3%` | `15.0%` |
 | | **Kagami Cross-Layer** | **`4.2`** | **`4.9`** | **`12.4`** | **`0.8%`** | `28.2%` |
-| **Heavy Burst (`10%`, $L_b=4.0$)** | TCP/Reliable (RDP) | `175.7` | `184.3` | `184.4` | `64.8%` | `0.0%` |
+| Heavy Burst (`10%`, $L_b=4.0$) | TCP/Reliable (RDP) | `175.7` | `184.3` | `184.4` | `64.8%` | `0.0%` |
 | | Fixed-15% RS-FEC | `4.4` | `13.7` | `14.0` | `25.3%` | `15.0%` |
 | | **Kagami Cross-Layer** | **`4.2`** | **`12.1`** | **`12.6`** | **`2.3%`** | `37.5%` |
 
-Additionally, `kagami-host --bench-fec` confirms **100.0% byte-exact recovery** across 1%/5%/10% loss on 64 KiB frames at **`330.7 / 184.7 / 136.5 MB/s`** encode and **`1,438.2 / 433.4 / 252.8 MB/s`** decode throughput (sub-millisecond per frame).
+Under 5% correlated bursts ($L_b = 3.0$), Kagami achieves **`11.6×` fewer stalls** than static 15% FEC (`0.8%` vs. `9.3%`) and **`62.5×` fewer stalls** with **`13.9×` lower P99 latency** than TCP/RDP (`12.4 ms` vs. `172.2 ms`), while incurring `0.0%` FEC overhead on clean LANs. Standalone Reed-Solomon `GF(2^8)` microbenchmarks confirm `100.0%` byte-exact recovery on 64 KiB frames at `330.7 / 184.7 / 136.5 MB/s` encode and `1,438.2 / 433.4 / 252.8 MB/s` decode throughput across 1%/5%/10% loss.
 
-### 6.4 End-to-End Hardware LAN Validation (`nolan-arch` ↔ `nolan-mac`)
+### 7.5 End-to-End Hardware LAN Evaluation
 
-![Fig 4. End-to-End Motion-to-Photon Pipeline Breakdown](figures/fig4_pipeline_breakdown.svg)
+![Figure 7: End-to-end motion-to-photon pipeline latency decomposition over 5 GHz Wi-Fi 6.](figures/fig4_pipeline_breakdown.svg)
 
-Live measurements across the in-room 5 GHz Wi-Fi 6 link (`1200.9 Mbps` symmetric, `-19 dBm`):
-- **Kagami AV1 SCC (`vaav1enc palette-mode + intrabc` → Apple M5 VideoToolbox AV1)**: **`59.9 fps`**, **`3.33 ms` QUIC RTT**, **`1.56 ms` hardware decode**, `0` drops, `0` decode failures, `0.2 s` first visible frame (`100.0%` Metal GPU readback).
-- **Kagami HEVC + Live Retina 1:1 Resize (`2560×1440 @ 2.0×`)**: **`4.18 ms` QUIC RTT**, dynamic `ResizeSession(2560, 1440, 2.0)` completed live in `< 50 ms`, `0` decode failures, `100.0%` Metal GPU readback.
-- **Kagami 1.0 Live ST-444 Metal Fusion Verification (`nolan-arch` ↔ `nolan-mac`)**: Both **HEVC + 32-ROI + ST-444** (`4.84 ms` RTT, `2.60 ms` decode, `0.2 s` first visible) and **AV1 SCC + ST-444** (`5.57 ms` RTT, `2.50 ms` decode, `0.1 s` first visible) verified end-to-end with `0` drops, `0` decode failures, and `100.0%` Metal GPU non-black readback.
-- **Baseline Comparisons on Same Machines**:
-  - **KRDP 6.8.4**: `3.82 ms` TCP `:3389` RTT, VA-API H.264 only (no HEVC/AV1, no audio, no isolated per-app headless sandbox, TCP HoL vulnerable).
-  - **RustDesk 1.5.5**: `63 ms` TCP punch-hole via relay, `h265: false`, `ffmpeg_ram` H.264 capped at `30 fps`.
-- **Host Daemon Idle Efficiency**: `kagami-host.service` consumes **`20.7 MiB` RAM**, **`0%` GPU**, and `183 ms` total CPU over 104 s idle (`systemctl --user status`).
+End-to-end measurements across our AMD Radeon 780M ↔ Apple M5 5 GHz Wi-Fi 6 link confirm sub-frame interactive responsiveness:
+- **AV1 SCC Hardware Pipeline**: `59.9 fps`, `3.33 ms` QUIC RTT, `1.56 ms` Apple M5 VideoToolbox decode, `0` drops, `0` decode errors, `0.2 s` time-to-first-frame, `100.0%` GPU non-black readback.
+- **HEVC + Live HiDPI Scaling (`2560×1440 @ 2.0×`)**: `4.18 ms` QUIC RTT, dynamic `ResizeSession` completed in `< 50 ms` with zero decode errors.
+- **Live Metal ST-444 Fusion Verification**: Both HEVC + 32-ROI + ST-444 (`4.84 ms` RTT, `2.60 ms` decode, `0.2 s` first frame) and AV1 SCC + ST-444 (`5.57 ms` RTT, `2.50 ms` decode, `0.1 s` first frame) executed end-to-end with `0` drops, `0` shader/decode errors, and `100.0%` GPU readback.
+- **Same-Hardware Baselines**: KRDP 6.8.4 exhibited `3.82 ms` TCP RTT but supports H.264 only (no HEVC/AV1, audio, or headless app sandboxing); RustDesk 1.5.5 incurred `63 ms` relay RTT with RAM-copied H.264 capped at `30 fps`. Host daemon idle memory remained `20.7 MiB` RSS at `0%` GPU utilization.
 
-### 6.5 Zero-Human Full-Stack Automated E2E QA Suite (`kagami-host --qa-suite`)
+### 7.6 Automated End-to-End Verification Suite
 
-Manual GUI testing of interactive streaming pipelines is slow and misses cross-layer regressions (e.g., silent black frames, broken AV1 OBU headers, stuck resize transitions, or dropped audio streams). Inspired by systems testbeds (*Salsify*, MMSys MoQ, Wolf CI), [host-rs/src/qa_suite.rs](../host-rs/src/qa_suite.rs) embeds a self-contained IETF QUIC v1 verification client (`kagami-host --qa-suite`) that deterministically validates **8 full-stack invariants** against a live `kagami-host` daemon in **`7.33 s`** with zero human interaction:
+Interactive streaming pipelines are prone to silent cross-layer regressions (e.g., black frames after codec switches, malformed AV1 OBU headers, stalled dynamic resizes, or dropped audio streams) that manual GUI inspection fails to catch reliably. We built a self-contained IETF QUIC v1 verification harness (`--qa-suite`) that deterministically checks eight end-to-end invariants against a live host daemon in `7.33 s`:
 
-```text
-=== Kagami Zero-Human Full-Stack E2E QA Suite (127.0.0.1:48910) ===
-[PASS 1/8] QUIC Handshake & Catalog (6 apps, RTT=0.08 ms)
-[PASS 2/8] HEVC + 32-ROI + ST-444 E2E (rx=105f, dec=105f, nonBlack=100.0%, st444_tiles=817, kf=39ms)
-[PASS 4/8] Interactive Input Plane (0x02) -> Live Pixel Verification (csum 32084748 -> 32080298)
-[PASS 3/8] Hardware AV1 OBU E2E (rx=72f, dec=72f, nonBlack=100.0%, seqHdr=true)
-[PASS 5/8] Headless Wayland + Live Retina Resize (1280x720 -> 1920x1080@2x) + Opus Audio (48kHz stereo OK, pkts=150)
-[PASS 7/8] Cross-Layer Congestion & Gilbert-Elliott RS-FEC Feedback (state=overusing, video_br=9043kbps, fec=38%)
-[PASS 6/8] Reconnect Cached IDR Instant Replay (first_idr=0.5 ms < 500 ms)
-[PASS 8/8] Clean StopSession Teardown (active_session=None, 0% GPU)
-=== ALL 8/8 ZERO-HUMAN E2E QA SCENARIOS PASSED in 7.33s ===
-```
-
-Every media scenario decodes the real QUIC-received hardware bitstreams with `ffmpeg` (verifying `>= 80%` non-black pixels and frame checksum mutations across injected `0x02` mouse/click events), round-trips live ST-444 QOI-CbCr wire payloads tile-by-tile, validates live Wayland `ResizeSession(1920, 1080, 2.0)` + 48 kHz Opus audio delivery, and asserts `< 500 ms` cached IDR reconnect and `0%` GPU session teardown.
+| # | Automated Invariant Verified Over Live QUIC v1 | Measured Outcome on AMD 780M |
+|---|---|---|
+| 1 | TLS 1.3 handshake, app catalog enumeration, and RTT probe | `6` apps, `RTT = 0.08 ms` |
+| 2 | Live HEVC + 32-ROI + ST-444 bitstream `ffmpeg` decode & tile roundtrip | `105/105` frames, `100.0%` non-black, `817` ST-444 tiles, IDR `39 ms` |
+| 3 | Live hardware AV1 OBU Sequence Header check + IVF-wrapped `ffmpeg` decode | `72/72` frames, `100.0%` non-black, `OBU_SEQ_HDR = true` |
+| 4 | Closed-loop `0x02` binary pointer/click injection → decoded pixel checksum delta | Frame checksum mutated (`32084748 → 32080298`) |
+| 5 | Headless Wayland desktop + live Retina `ResizeSession(1920, 1080, 2.0)` + Opus | Output `1920×1080 @ 2.0×`, `48 kHz` stereo OK, `150` Opus packets |
+| 6 | Detach + fresh QUIC connection re-attach cached IDR latency (`< 500 ms`) | First IDR replayed in `0.5 ms` |
+| 7 | Synthetic 5% burst-loss feedback ($L_b = 3.0$) → congestion & RS-FEC adaptation | `state = overusing`, `video_br = 9,043 kbps`, `fec = 38%` |
+| 8 | Clean `StopSession` teardown and zero residual GPU allocation | `active_session = None`, `0%` GPU |
 
 ---
 
-## 7. Real-World Systems Lessons & Engineering Pitfalls
+## 8. Implementation Experience and Limitations
 
-1. **AMD RDNA3 Multi-Plane DCC `DRM_PRIME_2` Import**: Passing a DRM fourcc (`XR24`) in `VADRMPRIMESurfaceDescriptor.fourcc` or omitting plane 1 (DCC metadata) causes silent `vaCreateSurfaces` failure; splitting `VA_FOURCC_BGRX` vs `DRM_FORMAT_XRGB8888`, querying true GEM BO size via `lseek(fd, 0, SEEK_END)`, and forwarding all `n_planes` enables clean zero-copy VA-API import.
-2. **KDE 6 Fractional Scaling Phase Offset (`2560×1600 @ 1.75×`)**: `RemoteDesktop.NotifyPointerMotionAbsolute` expects KWin's *logical* stream coordinates (`1463×914`), not physical PipeWire buffer dimensions (`2560×1600`), causing a subtle progressive cursor phase offset if mismatched.
-3. **KDE 6 XDG Portal Persistence & Lock Screen Traps**: `ScreenCast.SelectSources` rejects `persist_mode`/`restore_token` on combined sessions (`Remote desktop sessions cannot persist`); tokens belong exclusively on `RemoteDesktop.SelectDevices`. Furthermore, `kscreenlocker` silently outputs pure black PipeWire frames with zero error, requiring upfront `org.freedesktop.ScreenSaver.GetActive` detection.
-4. **Apple `Network.framework` 512 Uni-Stream Exhaustion**: Opening a new QUIC unidirectional stream per keyframe exhausts Apple's default stream credit window after ~20 minutes; switching to a single persistent video uni-stream (rotated only on real congestion lag) + `initialMaxStreamsUnidirectional = 65535` eliminates mid-session freezes permanently.
-5. **QUIC Control Starvation by Full-Frame Lossless Bursts**: Emitting uncompressed 2–5 MiB full-frame 2K PNGs starved `Ping/Pong` RTT to ~100 ms until replaced by bounded ST-444 chroma patches (`<= 180 KiB`) + Priority-100 control stream scheduling.
+**Systems Pitfalls Encountered.** Five subtle OS and driver interactions materially impacted real-world stability: (1) *RDNA3 Multi-Plane DCC Import*: passing DRM fourcc `XR24` in `VADRMPRIMESurfaceDescriptor.fourcc` or omitting DCC Plane 1 causes silent `vaCreateSurfaces` failure; splitting `VA_FOURCC_BGRX` vs. `DRM_FORMAT_XRGB8888` and querying true GEM BO sizes via `lseek` resolves it. (2) *Fractional Scaling Coordinate Phase*: KDE KWin `RemoteDesktop.NotifyPointerMotionAbsolute` expects logical stream coordinates (`1463×914` at `1.75×` on `2560×1600`) rather than physical PipeWire dimensions. (3) *XDG Portal Persistence & Lock Screens*: `ScreenCast.SelectSources` rejects `persist_mode` on combined sessions (tokens belong strictly on `RemoteDesktop.SelectDevices`), and `kscreenlocker` emits silent black frames requiring upfront `ScreenSaver.GetActive` checks. (4) *QUIC Stream Credit Exhaustion*: opening per-keyframe unidirectional streams exhausts Apple `Network.framework`'s 512-stream window within ~20 minutes; a single persistent video stream eliminates mid-session stalls. (5) *Control Starvation*: unbounded 2–5 MiB full-frame lossless PNG bursts previously inflated RTT to `~100 ms` until replaced by bounded ST-444 chroma patches (`<= 180 KiB`) and Priority-100 control scheduling.
+
+**Limitations and Future Work.** While embedded headless sessions support zero-copy DMA-BUF, 32-ROI, ST-444, and `wp_cursor_shape_v1`, live desktop portal capture currently runs with `cursor_mode=1` without custom cursor bitmap extraction (`SPA_META_Cursor` via `libpipewire`). Extending ST-444 textures to `rg16Unorm` with `VAProfileHEVCMain10` (`P010`) and Metal `rgba16Float` EDR rendering is a direct path to 10-bit PQ HDR support. Finally, the platform-agnostic Swift transport core readily supports future iPadOS/iOS touch and controller frontends without protocol modification.
 
 ---
 
-## 8. Limitations & Open Engineering Frontiers
+## 9. Conclusion
 
-- **Live KDE Desktop ST-444 & Cursor Bitmap Metadata**: While embedded headless sessions already leverage zero-copy DMA-BUF, hardware ROI, ST-444, and `wp_cursor_shape_v1`, the `live-desktop` KDE portal path currently uses zero-copy PipeWire DMA-BUF + `cursor_mode=1` (0 ms local cursor without custom KDE bitmap sync); reading `SPA_META_Cursor` directly via `libpipewire` would add full custom cursor bitmaps on KDE too.
-- **10-Bit HDR (`P010`) Extension**: Both AMD VCN 4.0 (`VAProfileHEVCMain10`) and Apple M5 Liquid Retina XDR support 10-bit PQ HDR; extending ST-444 chroma textures to `rg16Unorm` + `rgba16Float` Metal EDR rendering is a natural next step.
-- **Mobile & Touch Projection**: `StreamCore` is already platform-agnostic Swift; wrapping it in an iPadOS/iOS touch + game-controller UI requires zero protocol changes.
+We presented **Kagami**, an interactive remote application projection system that breaks the traditional trade-off between remote desktop typography fidelity and game-streaming latency. By pairing real-time `64×64` semantic classification and 32-region VA-API hardware ROI with scroll-aware ST-444 chroma fusion, zero-bandwidth static frame skipping, multi-plane DCC zero-copy compositing, rootless atlas multi-windowing, and Gilbert-Elliott burst-aware QUIC FEC, Kagami matches the hardware encode latency floor of dedicated 3D game streamers while delivering `23.4×–95.1×` lower text reconstruction error, `58×–107×` lower static idle bandwidth, `2.21×–3.71×` lower bitrate than dual-stream `AVC444v2`, `0.0 ms` local 120 Hz cursors, and `11.6×–62.5×` fewer stalls under wireless burst loss.
 
 ---
 
-## Reproduction Commands
+## References
 
-```bash
-# 1. Host unit tests & built-in silicon benchmarks (Linux host with VA-API + wlroots-0.20)
-cd host-rs
-cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test
-cargo build --release
-./target/release/kagami-host --bench-st444
-./target/release/kagami-host --bench-dmabuf
-./target/release/kagami-host --bench-fec
-./target/release/kagami-host --bench-transport
-./target/release/kagami-host --qa-suite     # Runs all 8 zero-human full-stack E2E tests against live daemon
-
-# 2. Full KagamiBench bitstream PSNR/SSIM suite, SVG charts & EN/ZH PDF reports
-python3 bench/run_kagami_bench.py host-rs/target/release/kagami-host bench/results.json
-python3 bench/generate_figures.py
-python3 docs/build_pdfs.py
-
-# 3. Native Apple client verification (macOS 14+, Swift 6+)
-cd client-apple
-swift format lint --strict --configuration .swift-format --recursive Sources Tests Package.swift
-swift test
-./scripts/bundle-mac-app.sh /Applications/Kagami.app
-```
+1. Microsoft Corporation. *[MS-RDPEGFX]: Remote Desktop Protocol: Graphics Pipeline Extension (AVC444v2)*, Open Specifications Documentation, 2024.
+2. Amazon Web Services. *Amazon DCV (formerly NICE DCV): High-Performance Remote Display Protocol Technical Overview*, 2024.
+3. Citrix Systems. *HDX Thinwire Plus and Selective H.264/H.265 Build-to-Lossless Architecture*, Technical Whitepaper, 2023.
+4. HP Inc. *HP Anyware PCoIP Ultra Protocol Technical Overview*, 2024.
+5. AnyDesk Software GmbH. *DeskRT Low-Latency Interactive Desktop Codec Architecture*, 2023.
+6. LizardByte. *Sunshine & Moonlight: Self-Hosted Hardware-Accelerated Game Streaming*, 2025.
+7. Games on Whales. *Wolf: Headless Wayland Streaming Server with Zero-Copy DMA-BUF Capture*, 2025.
+8. Xpra Project. *Xpra: Multi-Platform Persistent Rootless Application Forwarding and Scroll Encoding*, 2025.
+9. M. Stoeckl. *Waypipe: Transparent Proxy for Wayland Applications*, 2024.
+10. J. Iyengar and M. Thomson. *QUIC: A UDP-Based Multiplexed and Secure Transport*, IETF RFC 9000, May 2021.
+11. T. Pauly, E. Kinnear, and D. Schinazi. *An Unreliable Datagram Extension to QUIC*, IETF RFC 9221, March 2022.
+12. S. Fouladi, J. Emmons, E. Orbay, C. Wu, R. S. Wahby, and K. Winstein. *Salsify: Low-Latency Network Video through Tighter Integration between a Video Codec and a Transport Protocol*, USENIX NSDI, 2018.
+13. S. Holmer, H. Lundin, G. Carlucci, L. De Cicco, and S. Mascolo. *A Google Congestion Control Algorithm for Real-Time Communication*, IETF draft-ietf-rmcat-gcc, 2017.
+14. E. N. Gilbert. *Capacity of a Burst-Noise Channel*, Bell System Technical Journal, 39(5):1253–1265, 1960; E. O. Elliott, *Estimates of Error Rates for Codes on Burst-Noise Channels*, BSTJ, 42(5):1977–1997, 1963.
+15. X. Zhang et al. *EyeNexus: Content- and Gaze-Aware Region-of-Interest Interactive Cloud Streaming*, ACM MMSys, 2025.

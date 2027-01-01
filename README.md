@@ -1,15 +1,17 @@
 # Kagami (鏡) — Native Cloud App Engine
 
+[English](README.md) | [**简体中文**](README.zh-CN.md)
+
 > A **headless, window-level, ultra-low-latency Cloud App projection engine（原生云 App 引擎）** that projects Linux desktop apps, visual novels, strategy games, and 3D FPS titles directly onto your Mac as native windows — combining **Embedded `wlroots-0.20` Zero-Copy DMA-BUF**, **ST-444 Selective 4:4:4 Chroma Fusion + 32-Region VA-API Hardware ROI**, **AV1 Screen Content Coding & HEVC**, **0 ms Local 120 Hz Hardware Cursor**, **Cross-Host `CVDisplayLink` VSync PLL**, and **Gilbert-Elliott Burst-Loss Adaptive Reed-Solomon `GF(2^8)` FEC** over **IETF QUIC v1**.
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![Technical Report (EN PDF)](https://img.shields.io/badge/Report_EN-PDF-C84B31.svg)](docs/Kagami_Technical_Report_EN.pdf) [![技术报告 (中文 PDF)](https://img.shields.io/badge/中文报告-PDF-1F6F54.svg)](docs/Kagami_Technical_Report_ZH.pdf) [![Markdown Docs](https://img.shields.io/badge/Docs-EN_%7C_中文-374151.svg)](docs/TECHNICAL_REPORT.md)
 
 ## Technical Reports (English & 中文)
 
-| Language | Vector PDF (GitHub Viewable / Print-Ready) | Markdown Source |
+| Language | Vector PDF (Academic Preprint Layout) | Markdown Source |
 |---|---|---|
-| **English** | **[Kagami_Technical_Report_EN.pdf](docs/Kagami_Technical_Report_EN.pdf)** (14 pp., embedded vector SVG figures & MathML) | [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md) |
-| **简体中文** | **[Kagami_Technical_Report_ZH.pdf](docs/Kagami_Technical_Report_ZH.pdf)** (13 页，内嵌矢量图与公式排版) | [docs/TECHNICAL_REPORT.zh-CN.md](docs/TECHNICAL_REPORT.zh-CN.md) |
+| **English** | **[Kagami_Technical_Report_EN.pdf](docs/Kagami_Technical_Report_EN.pdf)** (13 pp., vector SVG figures & MathML) | [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md) |
+| **简体中文** | **[Kagami_Technical_Report_ZH.pdf](docs/Kagami_Technical_Report_ZH.pdf)** (12 页，矢量图表与公式排版) | [docs/TECHNICAL_REPORT.zh-CN.md](docs/TECHNICAL_REPORT.zh-CN.md) |
 
 > Regenerate both PDFs locally from the Markdown sources & SVG benchmarks via `python3 docs/build_pdfs.py`.
 

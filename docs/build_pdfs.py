@@ -2,12 +2,14 @@
 # Copyright 2026 NolanHo
 # SPDX-License-Identifier: Apache-2.0
 """
-Builds publication-grade English and Chinese PDF Technical Reports from
+Builds publication-grade academic English and Chinese PDF Technical Reports from
 `docs/TECHNICAL_REPORT.md` and `docs/TECHNICAL_REPORT.zh-CN.md` using
 headless Google Chrome with:
-  - Editorial Washi & Vermilion paged-media CSS (@page running headers + page numbers)
-  - Crisp vector inline SVGs (Fig 1-6 + bespoke localized Architecture SVG)
-  - Native Chromium MathML rendering for all display & inline LaTeX equations
+  - Classic LaTeX / arXiv / USENIX academic typography (centered title & abstract,
+    italic running header, centered page numbers, booktabs rules, numbered equations)
+  - Zero repository URLs or marketing chrome inside the paper
+  - Crisp vector inline SVGs (Fig 1-6 + localized architecture schematic)
+  - Native Chromium MathML for all display equations & crisp HTML math inline
 """
 
 import html
@@ -20,171 +22,175 @@ from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
-FIG_DIR = DOCS / "figures"
-
 CHROME_BIN = "/usr/bin/google-chrome"
 
 
 def render_architecture_svg(lang: str) -> str:
-    """Publication-grade vector architecture diagram replacing the Mermaid block in PDFs."""
+    """Clean black/slate/crimson academic block diagram replacing the Mermaid block."""
     if lang == "zh":
-        t_host = "Linux 主机 (AMD Ryzen 7 8840HS + Radeon 780M VCN 4.0)"
+        t_host = "Linux 主机端 (AMD Ryzen 7 8840HS / Radeon 780M VCN 4.0)"
         t_wire = "5 GHz Wi-Fi 6 · QUIC v1"
-        t_client = "macOS 客户端 (Apple M5 + 120 Hz Liquid Retina XDR)"
-        n_app = ("Linux / Wine / Steam", "云应用沙箱 (0% 待机 GPU)")
+        t_client = "macOS 客户端 (Apple M5 / 120 Hz Liquid Retina XDR)"
+        n_app = ("Linux / Wine 应用", "无头隔离沙箱 (0% 待机 GPU)")
         n_comp = ("内嵌 wlroots-0.20 合成器", "多平面 DCC DMA-BUF + 图集")
-        n_enc = ("直连 libva + libavcodec", "HEVC / AV1 SCC · 32-ROI")
-        n_cls = ("语义分类 + 滚动 ST-444", "64x64 · QOI-CbCr · 静态跳帧")
+        n_enc = ("直连 libva + libavcodec", "HEVC / AV1 SCC · 32 区域 ROI")
+        n_cls = ("语义分类 + 滚动 ST-444", "64x64 瓦片 · QOI-CbCr · 跳帧")
         n_sched = ("跨层 QUIC 调度器", "mini-GCC + Gilbert-Elliott RS-FEC")
-        n_ctrl = ("0x01/0x02 控制与输入面", "Priority-100 · 光标形态 / 剪贴板 / 窗口")
-        n_rx = ("Swift StreamCore", "零第三方依赖 · QUIC + RS-FEC 解码")
-        n_vt = ("VideoToolbox 硬解", "HEVC / AV1 (1.56 ms)")
-        n_st = ("St444Decoder + 显存平移", "MTLBlitCommandEncoder")
+        n_ctrl = ("0x01/0x02 控制与输入面", "Priority-100 · 光标 / 剪贴板 / 窗口")
+        n_rx = ("Swift 传输核心", "QUIC v1 + 柯西 RS-FEC 解码")
+        n_vt = ("VideoToolbox 硬件解码", "HEVC / AV1 (1.56 ms)")
+        n_st = ("ST-444 解码 + 显存平移", "MTLBlitCommandEncoder")
         n_mtl = ("单 Pass Metal 4:4:4 融合", "BT.709 + UV 裁剪 (< 0.05 ms)")
-        n_win = ("原生 NSWindow 多窗口", "1:1 Retina + 0 ms 光标")
-        n_pll = ("CVDisplayLink 120 Hz VSync PLL", "2.0 ms 相位锁定 + 突发丢包反馈")
+        n_win = ("原生 NSWindow 多窗口", "1:1 高 DPI + 0 ms 光标")
+        n_pll = ("CVDisplayLink 120 Hz PLL", "2.0 ms 相位锁定 + 突发反馈")
         lbl_dma = "DRM_PRIME_2"
         lbl_wire_m = "0x10 / 0x20 FEC"
         lbl_wire_c = "0x01/0x02 可靠流"
     else:
-        t_host = "Linux Host (AMD Ryzen 7 8840HS + Radeon 780M VCN 4.0)"
+        t_host = "Linux Host (AMD Ryzen 7 8840HS / Radeon 780M VCN 4.0)"
         t_wire = "5 GHz Wi-Fi 6 · QUIC v1"
-        t_client = "macOS Client (Apple M5 + 120 Hz Liquid Retina XDR)"
-        n_app = ("Linux / Wine / Steam", "Headless Sandbox (0% GPU)")
-        n_comp = ("Embedded wlroots-0.20", "DCC DMA-BUF + Atlas")
-        n_enc = ("Direct libva + libavcodec", "HEVC / AV1 SCC · 32-ROI")
+        t_client = "macOS Client (Apple M5 / 120 Hz Liquid Retina XDR)"
+        n_app = ("Linux / Wine App", "Headless Sandbox (0% Idle GPU)")
+        n_comp = ("Embedded wlroots-0.20", "Multi-Plane DCC DMA-BUF + Atlas")
+        n_enc = ("Direct libva + libavcodec", "HEVC / AV1 SCC · 32-Region ROI")
         n_cls = ("Classifier + Scroll ST-444", "64x64 · QOI-CbCr · Idle Skip")
         n_sched = ("Cross-Layer QUIC Scheduler", "mini-GCC + Gilbert-Elliott RS-FEC")
-        n_ctrl = ("0x01/0x02 Control & Input", "Priority-100 · Cursor / Clipboard / WM")
-        n_rx = ("Swift StreamCore", "Zero-Dep QUIC + RS-FEC Decoder")
+        n_ctrl = ("0x01/0x02 Control & Input", "Priority-100 · Cursor / WM / Clip")
+        n_rx = ("Swift Transport Core", "QUIC v1 + Cauchy RS-FEC Decoder")
         n_vt = ("VideoToolbox HW Decode", "HEVC / AV1 (1.56 ms)")
-        n_st = ("St444Decoder + GPU Shift", "MTLBlitCommandEncoder")
-        n_mtl = ("Metal BT.709 4:4:4 Fusion", "Single-Pass + UV (< 0.05 ms)")
-        n_win = ("Native NSWindow / Rootless", "1:1 Retina + 0 ms Cursor")
-        n_pll = ("CVDisplayLink 120 Hz VSync PLL", "2.0 ms Phase Lock + Burst Telemetry")
+        n_st = ("ST-444 Decoder + GPU Shift", "MTLBlitCommandEncoder")
+        n_mtl = ("Single-Pass Metal 4:4:4", "BT.709 + Atlas UV (< 0.05 ms)")
+        n_win = ("Native NSWindow / Rootless", "1:1 HiDPI + 0 ms Cursor")
+        n_pll = ("CVDisplayLink 120 Hz PLL", "2.0 ms Phase Lock + Burst Stats")
         lbl_dma = "DRM_PRIME_2"
         lbl_wire_m = "0x10 / 0x20 FEC"
         lbl_wire_c = "0x01/0x02 Pri-100"
 
-    def box(x, y, w, h, title, sub, fill="#FFFFFF", stroke="#CBD5E1", accent=None):
-        s = [f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="6" fill="{fill}" stroke="{stroke}" stroke-width="1.2"/>']
-        if accent:
-            s.append(f'<rect x="{x}" y="{y}" width="4" height="{h}" rx="2" fill="{accent}"/>')
-        tx = x + (11 if accent else 8)
-        s.append(f'<text x="{tx}" y="{y+16}" class="bt">{html.escape(title)}</text>')
-        s.append(f'<text x="{tx}" y="{y+29}" class="bs">{html.escape(sub)}</text>')
-        return "\n  ".join(s)
+    def box(x, y, w, h, title, sub, fill="#FFFFFF", stroke="#475569", lw="1.0"):
+        return "\n  ".join([
+            f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="3" fill="{fill}" stroke="{stroke}" stroke-width="{lw}"/>',
+            f'<text x="{x+7}" y="{y+15}" class="bt">{html.escape(title)}</text>',
+            f'<text x="{x+7}" y="{y+27.5}" class="bs">{html.escape(sub)}</text>',
+        ])
 
-    return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 284" width="760" height="284">
+    return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 278" width="760" height="278">
   <defs>
-    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 10 5 L 0 8.8 z" fill="#334155"/>
     </marker>
-    <marker id="arrR" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#C84B31"/>
+    <marker id="arrR" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 10 5 L 0 8.8 z" fill="#B91C1C"/>
     </marker>
   </defs>
   <style>
-    .hdr {{ font: 700 10px "Noto Sans CJK SC", "Noto Sans", sans-serif; fill: #111827; }}
-    .whdr {{ font: 700 8.5px "Noto Sans CJK SC", "Noto Sans", sans-serif; fill: #1F6F54; }}
-    .bt {{ font: 600 8.7px "Noto Sans CJK SC", "Noto Sans", sans-serif; fill: #111827; }}
-    .bs {{ font: 400 7.4px "Noto Sans CJK SC", "Noto Sans", sans-serif; fill: #64748B; }}
-    .lbl {{ font: 600 7.4px "Noto Sans Mono", monospace; fill: #475569; }}
+    .hdr {{ font: 600 9.6px "Noto Sans CJK SC", "Noto Sans", sans-serif; fill: #111827; }}
+    .whdr {{ font: 600 8.4px "Noto Sans CJK SC", "Noto Sans", sans-serif; fill: #0F766E; }}
+    .bt {{ font: 600 8.6px "Noto Sans CJK SC", "Noto Sans", sans-serif; fill: #111827; }}
+    .bs {{ font: 400 7.4px "Noto Sans CJK SC", "Noto Sans", sans-serif; fill: #4B5563; }}
+    .lbl {{ font: 500 7.3px "Noto Sans Mono", monospace; fill: #334155; }}
   </style>
-  <rect width="760" height="284" rx="8" fill="#FFFFFF"/>
+  <rect width="760" height="278" fill="#FFFFFF"/>
 
-  <!-- Host Zone -->
-  <rect x="10" y="10" width="330" height="264" rx="8" fill="#FAF9F6" stroke="#E2E8F0" stroke-width="1.2"/>
-  <text x="20" y="27" class="hdr">{html.escape(t_host)}</text>
-  {box(20, 36, 148, 38, n_app[0], n_app[1], stroke="#CBD5E1")}
-  {box(182, 36, 148, 38, n_comp[0], n_comp[1], stroke="#C84B31", accent="#C84B31")}
-  {box(20, 96, 148, 38, n_enc[0], n_enc[1], stroke="#C84B31", accent="#C84B31")}
-  {box(182, 96, 148, 38, n_cls[0], n_cls[1], stroke="#1F6F54", accent="#1F6F54")}
-  {box(20, 158, 310, 38, n_sched[0], n_sched[1], fill="#FFF7F5", stroke="#C84B31", accent="#C84B31")}
-  {box(20, 220, 310, 38, n_ctrl[0], n_ctrl[1], fill="#F0FDF4", stroke="#1F6F54", accent="#1F6F54")}
+  <rect x="8" y="8" width="332" height="262" rx="4" fill="#FAFAFA" stroke="#94A3B8" stroke-width="1.0" stroke-dasharray="4,2"/>
+  <text x="18" y="24" class="hdr">{html.escape(t_host)}</text>
+  {box(18, 34, 150, 36, n_app[0], n_app[1])}
+  {box(180, 34, 150, 36, n_comp[0], n_comp[1], stroke="#B91C1C", lw="1.2")}
+  {box(18, 94, 150, 36, n_enc[0], n_enc[1], stroke="#B91C1C", lw="1.2")}
+  {box(180, 94, 150, 36, n_cls[0], n_cls[1], stroke="#0F766E", lw="1.2")}
+  {box(18, 156, 312, 36, n_sched[0], n_sched[1], fill="#FEF2F2", stroke="#B91C1C", lw="1.2")}
+  {box(18, 218, 312, 36, n_ctrl[0], n_ctrl[1], fill="#F0FDFA", stroke="#0F766E", lw="1.1")}
 
-  <!-- Wire Divider -->
-  <rect x="350" y="10" width="60" height="264" rx="8" fill="#F0FDF4" stroke="#BBF7D0" stroke-dasharray="4,3"/>
-  <text x="380" y="142" transform="rotate(-90 380 142)" text-anchor="middle" class="whdr">{html.escape(t_wire)}</text>
+  <rect x="350" y="8" width="60" height="262" rx="4" fill="#F8FAFC" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+  <text x="380" y="139" transform="rotate(-90 380 139)" text-anchor="middle" class="whdr">{html.escape(t_wire)}</text>
 
-  <!-- Client Zone -->
-  <rect x="420" y="10" width="330" height="264" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.2"/>
-  <text x="430" y="27" class="hdr">{html.escape(t_client)}</text>
-  {box(430, 36, 310, 38, n_rx[0], n_rx[1], stroke="#1F6F54", accent="#1F6F54")}
-  {box(430, 96, 148, 38, n_vt[0], n_vt[1], stroke="#CBD5E1")}
-  {box(592, 96, 148, 38, n_st[0], n_st[1], stroke="#C84B31", accent="#C84B31")}
-  {box(430, 158, 148, 38, n_mtl[0], n_mtl[1], fill="#FFF7F5", stroke="#C84B31", accent="#C84B31")}
-  {box(592, 158, 148, 38, n_win[0], n_win[1], stroke="#1F6F54", accent="#1F6F54")}
-  {box(430, 220, 310, 38, n_pll[0], n_pll[1], fill="#EFF6FF", stroke="#60A5FA", accent="#3B82F6")}
+  <rect x="420" y="8" width="332" height="262" rx="4" fill="#FAFAFA" stroke="#94A3B8" stroke-width="1.0" stroke-dasharray="4,2"/>
+  <text x="430" y="24" class="hdr">{html.escape(t_client)}</text>
+  {box(430, 34, 312, 36, n_rx[0], n_rx[1], stroke="#0F766E", lw="1.1")}
+  {box(430, 94, 150, 36, n_vt[0], n_vt[1])}
+  {box(592, 94, 150, 36, n_st[0], n_st[1], stroke="#B91C1C", lw="1.2")}
+  {box(430, 156, 150, 36, n_mtl[0], n_mtl[1], fill="#FEF2F2", stroke="#B91C1C", lw="1.2")}
+  {box(592, 156, 150, 36, n_win[0], n_win[1], stroke="#0F766E", lw="1.1")}
+  {box(430, 218, 312, 36, n_pll[0], n_pll[1], fill="#EFF6FF", stroke="#3B82F6", lw="1.1")}
 
-  <!-- Host Arrows -->
-  <line x1="168" y1="55" x2="180" y2="55" stroke="#475569" stroke-width="1.3" marker-end="url(#arr)"/>
-  <path d="M 225 74 L 225 84 L 94 84 L 94 94" fill="none" stroke="#C84B31" stroke-width="1.3" marker-end="url(#arrR)"/>
-  <text x="148" y="81" text-anchor="middle" class="lbl" style="fill:#C84B31">{lbl_dma}</text>
-  <line x1="256" y1="74" x2="256" y2="94" stroke="#475569" stroke-width="1.3" marker-end="url(#arr)"/>
-  <line x1="94" y1="134" x2="94" y2="156" stroke="#475569" stroke-width="1.3" marker-end="url(#arr)"/>
-  <line x1="256" y1="134" x2="256" y2="156" stroke="#475569" stroke-width="1.3" marker-end="url(#arr)"/>
+  <line x1="168" y1="52" x2="178" y2="52" stroke="#334155" stroke-width="1.1" marker-end="url(#arr)"/>
+  <path d="M 225 70 L 225 81 L 93 81 L 93 92" fill="none" stroke="#B91C1C" stroke-width="1.2" marker-end="url(#arrR)"/>
+  <text x="148" y="78" text-anchor="middle" class="lbl" style="fill:#B91C1C">{lbl_dma}</text>
+  <line x1="255" y1="70" x2="255" y2="92" stroke="#334155" stroke-width="1.1" marker-end="url(#arr)"/>
+  <line x1="93" y1="130" x2="93" y2="154" stroke="#334155" stroke-width="1.1" marker-end="url(#arr)"/>
+  <line x1="255" y1="130" x2="255" y2="154" stroke="#334155" stroke-width="1.1" marker-end="url(#arr)"/>
 
-  <!-- Cross-Wire Arrows -->
-  <path d="M 330 177 L 344 177 L 344 55 L 428 55" fill="none" stroke="#C84B31" stroke-width="1.5" marker-end="url(#arrR)"/>
-  <text x="380" y="48" text-anchor="middle" class="lbl" style="fill:#C84B31">{lbl_wire_m}</text>
-  <line x1="330" y1="234" x2="428" y2="234" stroke="#1F6F54" stroke-width="1.3" marker-end="url(#arr)"/>
-  <text x="380" y="229" text-anchor="middle" class="lbl" style="fill:#1F6F54">{lbl_wire_c}</text>
-  <path d="M 430 248 L 336 248 L 336 196" fill="none" stroke="#3B82F6" stroke-width="1.3" stroke-dasharray="3,2" marker-end="url(#arr)"/>
+  <path d="M 330 174 L 344 174 L 344 52 L 428 52" fill="none" stroke="#B91C1C" stroke-width="1.3" marker-end="url(#arrR)"/>
+  <text x="380" y="45" text-anchor="middle" class="lbl" style="fill:#B91C1C">{lbl_wire_m}</text>
+  <line x1="330" y1="230" x2="428" y2="230" stroke="#0F766E" stroke-width="1.2" marker-end="url(#arr)"/>
+  <text x="380" y="225" text-anchor="middle" class="lbl" style="fill:#0F766E">{lbl_wire_c}</text>
+  <path d="M 430 245 L 336 245 L 336 194" fill="none" stroke="#3B82F6" stroke-width="1.1" stroke-dasharray="3,2" marker-end="url(#arr)"/>
 
-  <!-- Client Arrows -->
-  <path d="M 540 74 L 540 84 L 504 84 L 504 94" fill="none" stroke="#475569" stroke-width="1.3" marker-end="url(#arr)"/>
-  <path d="M 630 74 L 630 84 L 666 84 L 666 94" fill="none" stroke="#C84B31" stroke-width="1.3" marker-end="url(#arrR)"/>
-  <line x1="504" y1="134" x2="504" y2="156" stroke="#475569" stroke-width="1.3" marker-end="url(#arr)"/>
-  <path d="M 666 134 L 666 146 L 540 146 L 540 156" fill="none" stroke="#C84B31" stroke-width="1.3" marker-end="url(#arrR)"/>
-  <line x1="578" y1="177" x2="590" y2="177" stroke="#475569" stroke-width="1.3" marker-end="url(#arr)"/>
-  <line x1="666" y1="196" x2="666" y2="218" stroke="#3B82F6" stroke-width="1.3" marker-end="url(#arr)"/>
+  <path d="M 540 70 L 540 81 L 505 81 L 505 92" fill="none" stroke="#334155" stroke-width="1.1" marker-end="url(#arr)"/>
+  <path d="M 632 70 L 632 81 L 667 81 L 667 92" fill="none" stroke="#B91C1C" stroke-width="1.2" marker-end="url(#arrR)"/>
+  <line x1="505" y1="130" x2="505" y2="154" stroke="#334155" stroke-width="1.1" marker-end="url(#arr)"/>
+  <path d="M 667 130 L 667 143 L 540 143 L 540 154" fill="none" stroke="#B91C1C" stroke-width="1.2" marker-end="url(#arrR)"/>
+  <line x1="580" y1="174" x2="590" y2="174" stroke="#334155" stroke-width="1.1" marker-end="url(#arr)"/>
+  <line x1="667" y1="192" x2="667" y2="216" stroke="#3B82F6" stroke-width="1.1" marker-end="url(#arr)"/>
 </svg>'''
 
 
-# Handcrafted publication-grade native MathML for the 3 display equations in the report
-MATHML_BT709 = '''<div class="math-block"><math display="block" xmlns="http://www.w3.org/1998/Math/MathML">
-  <mtable columnalign="right left" rowspacing="0.6em" columnspacing="0.3em">
-    <mtr>
-      <mtd><mi>Y</mi></mtd>
-      <mtd><mo>=</mo><mn>0.2126</mn><msub><mi>R</mi><mn>420</mn></msub><mo>+</mo><mn>0.7152</mn><msub><mi>G</mi><mn>420</mn></msub><mo>+</mo><mn>0.0722</mn><msub><mi>B</mi><mn>420</mn></msub></mtd>
-    </mtr>
-    <mtr>
-      <mtd><mrow><mo>[</mo><mtable><mtr><mtd><msub><mi>R</mi><mn>444</mn></msub></mtd></mtr><mtr><mtd><msub><mi>G</mi><mn>444</mn></msub></mtd></mtr><mtr><mtd><msub><mi>B</mi><mn>444</mn></msub></mtd></mtr></mtable><mo>]</mo></mrow></mtd>
-      <mtd><mo>=</mo><msub><mi>clamp</mi><mrow><mo>[</mo><mn>0</mn><mo>,</mo><mn>1</mn><mo>]</mo></mrow></msub><mspace width="0.15em"/><mrow><mo>(</mo><mrow><mo>[</mo><mtable><mtr><mtd><mi>Y</mi></mtd></mtr><mtr><mtd><mi>Y</mi></mtd></mtr><mtr><mtd><mi>Y</mi></mtd></mtr></mtable><mo>]</mo></mrow><mo>+</mo><mrow><mo>[</mo><mtable><mtr><mtd><mn>0</mn></mtd><mtd><mn>1.5748</mn></mtd></mtr><mtr><mtd><mo>−</mo><mn>0.187324</mn></mtd><mtd><mo>−</mo><mn>0.468124</mn></mtd></mtr><mtr><mtd><mn>1.8556</mn></mtd><mtd><mn>0</mn></mtd></mtr></mtable><mo>]</mo></mrow><mrow><mo>[</mo><mtable><mtr><mtd><msub><mi>C</mi><mi>b</mi></msub><mo>−</mo><mn>0.5</mn></mtd></mtr><mtr><mtd><msub><mi>C</mi><mi>r</mi></msub><mo>−</mo><mn>0.5</mn></mtd></mtr></mtable><mo>]</mo></mrow><mo>)</mo></mrow></mtd>
-    </mtr>
-  </mtable>
-</math></div>'''
+MATHML_BT709 = '''<div class="eq-row">
+  <div class="eq-body"><math display="block" xmlns="http://www.w3.org/1998/Math/MathML">
+    <mtable columnalign="right left" rowspacing="0.55em" columnspacing="0.3em">
+      <mtr>
+        <mtd><mi>Y</mi></mtd>
+        <mtd><mo>=</mo><mn>0.2126</mn><msub><mi>R</mi><mn>420</mn></msub><mo>+</mo><mn>0.7152</mn><msub><mi>G</mi><mn>420</mn></msub><mo>+</mo><mn>0.0722</mn><msub><mi>B</mi><mn>420</mn></msub></mtd>
+      </mtr>
+      <mtr>
+        <mtd><mrow><mo>[</mo><mtable><mtr><mtd><msub><mi>R</mi><mn>444</mn></msub></mtd></mtr><mtr><mtd><msub><mi>G</mi><mn>444</mn></msub></mtd></mtr><mtr><mtd><msub><mi>B</mi><mn>444</mn></msub></mtd></mtr></mtable><mo>]</mo></mrow></mtd>
+        <mtd><mo>=</mo><msub><mi>clamp</mi><mrow><mo>[</mo><mn>0</mn><mo>,</mo><mn>1</mn><mo>]</mo></mrow></msub><mspace width="0.15em"/><mrow><mo>(</mo><mrow><mo>[</mo><mtable><mtr><mtd><mi>Y</mi></mtd></mtr><mtr><mtd><mi>Y</mi></mtd></mtr><mtr><mtd><mi>Y</mi></mtd></mtr></mtable><mo>]</mo></mrow><mo>+</mo><mrow><mo>[</mo><mtable><mtr><mtd><mn>0</mn></mtd><mtd><mn>1.5748</mn></mtd></mtr><mtr><mtd><mo>−</mo><mn>0.187324</mn></mtd><mtd><mo>−</mo><mn>0.468124</mn></mtd></mtr><mtr><mtd><mn>1.8556</mn></mtd><mtd><mn>0</mn></mtd></mtr></mtable><mo>]</mo></mrow><mrow><mo>[</mo><mtable><mtr><mtd><msub><mi>C</mi><mi>b</mi></msub><mo>−</mo><mn>0.5</mn></mtd></mtr><mtr><mtd><msub><mi>C</mi><mi>r</mi></msub><mo>−</mo><mn>0.5</mn></mtd></mtr></mtable><mo>]</mo></mrow><mo>)</mo></mrow></mtd>
+      </mtr>
+    </mtable>
+  </math></div>
+  <div class="eq-num">(1)–(2)</div>
+</div>'''
 
-MATHML_FEC_M = '''<div class="math-block"><math display="block" xmlns="http://www.w3.org/1998/Math/MathML">
-  <msup><mi>m</mi><mo>*</mo></msup><mo>=</mo>
-  <mo>⌈</mo>
-  <mi>k</mi><msub><mi>π</mi><mi>B</mi></msub>
-  <mo>+</mo>
-  <msub><mi>z</mi><mtext>tier</mtext></msub>
-  <msqrt><mrow><mi>k</mi><msub><mi>π</mi><mi>B</mi></msub><mo>(</mo><mn>1</mn><mo>−</mo><msub><mi>π</mi><mi>B</mi></msub><mo>)</mo><mo>(</mo><mn>2</mn><msub><mi>L</mi><mi>b</mi></msub><mo>−</mo><mn>1</mn><mo>)</mo></mrow></msqrt>
-  <mo>+</mo>
-  <mn>0.5</mn><msub><mi>L</mi><mi>b</mi></msub>
-  <mo>⌉</mo>
-</math></div>'''
+MATHML_FEC_M = '''<div class="eq-row">
+  <div class="eq-body"><math display="block" xmlns="http://www.w3.org/1998/Math/MathML">
+    <msup><mi>m</mi><mo>*</mo></msup><mo>=</mo>
+    <mo>⌈</mo>
+    <mi>k</mi><msub><mi>π</mi><mi>B</mi></msub>
+    <mo>+</mo>
+    <msub><mi>z</mi><mtext>tier</mtext></msub>
+    <msqrt><mrow><mi>k</mi><msub><mi>π</mi><mi>B</mi></msub><mo>(</mo><mn>1</mn><mo>−</mo><msub><mi>π</mi><mi>B</mi></msub><mo>)</mo><mo>(</mo><mn>2</mn><msub><mi>L</mi><mi>b</mi></msub><mo>−</mo><mn>1</mn><mo>)</mo></mrow></msqrt>
+    <mo>+</mo>
+    <mn>0.5</mn><msub><mi>L</mi><mi>b</mi></msub>
+    <mo>⌉</mo>
+  </math></div>
+  <div class="eq-num">(3)</div>
+</div>'''
 
-MATHML_RATE_SPLIT = '''<div class="math-block"><math display="block" xmlns="http://www.w3.org/1998/Math/MathML">
-  <msub><mi>R</mi><mi>v</mi></msub><mo>=</mo>
-  <mo>⌊</mo><mfrac><msub><mi>B</mi><mtext>gcc</mtext></msub><mrow><mn>1</mn><mo>+</mo><msup><mi>m</mi><mo>*</mo></msup><mo>/</mo><mi>k</mi></mrow></mfrac><mo>⌋</mo>
-  <mo>,</mo><mspace width="2em"/>
-  <msub><mi>R</mi><mi>f</mi></msub><mo>=</mo><msub><mi>B</mi><mtext>gcc</mtext></msub><mo>−</mo><msub><mi>R</mi><mi>v</mi></msub>
-</math></div>'''
+MATHML_RATE_SPLIT = '''<div class="eq-row">
+  <div class="eq-body"><math display="block" xmlns="http://www.w3.org/1998/Math/MathML">
+    <msub><mi>R</mi><mi>v</mi></msub><mo>=</mo>
+    <mo>⌊</mo><mfrac><msub><mi>B</mi><mtext>gcc</mtext></msub><mrow><mn>1</mn><mo>+</mo><msup><mi>m</mi><mo>*</mo></msup><mo>/</mo><mi>k</mi></mrow></mfrac><mo>⌋</mo>
+    <mo>,</mo><mspace width="2em"/>
+    <msub><mi>R</mi><mi>f</mi></msub><mo>=</mo><msub><mi>B</mi><mtext>gcc</mtext></msub><mo>−</mo><msub><mi>R</mi><mi>v</mi></msub>
+  </math></div>
+  <div class="eq-num">(4)</div>
+</div>'''
 
 
 INLINE_MATH_MAP = {
     r"\Delta\text{QP} \approx -14": "ΔQP ≈ −14",
     r"R_v + R_f \le B_{\text{gcc}}": "<i>R</i><sub>v</sub> + <i>R</i><sub>f</sub> ≤ <i>B</i><sub>gcc</sub>",
-    r"\text{MSE Ratio} = 10^{\Delta\text{PSNR}/10}": "MSE Ratio = 10<sup>ΔPSNR / 10</sup>",
+    r"R_v": "<i>R</i><sub>v</sub>",
+    r"R_f": "<i>R</i><sub>f</sub>",
+    r"\text{MSE Ratio} = 10^{\Delta\text{PSNR}/10}": "MSE Ratio = 10<sup>ΔPSNR/10</sup>",
+    r"\text{MSE}^{-1} = 10^{\Delta\text{PSNR}/10}": "MSE<sup>−1</sup> = 10<sup>ΔPSNR/10</sup>",
+    r"\text{MSE}^{-1}": "MSE<sup>−1</sup>",
     r"L_b=3": "<i>L</i><sub>b</sub> = 3",
+    r"L_b = 3.0": "<i>L</i><sub>b</sub> = 3.0",
     r"L_b=1.2": "<i>L</i><sub>b</sub> = 1.2",
     r"L_b=3.0": "<i>L</i><sub>b</sub> = 3.0",
     r"L_b=4.0": "<i>L</i><sub>b</sub> = 4.0",
     r"L_b": "<i>L</i><sub>b</sub>",
+    r"\pi_B": "π<sub>B</sub>",
     r"O(\text{dirty area})": "<i>O</i>(dirty area)",
     r"|\Delta Y| \ge 28": "|Δ<i>Y</i>| ≥ 28",
     r"|\Delta(R-G)| \ge 22": "|Δ(<i>R</i> − <i>G</i>)| ≥ 22",
@@ -193,8 +199,8 @@ INLINE_MATH_MAP = {
     r"Y": "<i>Y</i>",
     r"N": "<i>N</i>",
     r"O(1)": "<i>O</i>(1)",
-    r"r = 1/L_b": "<i>r</i> = 1 / <i>L</i><sub>b</sub>",
-    r"p = \frac{\pi_B r}{1 - \pi_B}": "<i>p</i> = π<sub>B</sub><i>r</i> / (1 − π<sub>B</sub>)",
+    r"r = 1/L_b": "<i>r</i> = 1/<i>L</i><sub>b</sub>",
+    r"p = \frac{\pi_B r}{1 - \pi_B}": "<i>p</i> = π<sub>B</sub><i>r</i>/(1 − π<sub>B</sub>)",
     r"(2 L_b - 1)": "(2<i>L</i><sub>b</sub> − 1)",
     r"m^*": "<i>m</i><sup>*</sup>",
     r"k": "<i>k</i>",
@@ -206,13 +212,11 @@ INLINE_MATH_MAP = {
     r"\Delta \phi = t_{\text{vsync}} - t_{\text{arrival}}": "Δφ = <i>t</i><sub>vsync</sub> − <i>t</i><sub>arrival</sub>",
     r"\pm 1.5\text{ ms}": "±1.5 ms",
     r"\Delta \phi^* = 2.0\text{ ms}": "Δφ<sup>*</sup> = 2.0 ms",
-    r"\text{MSE}^{-1}": "MSE<sup>−1</sup>",
-    r"\text{PSNR} = 10 \log_{10}(255^2 / \text{MSE})": "PSNR = 10 log<sub>10</sub>(255<sup>2</sup> / MSE)",
+    r"\text{PSNR} = 10 \log_{10}(255^2 / \text{MSE})": "PSNR = 10 log<sub>10</sub>(255<sup>2</sup>/MSE)",
 }
 
 
 def replace_math(md_text: str) -> str:
-    """Replaces display $$...$$ blocks with exact MathML and inline $...$ with crisp HTML math."""
     def repl_display(m):
         body = m.group(1)
         if "0.2126" in body:
@@ -221,11 +225,10 @@ def replace_math(md_text: str) -> str:
             return "\n" + MATHML_FEC_M + "\n"
         if "B_{\\text{gcc}}" in body:
             return "\n" + MATHML_RATE_SPLIT + "\n"
-        return f"\n<div class='math-block'><code>{html.escape(body.strip())}</code></div>\n"
+        raise ValueError(f"Unmapped display math block: {body[:60]}")
 
     text = re.sub(r"\$\$(.*?)\$\$", repl_display, md_text, flags=re.S)
 
-    # Protect fenced code blocks from inline $ replacement
     code_blocks = []
     def stash_code(m):
         code_blocks.append(m.group(0))
@@ -246,13 +249,13 @@ def replace_math(md_text: str) -> str:
     return text
 
 
-def preprocess_markdown(md_text: str, lang: str) -> tuple[str, str, list[str]]:
-    """Extracts title + metadata header for editorial cover block, replaces Mermaid & math."""
+def preprocess_markdown(md_text: str, lang: str) -> tuple[str, str, str, str, str]:
+    """Splits title, author/date, abstract, and main sections for academic paper rendering."""
     lines = md_text.splitlines()
     title = lines[0].lstrip("# ").strip()
     meta_lines = []
     body_start = 1
-    for i in range(1, min(15, len(lines))):
+    for i in range(1, min(10, len(lines))):
         line = lines[i].strip()
         if line == "---":
             body_start = i + 1
@@ -260,82 +263,71 @@ def preprocess_markdown(md_text: str, lang: str) -> tuple[str, str, list[str]]:
         if line:
             meta_lines.append(line.rstrip("  "))
 
-    body_md = "\n".join(lines[body_start:])
-    body_md = replace_math(body_md)
+    author = meta_lines[0].replace("**", "").strip() if meta_lines else ""
+    date_line = meta_lines[1].strip() if len(meta_lines) > 1 else ""
 
-    # Replace mermaid block with bespoke vector SVG placeholder
+    rest = "\n".join(lines[body_start:]).strip()
+    # Extract Abstract section up to the next `---`
+    abs_match = re.match(r"^##\s+(?:Abstract|摘要)\s*\n(.*?)\n---\s*\n(.*)$", rest, flags=re.S)
+    if abs_match:
+        abstract_md = replace_math(abs_match.group(1).strip())
+        main_md = replace_math(abs_match.group(2).strip())
+    else:
+        abstract_md = ""
+        main_md = replace_math(rest)
+
     arch_cap = (
-        "图 0：Kagami 1.0 端到端系统架构（内嵌 wlroots-0.20 零拷贝 DMA-BUF + ST-444 + 跨层 QUIC + Metal 融合）"
+        "图 2：Kagami 端到端数据平面与控制平面系统架构（内嵌 wlroots-0.20 零拷贝 DMA-BUF、ST-444 与跨层 QUIC）。"
         if lang == "zh"
-        else "Fig 0. Kagami 1.0 End-to-End Architecture (Embedded wlroots-0.20 Zero-Copy DMA-BUF + ST-444 + Cross-Layer QUIC + Metal Fusion)"
+        else "Figure 2: End-to-end Kagami data and control plane architecture combining embedded wlroots-0.20 zero-copy DMA-BUF, Scroll-Aware ST-444, and cross-layer QUIC."
     )
     arch_html = f'<figure class="fig">{render_architecture_svg(lang)}<figcaption>{html.escape(arch_cap)}</figcaption></figure>'
-    body_md = re.sub(r"```mermaid.*?```", lambda _: "\n" + arch_html + "\n", body_md, flags=re.S)
+    main_md = re.sub(r"```mermaid.*?```", lambda _: "\n" + arch_html + "\n", main_md, flags=re.S)
 
-    return title, body_md, meta_lines
+    return title, author, date_line, abstract_md, main_md
 
 
 def inline_svg_images(html_str: str) -> str:
-    """Replaces <p><img src="figures/xxx.svg" alt="..."></p> with crisp inline vector <figure>."""
-    def repl_img(m):
-        alt = html.unescape(m.group(1))
-        src = m.group(2)
+    def repl(m):
+        src = m.group(1)
+        alt = html.unescape(m.group(2))
         svg_path = DOCS / src
         if svg_path.exists() and svg_path.suffix == ".svg":
-            svg_raw = svg_path.read_text(encoding="utf-8")
-            # Strip XML prolog if present
-            svg_raw = re.sub(r"<\?xml.*?\?>", "", svg_raw).strip()
+            svg_raw = re.sub(r"<\?xml.*?\?>", "", svg_path.read_text(encoding="utf-8")).strip()
             return f'<figure class="fig">{svg_raw}<figcaption>{html.escape(alt)}</figcaption></figure>'
         return m.group(0)
 
-    return re.sub(
-        r'<p><img\s+src="([^"]+)"\s+alt="([^"]*)"\s*/?></p>',
-        lambda m: repl_img(re.match(r"(.*)\|\|\|(.*)", f"{m.group(2)}|||{m.group(1)}")),
-        html_str,
-    )
+    return re.sub(r'<p><img\s+src="([^"]+)"\s+alt="([^"]*)"\s*/?></p>', repl, html_str)
 
 
 def build_html(md_path: Path, lang: str) -> str:
     md_text = md_path.read_text(encoding="utf-8")
-    title, body_md, meta_lines = preprocess_markdown(md_text, lang)
+    title, author, date_line, abstract_md, main_md = preprocess_markdown(md_text, lang)
 
     md = MarkdownIt("commonmark", {"html": True, "typographer": False}).enable("table")
-    body_html = md.render(body_md)
-    body_html = inline_svg_images(body_html)
+    abstract_html = md.render(abstract_md)
+    body_html = inline_svg_images(md.render(main_md))
 
-    # Convert relative repo links to clickable GitHub HTTPS links inside the standalone PDF
-    body_html = re.sub(
-        r'href="\.\./([^"]+)"',
-        r'href="https://github.com/NolanHo/kagami/blob/main/\1"',
-        body_html,
-    )
-    # Highlight Kagami rows inside tables cleanly
-    body_html = re.sub(
-        r"<tr>\s*(<td[^>]*>(?:[^<]*<strong>[^<]*Kagami|[^<]*Kagami 1\.0))",
-        r'<tr class="kagami-row">\1',
-        body_html,
-    )
-
-    meta_html = "\n".join(
-        f"<div class='meta-line'>{md.renderInline(m)}</div>" for m in meta_lines
-    )
+    # Style References list cleanly as compact academic bibliography
+    ref_heading = "<h2>参考文献</h2>" if lang == "zh" else "<h2>References</h2>"
+    if ref_heading in body_html:
+        before, after = body_html.split(ref_heading, 1)
+        body_html = f'{before}<section class="references">{ref_heading}{after}</section>'
 
     if lang == "zh":
         body_font = '"Noto Serif CJK SC", "Noto Serif", serif'
         ui_font = '"Noto Sans CJK SC", "Noto Sans", sans-serif'
         mono_font = '"Noto Sans Mono", "Noto Sans Mono CJK SC", monospace'
-        hdr_left = "Kagami (鏡) 技术报告"
-        ftr_page = '"第 " counter(page) " / " counter(pages) " 页"'
-        badge = "TECHNICAL REPORT · 中文版"
-        lh = "1.62"
+        run_hdr = "Kagami：选择性 4:4:4 色度融合与跨层 QUIC 远程应用投射"
+        abs_title = "摘　要"
+        lh = "1.58"
     else:
         body_font = '"Noto Serif", "Liberation Serif", Georgia, serif'
         ui_font = '"Noto Sans", "Liberation Sans", sans-serif'
         mono_font = '"Noto Sans Mono", "DejaVu Sans Mono", monospace'
-        hdr_left = "Kagami (鏡) Technical Report"
-        ftr_page = '"Page " counter(page) " / " counter(pages)'
-        badge = "TECHNICAL REPORT · ENGLISH EDITION"
-        lh = "1.50"
+        run_hdr = "Kagami: Selective 4:4:4 Chroma Fusion and Cross-Layer QUIC for Remote Application Projection"
+        abs_title = "Abstract"
+        lh = "1.46"
 
     return f'''<!DOCTYPE html>
 <html lang="{lang}">
@@ -345,222 +337,165 @@ def build_html(md_path: Path, lang: str) -> str:
 <style>
   @page {{
     size: A4;
-    margin: 16.5mm 14.5mm 16.5mm 14.5mm;
-    @top-left {{
-      content: "{hdr_left}";
-      font: 500 7.5pt {ui_font};
-      color: #6B7280;
-      border-bottom: 0.5pt solid #E5E7EB;
-      padding-bottom: 4pt;
-      margin-bottom: 6pt;
+    margin: 20mm 19mm 20mm 19mm;
+    @top-center {{
+      content: "{run_hdr}";
+      font: italic 7.6pt {body_font};
+      color: #4B5563;
+      border-bottom: 0.4pt solid #D1D5DB;
+      padding-bottom: 3pt;
+      margin-bottom: 8pt;
     }}
-    @top-right {{
-      content: "NolanHo/kagami · Apache-2.0";
-      font: 400 7.5pt {mono_font};
-      color: #6B7280;
-      border-bottom: 0.5pt solid #E5E7EB;
-      padding-bottom: 4pt;
-      margin-bottom: 6pt;
-    }}
-    @bottom-left {{
-      content: "https://github.com/NolanHo/kagami";
-      font: 400 7.5pt {mono_font};
-      color: #9CA3AF;
-    }}
-    @bottom-right {{
-      content: {ftr_page};
-      font: 500 7.5pt {ui_font};
-      color: #6B7280;
+    @bottom-center {{
+      content: counter(page);
+      font: 400 8.5pt {body_font};
+      color: #374151;
     }}
   }}
   @page :first {{
-    margin-top: 14mm;
-    @top-left {{ content: none; border: none; }}
-    @top-right {{ content: none; border: none; }}
+    margin-top: 18mm;
+    @top-center {{ content: none; border: none; }}
   }}
 
   * {{ box-sizing: border-box; }}
   body {{
     font-family: {body_font};
-    font-size: 9.2pt;
+    font-size: 9.5pt;
     line-height: {lh};
-    color: #1F2937;
+    color: #111827;
     margin: 0;
     padding: 0;
   }}
 
-  /* Editorial Masthead Cover Header */
-  .masthead {{
-    border-top: 3.5pt solid #C84B31;
-    border-bottom: 1pt solid #E5E7EB;
-    padding: 12pt 0 10pt 0;
-    margin-bottom: 14pt;
+  /* Classic LaTeX / arXiv Centered Title & Abstract Block */
+  .paper-title-block {{
+    text-align: center;
+    margin: 0 auto 14pt auto;
+    padding: 6pt 10pt 10pt 10pt;
+    border-top: 1.5pt solid #111827;
+    border-bottom: 0.6pt solid #111827;
   }}
-  .badge {{
-    font-family: {ui_font};
-    font-size: 7.5pt;
+  .paper-title-block h1 {{
+    font-family: {body_font};
+    font-size: 15.2pt;
+    line-height: 1.28;
     font-weight: 700;
-    letter-spacing: 0.12em;
-    color: #C84B31;
-    margin-bottom: 5pt;
+    color: #000000;
+    margin: 4pt 0 9pt 0;
   }}
-  .masthead h1 {{
-    font-family: {ui_font};
-    font-size: 17.5pt;
-    line-height: 1.25;
-    font-weight: 700;
+  .paper-author {{
+    font-family: {body_font};
+    font-size: 10.5pt;
+    font-weight: 600;
     color: #111827;
-    margin: 0 0 9pt 0;
+    margin: 0 0 2pt 0;
   }}
-  .meta-box {{
-    background: #FAF9F6;
-    border-left: 2.5pt solid #1F6F54;
-    padding: 6.5pt 10pt;
-    border-radius: 0 4pt 4pt 0;
-    font-family: {ui_font};
-    font-size: 8.2pt;
+  .paper-date {{
+    font-family: {body_font};
+    font-size: 8.8pt;
+    font-style: italic;
+    color: #4B5563;
+    margin: 0;
+  }}
+
+  .abstract-block {{
+    width: 90%;
+    margin: 10pt auto 14pt auto;
+    padding: 0 4pt;
+    font-size: 8.75pt;
     line-height: 1.48;
-    color: #374151;
   }}
-  .meta-line {{ margin: 1.5pt 0; }}
-  .meta-line code {{
-    font-family: {mono_font};
-    font-size: 7.8pt;
-    background: #EEF2F6;
-    padding: 0.5pt 3pt;
-    border-radius: 2pt;
+  .abstract-heading {{
+    text-align: center;
+    font-family: {body_font};
+    font-size: 9.8pt;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    margin: 0 0 6pt 0;
+  }}
+  .abstract-block p {{
+    margin: 0 0 5pt 0;
+    text-align: justify;
   }}
 
   h2 {{
-    font-family: {ui_font};
-    font-size: 12.2pt;
+    font-family: {body_font};
+    font-size: 11.8pt;
     font-weight: 700;
-    color: #111827;
-    border-bottom: 1pt solid #E5E7EB;
-    padding-bottom: 3pt;
-    margin: 15pt 0 7pt 0;
+    color: #000000;
+    margin: 15pt 0 6pt 0;
+    padding-bottom: 2pt;
+    border-bottom: 0.5pt solid #9CA3AF;
     break-after: avoid;
     page-break-after: avoid;
   }}
   h3 {{
-    font-family: {ui_font};
+    font-family: {body_font};
     font-size: 10.2pt;
     font-weight: 700;
-    color: #C84B31;
-    margin: 11pt 0 4.5pt 0;
+    color: #111827;
+    margin: 11pt 0 4pt 0;
     break-after: avoid;
     page-break-after: avoid;
   }}
   p {{
-    margin: 0 0 6pt 0;
+    margin: 0 0 6.2pt 0;
     text-align: justify;
     orphans: 3;
     widows: 3;
   }}
-  p:has(> strong:only-child) {{
-    break-after: avoid;
-    page-break-after: avoid;
-    margin-top: 6pt;
-    margin-bottom: 3pt;
-  }}
   ul, ol {{
-    margin: 3pt 0 7.5pt 0;
+    margin: 3pt 0 7pt 0;
     padding-left: 16pt;
   }}
   li {{
-    margin-bottom: 3.5pt;
+    margin-bottom: 3.2pt;
     text-align: justify;
   }}
   hr {{
-    border: none;
-    border-top: 0.6pt solid #E5E7EB;
-    margin: 11pt 0;
-  }}
-  a {{
-    color: #1F6F54;
-    text-decoration: none;
+    display: none;
   }}
   code {{
     font-family: {mono_font};
-    font-size: 7.8pt;
-    background: #F3F4F6;
+    font-size: 7.9pt;
     color: #111827;
-    padding: 0.5pt 2.8pt;
-    border-radius: 2.5pt;
-  }}
-  pre {{
-    background: #F8FAFC;
-    border: 0.6pt solid #E2E8F0;
-    border-left: 2.5pt solid #475569;
-    border-radius: 4pt;
-    padding: 7pt 9pt;
-    margin: 7pt 0 9pt 0;
-    overflow: hidden;
-    break-inside: avoid;
-    page-break-inside: avoid;
-  }}
-  pre code {{
     background: transparent;
-    padding: 0;
-    font-size: 6.7pt;
-    line-height: 1.40;
-    white-space: pre-wrap;
-    word-break: break-word;
   }}
-  blockquote {{
-    background: #FFFBF5;
-    border-left: 2.5pt solid #C84B31;
-    margin: 7pt 0 9pt 0;
-    padding: 6pt 10pt;
-    border-radius: 0 4pt 4pt 0;
-    font-size: 8.5pt;
-    color: #374151;
-    break-inside: avoid;
-  }}
-  blockquote p:last-child {{ margin-bottom: 0; }}
 
-  /* Publication Tables */
+  /* Classic LaTeX booktabs Tables */
   table {{
     width: 100%;
     border-collapse: collapse;
-    margin: 7pt 0 10pt 0;
+    margin: 9pt 0 11pt 0;
     font-family: {ui_font};
-    font-size: 7.4pt;
-    line-height: 1.34;
-    table-layout: auto;
+    font-size: 7.45pt;
+    line-height: 1.32;
+    border-top: 1.1pt solid #111827;
+    border-bottom: 1.1pt solid #111827;
   }}
   thead {{ display: table-header-group; }}
   tr {{ break-inside: avoid; page-break-inside: avoid; }}
   th {{
-    background: #F3F4F6;
-    color: #111827;
+    background: #FFFFFF;
+    color: #000000;
     font-weight: 700;
     text-align: left;
-    padding: 4.5pt 5pt;
-    border-top: 1.2pt solid #374151;
-    border-bottom: 0.8pt solid #9CA3AF;
+    padding: 4.5pt 4.5pt;
+    border-bottom: 0.65pt solid #111827;
   }}
   td {{
-    padding: 4pt 5pt;
-    border-bottom: 0.5pt solid #E5E7EB;
+    padding: 3.6pt 4.5pt;
+    border-bottom: 0.35pt solid #E5E7EB;
     vertical-align: top;
     word-wrap: break-word;
   }}
-  td code {{
-    font-size: 7.0pt;
-    padding: 0.3pt 2pt;
-  }}
-  tr.kagami-row td {{
-    background: #FFF7F5;
-  }}
+  tbody tr:last-child td {{ border-bottom: none; }}
+  td code {{ font-size: 7.1pt; }}
 
-  /* Figures */
+  /* Borderless Academic Figures with Numbered Caption Below */
   figure.fig {{
-    margin: 8pt 0 10pt 0;
-    padding: 6pt 6pt 5pt 6pt;
-    border: 0.6pt solid #E5E7EB;
-    border-radius: 5pt;
-    background: #FFFFFF;
+    margin: 9pt 0 11pt 0;
+    padding: 2pt 0;
     text-align: center;
     break-inside: avoid;
     page-break-inside: avoid;
@@ -568,42 +503,66 @@ def build_html(md_path: Path, lang: str) -> str:
   figure.fig svg {{
     width: 100%;
     height: auto;
-    max-height: 82mm;
+    max-height: 80mm;
     display: block;
     margin: 0 auto;
   }}
   figure.fig figcaption {{
-    font-family: {ui_font};
-    font-size: 7.8pt;
-    color: #4B5563;
-    margin-top: 4pt;
+    font-family: {body_font};
+    font-size: 8.2pt;
+    color: #1F2937;
+    margin-top: 4.5pt;
+    text-align: center;
   }}
 
-  /* Math */
-  .math-block {{
-    margin: 8pt 0;
-    padding: 7pt 10pt;
-    background: #FAF9F6;
-    border-radius: 4pt;
-    text-align: center;
-    font-size: 9.8pt;
+  /* Numbered Display Equations (LaTeX style) */
+  .eq-row {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 8pt 0 9pt 0;
     break-inside: avoid;
     page-break-inside: avoid;
+  }}
+  .eq-body {{
+    flex: 1;
+    text-align: center;
+    font-size: 9.6pt;
+  }}
+  .eq-num {{
+    width: 34pt;
+    text-align: right;
+    font-family: {body_font};
+    font-size: 8.8pt;
+    color: #111827;
   }}
   .math-inline {{
     font-family: {body_font};
     white-space: nowrap;
   }}
+
+  /* Academic Bibliography */
+  .references ol {{
+    font-size: 8.1pt;
+    line-height: 1.42;
+    padding-left: 18pt;
+    margin-top: 5pt;
+  }}
+  .references li {{
+    margin-bottom: 2.6pt;
+  }}
 </style>
 </head>
 <body>
-  <header class="masthead">
-    <div class="badge">{badge}</div>
+  <header class="paper-title-block">
     <h1>{html.escape(title)}</h1>
-    <div class="meta-box">
-      {meta_html}
-    </div>
+    <div class="paper-author">{html.escape(author)}</div>
+    <div class="paper-date">{html.escape(date_line)}</div>
   </header>
+  <section class="abstract-block">
+    <div class="abstract-heading">{abs_title}</div>
+    {abstract_html}
+  </section>
   <main>
     {body_html}
   </main>

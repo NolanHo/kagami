@@ -1,323 +1,326 @@
-# Kagami (鏡)：打破远程桌面清晰度与云游戏低延迟之间的帕累托前沿
+# Kagami：面向低延迟远程应用投射的选择性 4:4:4 色度融合与跨层 QUIC 架构
 
-**作者**：NolanHo  
-**开源仓库**：`https://github.com/NolanHo/kagami`（Apache-2.0 协议）  
-**真机实验平台**：AMD Ryzen 7 8840HS + Radeon 780M（VCN 4.0 / RDNA3，Mesa 26.3.3，CachyOS Linux 7.4）↔ Apple M5（Liquid Retina XDR `3024×1964 @ 120 Hz` ProMotion + 5K `120 Hz` HiDPI，macOS），5 GHz Wi-Fi 6 局域网。
+**Nolan Ho**  
+技术报告 · 2027 年 1 月
 
 ---
 
 ## 摘要
 
-交互式远程计算长期分裂为两个互不兼容的极端。以 **Microsoft RDP + Windows App、KRDP、RustDesk** 为代表的**远程桌面协议**重视文字清晰度、0 ms 本地硬件光标与动态 Retina DPI 缩放，但在 60/120 fps 连续运动或 Wi-Fi 突发丢包下极易因 TCP 队头阻塞（HoL）与双流全屏色度编码开销而崩盘。相反，以 **Sunshine + Moonlight、Parsec** 为代表的**游戏串流工具**依托硬件 YUV 4:2:0 编码实现了低延迟 3D 画面传输，却不可避免地导致彩色小字发糊、劫持物理显示器，且缺乏原生窗口级应用生命周期管理。
+交互式远程计算系统长期占据画质与延迟设计空间中互不兼容的两个极端。以 Microsoft RDP [1]、KRDP 及 RustDesk 为代表的远程桌面协议优先保证亚像素文字锐度、零延迟本地光标与动态高 DPI 缩放，但在 60–120 Hz 连续运动或无线突发丢包场景下，极易受 TCP 队头阻塞（HoL）与双流全屏色度编码开销拖累。相反，以 Sunshine/Moonlight [6] 和 Parsec 为代表的低延迟游戏串流系统借助硬件 YUV 4:2:0 编码逼近芯片延迟下限，却不可避免地使彩色小字产生色度渗色、劫持主机物理显示器，且缺乏窗口级应用生命周期管理。
 
-本文提出开源**原生云 App 投射引擎（Native Cloud App Projection Engine）Kagami (鏡)**——基于 Rust 服务端与纯 Swift 原生 Apple 客户端构建，通过五项紧耦合的系统机制打破上述帕累托前沿：
+本文提出端到端远程应用投射系统 **Kagami**，通过五个协同设计的系统层级打破上述帕累托前沿：（1）**滚动感知 ST-444**——基于实时 `64×64` 语义瓦片分类器协同驱动 32 区域 VA-API 硬件感兴趣区域编码（ROI，$\Delta\text{QP} \approx -14$）与无损 QOI 风格 `(Cb, Cr)` 色度旁路，结合客户端显存纵向滚动平移（滚动流量压缩 `83.9×`）及零像素变化静态跳帧（静态带宽降低 `58×–107×`）；（2）**内嵌 `wlroots-0.20` 无头合成器**——将 AMD RDNA3 多平面 Delta Color Compression（DCC）显存通过 `DRM_PRIME_2` 零拷贝导入 VA-API，并将 $N$ 个远端 `xdg_toplevel` 窗口排布在单条 $O(1)$ 硬件视频流上实现无根（Rootless）多窗口投射；（3）**零延迟本地 120 Hz 硬件光标同步**（`wp_cursor_shape_v1`）、物理像素 1:1 高 DPI 动态协商与跨端 `CVDisplayLink` 垂直同步锁相环（PLL）；（4）**跨层帧语义 QUIC 调度**——融合两状态 Gilbert-Elliott 突发丢包估计器 [14] 与 RFC 9221 数据报 [11] 上的系统化柯西 Reed-Solomon `GF(2^8)` 纠错码，在联合码率约束（$R_v + R_f \le B_{\text{gcc}}$）下按帧语义分配冗余；（5）**8 场景零人工端到端 QUIC 自动化验证套件**，可在 `7.33 s` 内确定性校验真实解码码流、输入到像素因果变化、动态高 DPI 缩放、音频通路与拥塞控制反馈。
 
-1. **滚动感知 ST-444 选择性 4:4:4 色度融合 + 32 区域 VA-API 硬件 ROI + 静态零带宽跳帧**：实时 `64×64` 语义瓦片分类器将画面划分为活跃文字/UI 与 3D/自然运动区域，驱动 AMD VCN 4.0 原生 `VAEncMiscParameterTypeROI`（$\Delta\text{QP} \approx -14$）保护全分辨率亮度 $Y$，并**仅对新露出或发生变化的文字瓦片**发送 QOI 压缩的 BT.709 `(Cb, Cr)` 色度——客户端通过 Metal `MTLBlitCommandEncoder` 直接在显存中平移滚动后的色度纹理（将 720 px/s IDE 滚屏色度带宽压缩 **`83.9×`**，从 `266.89` 降至 **`3.18 Mbps`**），在零像素变化的静态画面自动跳帧（将静态阅读带宽压低 **`58×–114×`**，降至 **`0.06–0.11 Mbps`**）。
-2. **内嵌 `wlroots-0.20` 多平面 DCC 零拷贝合成器与图集裁剪 Rootless 多窗口**：将 AMD RDNA3 多平面 DCC 显存直接以 `DRM_PRIME_2` 零拷贝导入 VA-API，彻底消除 `wl_shm` CPU 回拷；同时将 $N$ 个远端 `xdg_toplevel` 窗口紧凑排布在单条硬件编解码流上，在 macOS 侧投射为 $N$ 个独立的原生 `NSWindow`。
-3. **0 ms 本地 120 Hz 硬件光标 + 物理像素 1:1 Retina 动态缩放 + 跨端 VSync 锁相环（PLL）**：将光标从视频流剥离（`cursor_mode=1` / `wp_cursor_shape_v1`），按 macOS `backingScaleFactor` 实时协商物理分辨率，并基于 `CVDisplayLink` 将主机采集相位锁定在显示刷新前 `2.0 ms`。
-4. **跨层帧语义 QUIC 调度 + Gilbert-Elliott 自适应 RS-FEC**：结合在线两状态马尔可夫突发丢包估计器、RFC 9221 QUIC 数据报上的系统化柯西 Reed-Solomon `GF(2^8)` 纠错码与时域 SVC 可丢弃帧，在 `mini-GCC` 带宽预算下联合分配视频与纠错码率（$R_v + R_f \le B_{\text{gcc}}$）。
-5. **可复现硅片基准测试（`KagamiBench`）与零人工全栈 E2E QA 套件（`--qa-suite`）**：在 AMD Radeon 780M 真实硬件 60 帧（1.0 s @ 1080p60）编解码码流评测中，Kagami 相比 Sunshine/Moonlight HEVC 4:2:0 将文字/UI 区域 RGB PSNR 提升 **`+13.70 dB`**（视觉小说 `29.73 → 43.43 dB`，像素误差缩小 **`23.4×`**，SSIM `0.9988`）、**`+19.78 dB`**（720 px/s 暗色 IDE 滚屏 `23.16 → 42.94 dB`，误差缩小 **`95.1×`**，SSIM `0.9986`）与 **`+17.79 dB`**（3D FPS 边角 HUD，`+0.59 Mbps`），同时相比严格按微软 `[MS-RDPEGFX]` 规范实现的真双流硬件 `AVC444v2` 基线节省 **`2.21×–3.71×` 总带宽**并降低 **`~2×` 硬件编码耗时**。多平面 DMA-BUF 零拷贝将 `2560×1440` 主机编码加速 **`1.54×`**（`9.24 → 5.99 ms`），跨层 QUIC 在 5% Wi-Fi 突发丢包下将卡顿率降低 **`11.6×`**（`9.3% → 0.8%`），内置 8 场景 QUIC v1 自动化 QA 套件（`kagami-host --qa-suite`）在 **`7.33 s`** 内零人工校验整条媒体与交互链路。
+在 AMD Radeon 780M（VCN 4.0）↔ Apple M5 真实硬件平台（5 GHz Wi-Fi 6，1080p60 60 帧负载）上的实测表明：Kagami 相比 HEVC 4:2:0 串流基线将文字区域 RGB PSNR 分别提升 **`+13.70 dB`**（视觉小说，像素 MSE 降低 `23.4×`，SSIM `0.9988`）、**`+19.78 dB`**（720 px/s 暗色 IDE 滚屏，MSE 降低 `95.1×`，SSIM `0.9986`）与 **`+17.79 dB`**（3D 画面边角 HUD，MSE 降低 `60.1×`），同时相比严格按 `[MS-RDPEGFX]` 规范实现的硬件双流 `AVC444v2` 基线 [1] 节省 **`2.21×–3.71×` 总带宽**并降低 **`~2×` GPU 编码耗时**。多平面 DMA-BUF 零拷贝将 `2560×1440` 主机编码加速 **`1.54×`**（`9.24 → 5.99 ms`）；跨层 QUIC 在 5% Wi-Fi 突发丢包下将卡顿率相比固定 15% FEC 降低 **`11.6×`**（`9.3% → 0.8%`），相比 TCP/RDP 降低 **`62.5×`**（`50.0%`，P99 `172.2 ms`）。
 
 ---
 
-## 1. 研究动机与业界基线解构
+## 1. 引言
 
-![图 6：打破远程桌面与游戏串流之间的帕累托前沿](figures/fig6_pareto_frontier.svg)
+现代交互式应用普遍同时包含高频自然运动与亚像素级彩色细小排版，例如动画场景上方叠加中日英字幕的视觉小说、高密度数据面板的策略游戏、持续平滑滚屏的暗色集成开发环境（IDE）以及附带边角遥测 HUD 的 3D 应用。将此类应用从 Linux 主机远程投射至高 DPI 120 Hz 笔记本屏幕时，现有远程显示范式暴露出显著的结构性割裂。
 
-在 **Apple M5 Liquid Retina XDR（`3024×1964`，`2.0×`，`120 Hz` ProMotion）** 屏幕上，将 Kagami 与两大目标基线——**Microsoft RDP / KRDP 6.8.4 + Windows App** 及 **Sunshine 2026 + Moonlight**——进行对照实测，可以清晰划分**芯片物理下限（追平项）**与**系统架构代差（数量级 / 0→1 突破项）**：
+以 Microsoft RDP（`[MS-RDPEGFX]` `AVC444v2`）[1] 与 Citrix HDX [3] 为代表的**远程桌面协议**能够维持文字清晰度、动态高 DPI 协商与零延迟本地指针。但面向传统桌面的架构存在两项固有瓶颈：（1）可靠 TCP 封装在相关无线丢包下引发严重的队头阻塞（HoL）；（2）全屏双流 4:4:4 编码使硬件编解码负载翻倍，并在 4:2:0 下采样不可察觉的 3D 运动背景上耗费大量冗余色度带宽。
 
-- **3D 硬件编码硅片下限追平**：在纯全屏 3D 运动场景下，Sunshine 与 Kagami 调用的是同一块 AMD Radeon 780M VCN 4.0 硬件编码器（单帧物理耗时下限约 `3–6 ms`）。Kagami 通过内嵌 `wlroots-0.20` 零拷贝 DMA-BUF（`3.63 ms` @ 1080p、`5.99 ms` @ 1440p）叠加 `CVDisplayLink` VSync PLL（`2.0 ms` 显示等待），在 3D 延迟上追平并小幅优于 Sunshine，不引入额外开销。
-- **数量级与 0→1 代差突破**：PSNR 为**对数尺度**（$\text{MSE Ratio} = 10^{\Delta\text{PSNR}/10}$），Kagami 相比 Sunshine 4:2:0 的 **`+13.7` 至 `+19.8 dB`** 增益并非线性百分比的微弱领先，而是**像素均方误差缩小 `23.4×` 至 `95.1×`**——将彩色小字从 `22–30 dB` 的 4:2:0 色度彩边区直接跃升至 **`> 40 dB` 视觉无损 Retina 级清晰度**（`SSIM 0.9985+`），同时补齐 **0 ms 本地 120 Hz 光标**、**`58×–107×` 静态零带宽省流**、**Retina 1:1 无头云 App / Rootless 多窗口**以及 **`11.6×–62×` 弱网抗突发丢包能力**。
+以 Sunshine/Moonlight [6] 和 Wolf [7] 为代表的**游戏串流系统**通过零拷贝 GPU 捕获与 UDP 传输逼近芯片单帧延迟下限（`3–6 ms`），却受限于纯 YUV 4:2:0 视频管线。消费级 GPU（AMD VCN、Intel QSV）的硬件编码器丢弃 75% 色度采样，导致 1–2 px 彩色文字无论码率多高均被锁死在 `22–30 dB` 的重构上限。此外，整屏抓取会劫持主机物理显示器，给视频内嵌光标施加 `20–35 ms` 端到端延迟，并在完全静止画面下持续消耗 `3–6 Mbps` 码率。
 
-| 评估维度 | Microsoft RDP / KRDP + Windows App | Sunshine + Moonlight | Kagami 1.0 | 实际差距本质 |
+![图 1：帕累托前沿分析及多维度实测提升倍数（AMD Radeon 780M ↔ Apple M5）。](figures/fig6_pareto_frontier.svg)
+
+图 1 展示了 **Kagami** 如何弥合上述鸿沟。在纯 3D 全屏运动中，Kagami 依托内嵌 `wlroots-0.20` 多平面 DCC 零拷贝管线追平单编码器 VCN 4.0 硅片耗时下限（1080p `3.63 ms`、1440p `5.99 ms`）。与此同时，由于 PSNR 为对数尺度（$\text{MSE Ratio} = 10^{\Delta\text{PSNR}/10}$），Kagami 相比 4:2:0 串流器获得的 `+13.7` 至 `+19.8 dB` 增益等价于**像素均方误差降低 `23.4×` 至 `95.1×`**，一举跨过 `40 dB` 视觉无损阈值，并同步补齐 `0.0 ms` 本地 120 Hz 光标、`58×–107×` 静态空闲降流、无根多窗口投射与抗突发丢包 QUIC 纠错。
+
+| 评测维度 | MS RDP / KRDP [1] | Sunshine / Moonlight [6] | Kagami | 定量差距 |
 |---|---|---|---|---|
-| **纯 3D 硬编延迟** | 受限（KRDP Linux 仅 H.264，无音频） | `~3–6 ms`（VCN 4.0 物理下限） | **`3.63 ms` (1080p) / `5.99 ms` (1440p)** | **追平 Sunshine 芯片物理下限** |
-| **文字 / UI 锐度（对数 MSE）** | `21.8–33.4 dB`（AVC444v2 双流） | `22.6–29.7 dB`（4:2:0 物理天花板） | **`40.4–43.4 dB`（`SSIM 0.9986`）** | **像素误差缩小 `23.4×–95.1×`** |
-| **静态阅读带宽** | `6.81 Mbps`（双流持续编码） | `6.41 Mbps`（60fps 持续空转） | **`0.06–0.11 Mbps`（1 Hz 跳帧）** | **空闲带宽节省 `58×–107×`** |
-| **Mac 120 Hz 指针手感** | **0 ms** 本地 120 Hz 硬件光标 | 烤入视频 / 捕获光标（`20–35 ms`） | **0.0 ms 本地 120 Hz + `wp_cursor_shape_v1`** | **0 → 1（对齐 RDP 原生手感）** |
-| **Retina 1:1 与应用形态** | 动态 `DISPLAYCONTROL` / RAIL | 劫持物理屏幕、全屏拉伸发虚 | **无头 `0%` 待机 GPU + Retina 1:1 + Rootless** | **0 → 1（原生云 App 形态）** |
-| **Wi-Fi 5% 突发丢包（$L_b=3$）** | **50.0% 卡顿，172.2 ms P99**（TCP HoL） | `9.3%`（固定 15% FEC）/ `87.3%`（PLI） | **`0.8%` 卡顿，`12.4 ms` P99**（干净 LAN 0% FEC） | **卡顿率降低 `11.6×–62.5×`** |
+| 3D 硬件编码延迟 | 仅 H.264（KRDP） | `~3–6 ms`（VCN 下限） | **`3.63 ms` (1080p) / `5.99 ms` (1440p)** | 追平芯片物理下限 |
+| 文字 / UI 清晰度（对数 MSE） | `21.8–33.4 dB`（双流 H.264） | `22.6–29.7 dB`（4:2:0） | **`40.4–43.4 dB`（`SSIM 0.9986`）** | **MSE 降低 `23.4×–95.1×`** |
+| 静态阅读带宽 | `6.81 Mbps`（持续双流） | `6.41 Mbps`（60 fps 空转） | **`0.06–0.11 Mbps`（1 Hz 跳帧）** | **空闲带宽省 `58×–107×`** |
+| 本地指针延迟 | `0.0 ms`（硬件光标） | `20–35 ms`（视频光标） | **`0.0 ms`（`wp_cursor_shape_v1`）** | 零延迟硬件指针 |
+| 显示与窗口模型 | 整屏或 Windows RAIL | 劫持物理显示器 | **无头 `0%` 待机 GPU + Rootless** | 原生应用窗口投射 |
+| 5% Wi-Fi 突发丢包（$L_b=3$） | `50.0%` 卡顿（`172.2 ms` P99） | `9.3%`（固定 FEC）/ `87.3%`（PLI） | **`0.8%` 卡顿（`12.4 ms` P99）** | **卡顿率降 `11.6×–62.5×`** |
 
-早期原型（`Kagami v0.3`）在体感上落后于 Windows App 的五大工程根因也已逐一清除：（1）`cursor_mode=2` 将光标烤进视频流造成 20–35 ms 拖拽延迟；（2）未按 macOS `backingScaleFactor` 请求物理像素分辨率导致 Retina 双线性放大发糊；（3）4:2:0 色度下采样在滚动时无法触发静态 PNG 补帧；（4）`wl_shm` CPU 回拷与 GStreamer 丢弃 `memory:DMABuf` 造成额外 3 次显存拷贝与 4 帧队列积压；（5）解码线程异步调用 `MTKView.draw()` 引发与 120 Hz `CAMetalLayer` 的拍频抖动。
+本文的主要系统贡献归纳如下：
+1. **滚动感知 ST-444 与 32 区域硬件 ROI**：提出瓦片级选择性 4:4:4 混合色度架构，在消费级 4:2:0 硬件编码器上实现 `>40 dB` 文字重构保真度，通过客户端显存移位将滚屏色度带宽缩减 `83.9×`，并通过静态跳帧将空闲码率降至 `0.06–0.11 Mbps`。
+2. **内嵌多平面 DCC 零拷贝合成与图集多窗口**：构建内嵌 `wlroots-0.20` 无头合成器，将 AMD RDNA3 多平面 DCC 缓冲以 `DRM_PRIME_2` 零拷贝导入 VA-API，并在单条 $O(1)$ 硬件视频流上实现 $N$ 个无根窗口投射。
+3. **跨层帧语义 QUIC 调度与垂直同步锁相**：将在线 Gilbert-Elliott 突发估计器与 RFC 9221 数据报柯西 RS-FEC 纳入统一 `mini-GCC` 码率预算，并结合 `CVDisplayLink` 相位反馈消除显示拍频抖动。
+4. **严谨硬件对照与零人工 E2E 验证**：在 AMD Radeon 780M ↔ Apple M5 真机上完成包含真双流 `[MS-RDPEGFX]` `AVC444v2` 基线的全量评测，并构建 8 场景自动化 QUIC 验证套件。
 
 ---
 
-## 1.5 相关工作与业界竞品全景对比
+## 2. 背景与相关工作
 
-为清晰界定 Kagami 在**商业企业级远程显示引擎**、**开源 Linux/游戏串流生态**以及 **2023–2026 顶会多媒体系统文献**中的技术定位，我们系统调研了 14 款代表性基线：
+表 1 从传输协议、4:4:4 文字编码、Linux 无头零拷贝抓取与无根多窗口四个维度，对比了十四款具有代表性的商业引擎、开源串流系统与学术方案。
 
-| 系统 / 协议 | 开源协议 | 传输协议 | 文字 / 4:4:4 策略 | 无头零拷贝 Linux | Rootless 多窗口 | Kagami 填补的核心空白 |
+| 系统 / 协议 | 开放性 | 传输层 | 文字 / 4:4:4 策略 | 无头零拷贝 Linux | 无根多窗口 | 主要架构局限 |
 |---|---|---|---|---|---|---|
-| **Amazon DCV (NICE DCV)** | 闭源商业 | QUIC（流 + 数据报） | 自适应 ROI + 全屏 4:4:4 + 静态跳帧 | 部分（侧重 X11/NVENC） | 否 | 闭源且绑定 AWS 生态；无开源 Wayland DCC DMA-BUF 与 Rootless 图集 |
-| **Citrix HDX Thinwire + BUD** | 闭源商业 | EDT (UDP) / TCP | 选择性 H.264/H.265 + 渐进无损 | 企业级 VDA | Seamless Apps | 重型商业 VDI 栈与高额授权费 |
-| **MS RDP (`[MS-RDPEGFX]` AVC444v2)** | 规范公开 / 闭源 | TCP / UDP-FEC | 双路全屏 H.264 4:2:0 合成 4:4:4 | KRDP 缺失 AVC444v2/HEVC/音频 | Windows RAIL | 2× 硬件编解码负载；3D 区域浪费海量副流带宽；TCP 队头阻塞严重 |
-| **HP Anyware (PCoIP Ultra)** | 闭源商业 | UDP | CPU/GPU 混合渐进无损 | 工作站代理 | 否 | 闭源商业授权，面向工作站场景 |
-| **Parsec / AnyDesk (`DeskRT`) / Jump (`Fluid`)** | 闭源商业 | 私有 UDP / DTLS | 付费 4:4:4（Parsec）；滚动/静态编码（`DeskRT`） | Linux Wayland 支持弱 | 否 | 闭源；Parsec 免费版锁死全屏持续 4:2:0 |
-| **Sunshine / Apollo + Moonlight** | 开源 | RTP/UDP (GameStream) | 仅 YUV 4:2:0 视频 | KMS / PipeWire | 否 | 无 ST-444、无 32-ROI、无 0 ms 光标同步、劫持物理桌面 |
-| **Wolf (Games on Whales)** | 开源 | Moonlight RTP/UDP | 仅 YUV 4:2:0 视频 | `gst-wayland-display` DMA-BUF | 否 | 受限于 Moonlight 客户端协议（无 4:4:4、无 Retina 动态缩放、无 Rootless） |
-| **Xpra / Waypipe / WSLg / Selkies** | 开源 | TCP / SSH / WebRTC | 窗口级 PNG/滚动（Xpra）；WebRTC 4:4:4（Selkies） | X11/Wayland/VM | 是（Xpra/Waypipe/WSLg） | Xpra 缺少 120 Hz Metal+QUIC；Waypipe 仅限 Linux SSH/TCP；Selkies 受限于浏览器沙箱 |
-| **Kagami 1.0（本文）** | **Apache-2.0** | **QUIC v1 + RFC 9221 GE RS-FEC** | **滚动感知 ST-444 + 32-ROI + 静态跳帧** | **内嵌 `wlroots-0.20` DCC DMA-BUF** | **图集裁剪原生 `NSWindow`** | **首个在开源协议下原生融合五大支柱的 Linux ↔ Apple Silicon 引擎** |
+| Amazon DCV [2] | 闭源商业 | QUIC（流+数据报） | 自适应 ROI + 全屏 4:4:4 + 跳帧 | 部分（X11/NVENC） | 否 | 闭源；缺少 Wayland DCC DMA-BUF 与图集多窗口 |
+| Citrix HDX [3] | 闭源商业 | EDT (UDP) / TCP | 选择性 H.264/H.265 + BUD | 企业 VDA | Seamless | 商业企业 VDI 架构 |
+| MS RDP AVC444v2 [1] | 规范公开 / 闭源 | TCP / UDP-FEC | 双路全屏 H.264 4:2:0 | KRDP 缺 AVC444/HEVC | Windows RAIL | 2× 编解码负载；3D 区域色度浪费；TCP HoL |
+| HP PCoIP Ultra [4] | 闭源商业 | UDP | CPU/GPU 渐进无损 | 工作站代理 | 否 | 闭源工作站协议 |
+| Parsec / AnyDesk [5] | 闭源商业 | UDP / DTLS | 付费 4:4:4；`DeskRT` 滚动/跳帧 | Wayland 支持弱 | 否 | 闭源；免费版持续 4:2:0 |
+| Sunshine / Apollo [6] | 开源 | RTP/UDP | 仅 YUV 4:2:0 视频 | KMS / PipeWire | 否 | 无 4:4:4、无 ROI、无 0 ms 光标、劫持显示器 |
+| Wolf [7] | 开源 | Moonlight RTP/UDP | 仅 YUV 4:2:0 视频 | `gst-wayland-display` | 否 | 受制于 Moonlight 协议（4:2:0、无高 DPI/无根） |
+| Xpra [8] / Waypipe [9] | 开源 | TCP / SSH | 窗口级 PNG/滚动（Xpra） | X11 / Wayland | 是 | 缺 120 Hz Metal+QUIC（Xpra）；仅 Linux TCP（Waypipe） |
+| **Kagami（本文）** | **开源** | **QUIC v1 + GE RS-FEC** | **滚动 ST-444 + 32-ROI + 跳帧** | **内嵌 `wlroots-0.20`** | **图集 `NSWindow`** | **原生统一五大支柱（Linux ↔ Apple Silicon）** |
 
-三项源自工业界标杆与学术前沿的关键洞见直接驱动了 Kagami 1.0 的深度优化：（1）借鉴 AnyDesk `DeskRT` 与 Xpra 滚动编码，在客户端 GPU 显存中用 `MTLBlitCommandEncoder` 平移色度纹理并仅传紧贴边缘的 `|scroll_dy|` 窄条带，将 IDE 滚屏色度流量压缩 **`83.9×`**；（2）借鉴 Amazon DCV 与 `DeskRT` 的静态跳帧策略，消除静态阅读场景 `6.4 Mbps` 空转；（3）承接 NSDI / MMSys（2023–2026）关于 Media-over-QUIC（*Salsify*、MoQ）与内容 ROI（*EyeNexus* 2025）的研究脉络，落地为完整的端到端生产系统。
+**商业混合与滚动编码技术。** Amazon DCV [2] 将 QUIC 多路复用与静态帧抑制引入高性能远程显示；Citrix HDX Thinwire [3] 与 HP PCoIP Ultra [4] 发展了面向文字的渐进无损精修；AnyDesk `DeskRT` [5] 与 Xpra [8] 验证了滚动区域复用对降低桌面带宽的有效性。Kagami 将静态跳帧与垂直滚动复用重构为现代 GPU 管线：滚动偏移不再由 CPU 位图搬运，而是直接由客户端 Metal 显存块拷贝（`MTLBlitCommandEncoder`）在硬件 HEVC/AV1 主流之上完成。
+
+**双流 4:4:4 与选择性色度融合对比。** 微软 `[MS-RDPEGFX]` `AVC444v2` [1] 通过在 4:2:0 硬件上追加第二路全分辨率 H.264 副流承载其余 3/4 `(Cb, Cr)` 相位实现 4:4:4 重建。正如第 7.2 节硬件实验所示，该策略令 GPU 编码延迟加倍，并在高速 3D 背景上白白耗费高达 `27.63 Mbps` 副流码率。Kagami 仅对分类器检出的 `ActiveTextUi` 瓦片与新露出滚动窄条执行无损色度旁路，在画质更高的同时节省 `2.21×–3.71×` 总码率。
+
+**基于 QUIC 的低延迟视频与 ROI 编码。** Fouladi 等人提出的 *Salsify*（NSDI '18）[12] 证明了编解码器与传输控制紧耦合对消除帧级排队的关键作用，并推动了 IETF RFC 9221 数据报 [11] 与 Media-over-QUIC（MoQ）演进；近期 *EyeNexus* [15] 等研究进一步探索了内容/注视点 ROI 码控。Kagami 将该范式拓展至桌面与游戏混合投射，在统一 `mini-GCC` [13] 预算下协同整合 32 区域硬件 ROI 与 Gilbert-Elliott [14] 突发感知 RS-FEC。
 
 ---
 
-## 2. 系统架构与 `kagami/1` 线缆协议
+## 3. 系统架构与传输协议
 
-Kagami 将 Linux 主机守护进程（`host-rs`，待机仅占 `20.7 MiB` 内存、`0%` GPU）与原生 Apple 客户端（`client-apple`，纯 SwiftPM 零第三方依赖）完全解耦，基于 **IETF QUIC v1（RFC 9000）** + **TLS 1.3** 证书指纹钉扎与可选 **RFC 9221 QUIC 数据报**交互。
+Kagami 将无头 Linux 主机守护进程（Rust 实现，待机常驻内存 `20.7 MiB`、GPU 占用 `0%`）与零第三方依赖的原生 macOS 客户端（Swift 基于 `Network.framework`、`VideoToolbox`、`AudioToolbox` 与 `Metal` 构建）彻底解耦，通过构建于 IETF QUIC v1（RFC 9000）[10]、TLS 1.3 证书钉扎与 RFC 9221 数据报 [11] 之上的 `kagami/1` 协议通信。
 
 ```mermaid
 flowchart LR
     subgraph Host["Linux 主机 (AMD Ryzen 7 8840HS + Radeon 780M VCN 4.0)"]
-        App["Linux / Wine / Steam 应用"] --> Comp["内嵌 wlroots-0.20 合成器 (无头 + Rootless 图集)"]
-        Comp -->|"多平面 DCC DMA-BUF"| Enc["直连 libva + libavcodec 编码器 (HEVC / AV1 SCC, 32-ROI)"]
-        Comp -->|"wp_cursor_shape_v1 + xdg_toplevel"| Ctrl["优先级 100 控制面"]
-        Comp -->|"64x64 脏瓦片"| Cls["语义分类器 + 滚动感知 ST-444 QOI-CbCr"]
-        Enc --> Sched["跨层 QUIC 调度器 (mini-GCC + Gilbert-Elliott RS-FEC)"]
+        App["Linux / Wine / Steam 应用"] --> Comp["内嵌 wlroots-0.20 合成器"]
+        Comp --> Enc["直连 libva + libavcodec 编码器 (32-ROI)"]
+        Comp --> Cls["语义分类器 + 滚动 ST-444"]
+        Enc --> Sched["跨层 QUIC 调度器"]
         Cls --> Sched
     end
-
-    subgraph Wire["5 GHz Wi-Fi 6 / 局域网 (IETF QUIC v1 + RFC 9221)"]
-        Ctrl -->|"0x01 可靠流 Pri-100"| Rx["Swift StreamCore"]
-        Sched -->|"0x10 视频流 / 0x20 RS-FEC 数据报"| Rx
-    end
-
-    subgraph Client["macOS 客户端 (Apple M5 + 120 Hz Liquid Retina XDR)"]
-        Rx --> VT["VideoToolbox 硬解 (HEVC / AV1)"]
-        Rx --> StDec["St444Decoder (RG8 色度 + R8 掩码)"]
-        VT --> Metal["单 Pass Metal BT.709 4:4:4 融合 + UV 裁剪"]
+    subgraph Client["macOS 客户端 (Apple M5 + 120 Hz Retina)"]
+        Sched --> Rx["Swift StreamCore"]
+        Rx --> VT["VideoToolbox 硬件解码"]
+        Rx --> StDec["St444Decoder + 显存平移"]
+        VT --> Metal["单 Pass Metal BT.709 4:4:4 融合"]
         StDec --> Metal
         Metal --> Win["原生 NSWindow / Rootless 多窗口"]
-        PLL["CVDisplayLink 120Hz VSync PLL"] -.->|"相位误差 + 突发丢包统计"| Sched
     end
 ```
 
-[protocol/SPEC.md](../protocol/SPEC.md) 定义的五大逻辑平面：
-- **`0x01` 控制面（双向流，Priority 100）**：握手、应用目录、`LaunchApp`、`ResizeSession(width, height, scale)`、`NetworkFeedback`（RTT、延迟梯度、丢包率、平均突发长度、VSync 相位误差、刷新率）、`CursorShape`、`ClipboardSync` 与 Rootless 窗口生命周期事件。
-- **`0x02` 输入面（双向流，Priority 100）**：4–11 字节紧凑二进制输入帧，支持 250 Hz 零首帧延迟移动合并与原子点击批处理。
-- **`0x10` 视频与 ST-444 平面（持久单向流，Priority 0）**：40 字节大端二进制帧头，统一承载 `H264_ANNEXB (0)`、`HEVC_ANNEXB (1)`、`LOSSLESS_PNG (2)`、`AV1_OBU (3)` 与 `ST444_CHROMA (4)`。
-- **`0x20` 自适应 FEC 数据报（RFC 9221）**：Wi-Fi 出现丢包时动态切入的柯西 Reed-Solomon `GF(2^8)` 纠错分片。
-- **`0x11` 音频平面（持久单向流）**：按应用隔离的 PipeWire 48 kHz 立体声 20 ms Opus 流，macOS 端由 AudioToolbox 原生解码。
+单条 QUIC 连接内复用五个带严格优先级的逻辑平面：
+
+| 标识字节 | QUIC 传输方式与优先级 | 方向 | 负载语义 |
+|---|---|---|---|
+| `0x01` | 可靠双向流（Pri 100） | 客户端 ↔ 主机 | 长度前缀 JSON 控制面：握手、目录、`ResizeSession(w, h, scale)`、`NetworkFeedback`、`CursorShape`、剪贴板与无根窗口生命周期 |
+| `0x02` | 可靠双向流（Pri 100） | 客户端 → 主机 | 4–11 B 紧凑二进制输入；250 Hz 零首帧延迟移动合并与点击批处理 |
+| `0x10` | 持久单向流（Pri 0） | 主机 → 客户端 | 40 B 大端帧头 + `H264_ANNEXB (0)`、`HEVC_ANNEXB (1)`、`LOSSLESS_PNG (2)`、`AV1_OBU (3)` 或 `ST444_CHROMA (4)` |
+| `0x20` | 不可靠数据报（RFC 9221） | 主机 → 客户端 | 检测到丢包时动态启用的系统化柯西 Reed-Solomon `GF(2^8)` 视频分片 |
+| `0x11` | 持久单向流 | 主机 → 客户端 | 按会话隔离的 PipeWire 48 kHz 立体声 20 ms Opus 音频流 |
+
+视频平面仅维持单条持久单向流（仅在真实拥塞滞后时轮转），从根本上避免耗尽 Apple `Network.framework` 默认 512 条单向流配额；Priority-100 调度则确保控制、输入与 ST-444 旁路不受视频码率突发阻塞。
 
 ---
 
-## 3. 滚动感知 ST-444 选择性 4:4:4 色度融合与 32 区域硬件 ROI
+## 4. 选择性瓦片 4:4:4 编码与硬件 ROI
 
-### 3.1 消费级芯片的色度硬件约束
-在 AMD Radeon 780M（VCN 4.0，Mesa 26.3.3）上检测 `vainfo` 揭示了消费级 GPU（AMD VCN、Intel QSV、主流 NVENC）的共性约束：硬件 H.264/HEVC/AV1 编码器**仅开放 `VA_RT_FORMAT_YUV420`**，但同时原生支持 **`VAConfigAttribEncROI: num_roi_regions=32`**。微软 RDP `AVC444v2` 通过编码第二条全屏 4:2:0 副流绕开此限制，代价是 GPU 编解码负载翻倍，且在 3D 背景与自然画面上浪费了 40–70% 冗余带宽。
+### 4.1 消费级 GPU 色度下采样约束
+对 AMD Radeon 780M（VCN 4.0，Mesa 26.3.3）执行 `vainfo` 探测证实了主流消费级硬件的共性限制：H.264、HEVC 与 AV1 硬件编码器仅开放 `VA_RT_FORMAT_YUV420`，同时原生提供多达 `32` 个硬件量化区域（`VAConfigAttribEncROI`）。由于 4:2:0 下采样将水平与垂直色度分辨率各减半，1–2 px 彩色笔画会产生不可逆的色度渗色，提升视频码率无法突破该物理上限。
 
-### 3.2 实时 `64×64` 语义瓦片分类与直连 `libva` 32-ROI 注入
-[host-rs/src/algo/st444.rs](../host-rs/src/algo/st444.rs) 中的 `ContentClassifier` 仅扫描合成器脏区域（$O(\text{dirty area})$，1080p 全扫仅 `2.09 ms`），提取三项亚微秒特征：（1）锐利亮度阶跃密度（$|\Delta Y| \ge 28$）；（2）色度阶跃能量（$|\Delta(R-G)| \ge 22$ 或 $|\Delta(B-G)| \ge 22$，精准捕获 4:2:0 毁坏的暗底彩色文字）；（3）4-bit 粗量化调色板基数（`<= 18` 对应 UI/文字，`> 22` 对应 3D/照片连续渐变）。连通文字瓦片经泛洪合并为最多 **32 个紧致包围盒**，通过零依赖 C 垫片（[host-rs/csrc/kagami_va_enc.c](../host-rs/csrc/kagami_va_enc.c)）以 `AV_FRAME_DATA_REGIONS_OF_INTEREST`（$\Delta\text{QP} \approx -14$）直注 AMD VCN 4.0 `VAEncMiscParameterTypeROI`（绕开 `gst-plugin-va` 不暴露 ROI 的缺陷）。
+### 4.2 实时 `64×64` 语义瓦片分类与直连 `libva` 32-ROI
+`ContentClassifier` 仅扫描合成器脏区域（$O(\text{dirty area})$，1080p 全帧最坏扫描耗时 `2.09 ms`），提取三项低开销空间特征：
+1. **锐利亮度阶跃密度**：跨步水平像素对满足 $|\Delta Y| \ge 28$ 的比例。
+2. **色度阶跃能量**：满足 $|\Delta(R-G)| \ge 22$ 或 $|\Delta(B-G)| \ge 22$ 的比例，精准识别高对比背景上的彩色字符。
+3. **4-bit 粗量化调色板基数**：24 槽开放表内唯一 12-bit 量化色数（`<= 18` 表征人工 UI/文字；`> 22` 表征连续自然/3D 光影）。
 
-### 3.3 QOI-CbCr 旁路编码与单 Pass Metal BT.709 4:4:4 融合
-硬件 ROI 已在 60/120 fps 滚动期间保住全分辨率亮度 $Y$，文字瓦片唯一缺失的信号是全分辨率 `(Cb, Cr)`。Kagami 仅提取变化文字瓦片的精确 BT.709 `(Cb, Cr)`，以四操作码 QOI 风格编码器（`RUN` 1..64、`INDEX` 64 槽哈希表、`SMALL_DIFF` $\Delta \in [-4, +3]$、`LITERAL`）无损压缩至原始 4:4:4 色度的 **`1/25.9`**。macOS 客户端（[St444Decoder.swift](../client-apple/Sources/StreamCore/St444Decoder.swift) + [MetalVideoView.swift](../client-apple/Sources/KagamiMac/MetalVideoView.swift)）将瓦片上传至常驻 `rg8Unorm` 色度纹理与 `r8Unorm` 瓦片掩码，在单 Pass Metal 片元着色器中用三条 GPU FMA 指令完成 4:4:4 还原（Apple M5 耗时 `< 0.05 ms`）：
+连通 `ActiveTextUi` 瓦片经泛洪合并为不超过 `32` 个紧致矩形，经零依赖 C 垫片以 `AV_FRAME_DATA_REGIONS_OF_INTEREST`（`qoffset = -35/100`，对应 AMD VCN `VAEncMiscParameterTypeROI` 约 $\Delta\text{QP} \approx -14$）直注硬件编码器，绕开 `gst-plugin-va` 不透传 ROI 元数据的限制。
+
+### 4.3 QOI-CbCr 旁路编码与单 Pass Metal 4:4:4 融合
+硬件 ROI 已在 60/120 Hz 运动期间保护全分辨率亮度 $Y$，文字瓦片仅缺失全分辨率 `(Cb, Cr)`。Kagami 仅提取发生变化的文字瓦片的精确 BT.709 `(Cb, Cr)`，利用四操作码 QOI 风格编码器（`RUN` 1..64、`INDEX` 64 槽哈希表、`SMALL_DIFF` $\Delta \in [-4, +3]$ 与 `LITERAL`）编码，借助 UI 调色板稀疏性实现相对原始 4:4:4 色度 **`25.9×`** 的无损压缩比。
+
+客户端将解码瓦片通过 `MTLTexture.replace(region:)` 更新至常驻 `rg8Unorm` 色度纹理与 `r8Unorm` 瓦片掩码，并在单 Pass Metal 片元着色器中以三条 GPU FMA 指令还原 4:4:4 RGB（Apple M5 耗时 `< 0.05 ms`）：
 
 $$
 \begin{aligned}
-Y &= 0.2126 R_{420} + 0.7152 G_{420} + 0.0722 B_{420} \\
+Y &= 0.2126 R_{420} + 0.7152 G_{420} + 0.0722 B_{420} \qquad (1) \\
 \begin{bmatrix} R_{444} \\ G_{444} \\ B_{444} \end{bmatrix}
 &= \text{clamp}_{[0,1]}\!\left(
 \begin{bmatrix} Y \\ Y \\ Y \end{bmatrix}
 + \begin{bmatrix} 0 & 1.5748 \\ -0.187324 & -0.468124 \\ 1.8556 & 0 \end{bmatrix}
 \begin{bmatrix} C_b - 0.5 \\ C_r - 0.5 \end{bmatrix}
-\right)
+\right) \qquad (2)
 \end{aligned}
 $$
 
-该机制对 **H.264、HEVC、AV1** 完全通用，无需开启第二路 VideoToolbox 硬解会话。
+式 (1)–(2) 对 H.264、HEVC 与 AV1 完全通用，无需额外开启第二路硬件解码会话。
 
-### 3.4 滚动感知 GPU 显存复用与静态空闲零带宽跳帧
-1. **全屏连续滚动（IDE / 浏览器 / 文档）**：1080p 满屏彩色代码以 `12 px/f`（`720 px/s` @ 60 fps）滚屏时，100% 瓦片哈希逐帧失效，朴素 ST-444 会飙升至 `266.89 Mbps`。`ContentClassifier` 计算跨步 FNV-1a 扫描线签名（1080p 约 `0.12 ms`），以质数步长（`step_by(3)`，避免与 16/20/24 px 字体行高产生周期混叠）匹配非纯色中心行并进行稠密验证（`detect_vertical_scroll`）。命中均匀纵向滚动 `scroll_dy` 后，Kagami 仅下发 6 字节滚动头（`flags & 0x02`、`i16 scroll_dy`）和**紧贴新露出区域的 `|scroll_dy|` 像素窄条带**；macOS 通过 `MTLBlitCommandEncoder` 在显存内平移已有 `rg8Unorm` 纹理并仅上传边缘窄条，将滚动色度带宽削减 **`83.9×`**（`266.89 → 3.18 Mbps`）。
-2. **静态阅读与对话暂停**：当 `changed_tiles_in_frame == 0 && scroll_dy == 0` 且无 IDR 请求时，主机跳过 VA-API 硬件重复编码并保留 1 Hz 心跳帧，将静态阅读带宽从 Sunshine / RDP AVC444v2 的 `6.41–6.81 Mbps` 压降至 **`0.06–0.11 Mbps`**（节省 **`58×–114×`**），画质仍维持 `43.36 dB` 4:4:4。
+### 4.4 滚动感知显存复用与静态空闲跳帧
+全屏纵向滚动（如 IDE 以 `12 px/帧` = `720 px/s` 连续滚屏）会使 100% 瓦片哈希逐帧失效，令朴素 ST-444 码率膨胀至 `266.89 Mbps`。为此，`ContentClassifier` 计算跨步 FNV-1a 扫描线签名（1080p 约 `0.12 ms`），以质数步长（`step_by(3)`，避免与 16/20/24 px 字体行高产生周期混叠）匹配非纯色中心扫描线并在视口中央 60% 区域执行稠密校验。确认均匀纵向偏移 `scroll_dy` 后，主机仅下发向后兼容的 6 字节滚动头（`flags & 0x02`、`i16 scroll_dy`）及紧贴新露出区域的 `|scroll_dy|` 像素窄条带；客户端以 `MTLBlitCommandEncoder` 在显存内平移常驻 `rg8Unorm` 纹理并仅覆写窄条带，将滚屏色度流量压降 **`83.9×`**（`266.89 → 3.18 Mbps`）。
 
----
-
-## 4. 内嵌零拷贝合成器与图集裁剪 Rootless 多窗口
-
-### 4.1 AMD RDNA3 多平面 DCC 零拷贝 DMA-BUF（`wlroots-0.20` → VA-API）
-[host-rs/csrc/kagami_compositor.c](../host-rs/csrc/kagami_compositor.c) 与 [host-rs/src/compositor.rs](../host-rs/src/compositor.rs) 将无头 `wlroots-0.20` Wayland 合成器直接嵌入 `kagami-host`。每次输出提交（`output->events.commit`）即通过 `wlr_buffer_get_dmabuf` 将显存直交 `kagami_va_encode_dmabuf`。针对 AMD RDNA3（GFX11）默认启用 Delta Color Compression（`modifier = 0x0200000010401b04`）的多平面 `XR24` 缓冲区，我们实现了完整的 `DRM_PRIME_2` 零拷贝导入：（1）外层 `fourcc` 映射为 `VA_FOURCC_BGRX` 而 `layers[0].drm_format` 保留 `DRM_FORMAT_XRGB8888`；（2）通过 `lseek(..., SEEK_END)` 获取真实 GEM BO 大小并透传全部 `n_planes`（含 DCC 元数据平面）；（3）在显存内以 `VAEntrypointVideoProc` 硬件完成 BT.709 RGB→NV12 转换。
-
-### 4.2 单流图集裁剪 Rootless 多窗口投射
-不同于为 $N$ 个远端窗口拉起 $N$ 路独立硬件编码器的传统做法，Kagami 内嵌合成器将所有映射的 `xdg_toplevel` 表面紧凑排布到单张零拷贝 DMA-BUF 显存画布，并同步窗口几何元数据。macOS 端（[RootlessWindowManager.swift](../client-apple/Sources/KagamiMac/RootlessWindowManager.swift)）为每个 `window_id` 创建独立原生 `NSWindow`，其 Metal 顶点着色器直接从**同一张共享 `CVPixelBuffer` 纹理**按归一化 UV 矩形采样（`texCoord = uvOrigin + uv * uvSize`），以 $O(1)$ 编解码成本提供原生 Mission Control、窗口阴影、独立拖拽缩放与 `wp_cursor_shape_v1` 光标同步。
+与此同时，当帧间无任何瓦片变化（`changed_tiles == 0` 且 `scroll_dy == 0`）且无 IDR 请求时，编码管线跳过冗余 VA-API 硬件编码并维持 `1 Hz` 心跳，将静态阅读总码率从 `6.41–6.81 Mbps` 降至 **`0.06–0.11 Mbps`**（节省 `58×–107×`），且保持 `43.36 dB` 4:4:4 锐度。
 
 ---
 
-## 5. 跨层 QUIC 调度、自适应 RS-FEC 与跨端 VSync PLL
+## 5. 内嵌零拷贝合成与图集裁剪多窗口投射
 
-### 5.1 Gilbert-Elliott 突发丢包联合码率-FEC 分配
-家庭 Wi-Fi 干扰呈现显著的相关突发丢包特征。[host-rs/src/algo/scheduler.rs](../host-rs/src/algo/scheduler.rs) 中的 `GilbertElliottEstimator` 根据客户端上报的丢包率与平均突发长度 $L_b$ 实时估计两状态马尔可夫转移概率 $r = 1/L_b$ 与 $p = \frac{\pi_B r}{1 - \pi_B}$。考虑到突发相关性将丢包方差放大为 i.i.d. 伯努利信道的 $(2 L_b - 1)$ 倍，针对 $k$ 个数据分片计算最小 Reed-Solomon 冗余分片数 $m^*$：
+### 5.1 AMD RDNA3 多平面 DCC 零拷贝 DMA-BUF（`wlroots-0.20` → VA-API）
+Kagami 在主机守护进程内直接嵌入无头 `wlroots-0.20` Wayland 合成器，在每次 `output->events.commit` 回调中通过 `wlr_buffer_get_dmabuf` 将显存直交 VA-API 编码垫片，完全消除 CPU 回拷。在 AMD RDNA3（GFX11）架构下，无头 GBM 表面默认启用 Delta Color Compression（`modifier = 0x0200000010401b04`），生成标记为 `DRM_FORMAT_XRGB8888` 的多平面 DMA-BUF（色彩平面 + DCC 元数据平面）。实现 `libva` 零拷贝导入须满足三项不变量：（1）将 `VADRMPRIMESurfaceDescriptor.fourcc` 设为 `VA_FOURCC_BGRX` 而 `layers[0].drm_format` 保持 `DRM_FORMAT_XRGB8888`；（2）以 `lseek(fd, 0, SEEK_END)` 获取真实 GEM BO 尺寸并透传全部 `n_planes` 描述符（`VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2`）；（3）通过 `VAEntrypointVideoProc` 在显存内完成硬件 BT.709 RGB→NV12 转换。
 
-$$
-m^* = \left\lceil k \pi_B + z_{\text{tier}} \sqrt{k \pi_B (1 - \pi_B) (2 L_b - 1)} + 0.5 L_b \right\rceil
-$$
-
-其中关键帧/基底层 `T0` 取 $z_{\text{tier}} = 3.2$（`~99.93%` 恢复率），`T1` 参考帧取 $z_{\text{tier}} = 2.6$（`~99.5%`），可丢弃 `T2` 帧采用低冗余并允许超时丢弃（绝不破坏参考链）。在 `mini-GCC` 链路预算 $B_{\text{gcc}}$ 内联合划分视频与纠错带宽，杜绝 FEC 自致拥塞：
-
-$$
-R_v = \left\lfloor \frac{B_{\text{gcc}}}{1 + m^*/k} \right\rfloor, \qquad R_f = B_{\text{gcc}} - R_v
-$$
-
-干净局域网（$\pi_B < 0.3\%$）下 $m^* = 0$，**100% 带宽用于画质**；突发丢包出现时无缝切入 RFC 9221 数据报 + 柯西 `GF(2^8)` RS-FEC（解码吞吐 `1,438 MB/s`），而控制、输入、光标形态与 ST-444 始终锁定 Priority-100 可靠流。
-
-### 5.2 跨端 `CVDisplayLink` VSync 锁相环（PLL）
-macOS 端严格由屏幕绑定的 `CVDisplayLink`（自动跟踪 120 Hz ProMotion / 外接 120 Hz 屏 / 60 Hz 4K 屏）驱动绘制，每 200 ms 上报到达至垂直同步的等待相位 $\Delta \phi = t_{\text{vsync}} - t_{\text{arrival}}$；主机采集以 $\pm 1.5\text{ ms}$ 限幅微调相位逼近目标 $\Delta \phi^* = 2.0\text{ ms}$，彻底消除拍频卡顿并将平均显示排队从 `8.3 ms` 压低至 **`~2.0 ms`**。
+### 5.2 $O(1)$ 图集裁剪无根多窗口投射
+为避免 $N$ 个远端窗口触发 $N$ 路硬件编解码开销，内嵌合成器将所有映射的 `xdg_toplevel` 表面紧凑排布至单张零拷贝 DMA-BUF 图集，并同步窗口几何元数据（`WindowOpened`、`WindowUpdated`、`WindowClosed`）。客户端为每个 `window_id` 创建独立原生 `NSWindow`，其 Metal 顶点着色器直接从同一张共享解码 `CVPixelBuffer` 纹理按归一化 UV 子矩形采样（`texCoord = uvOrigin + uv * uvSize`），以 $O(1)$ 编解码代价提供原生窗口调度、阴影、独立缩放与 `wp_cursor_shape_v1` 光标同步。
 
 ---
 
-## 6. 真机硅片评测（`KagamiBench`）与自动化 QA
+## 6. 跨层 QUIC 调度与显示垂直同步锁相
 
-全部实验可通过 [bench/run_kagami_bench.py](../bench/run_kagami_bench.py)、[bench/generate_figures.py](../bench/generate_figures.py) 与 `kagami-host --bench-{st444,dmabuf,fec,transport}` 一键复现，原始 JSON 归档于 [bench/results.json](../bench/results.json)。
+### 6.1 Gilbert-Elliott 突发估计器与联合码率-FEC 分配
+无线局域网干扰产生显著的时间相关突发丢包而非独立同分布（i.i.d.）丢包。调度器基于客户端上报的丢包率 $\pi_B$ 与平均突发长度 $L_b$ 在线维护两状态 Gilbert-Elliott 马尔可夫链（`Good`/`Bad`）[14]，平稳转移概率满足 $r = 1/L_b$ 与 $p = \frac{\pi_B r}{1 - \pi_B}$。鉴于突发相关性将分片丢失方差放大为伯努利信道的 $(2 L_b - 1)$ 倍，对 $k$ 个系统数据分片计算最小柯西 Reed-Solomon `GF(2^8)` 校验分片数 $m^*$：
 
-### 6.1 真实码流文字/UI 清晰度与带宽对比（含真双流微软 RDP `AVC444v2`，1080p60）
+$$
+m^* = \left\lceil k \pi_B + z_{\text{tier}} \sqrt{k \pi_B (1 - \pi_B) (2 L_b - 1)} + 0.5 L_b \right\rceil \qquad (3)
+$$
 
-![图 1：真实解码码流 UI/文字清晰度与像素误差缩小倍数](figures/fig1_text_psnr.svg)
+其中 IDR 关键帧与基底层（`T0`）取 $z_{\text{tier}} = 3.2$（单次恢复率 `~99.93%`），`T1` 参考帧取 $z_{\text{tier}} = 2.6$（`~99.5%`），非参考 `T2` 帧采用低冗余并允许超时丢弃以保护参考链完整。在延迟梯度控制器（`mini-GCC` [13]）给出的总链路容量 $B_{\text{gcc}}$ 下，联合划分视频码率 $R_v$ 与纠错码率 $R_f$，杜绝 FEC 引发自致拥塞：
 
-![图 5：总带宽对比——双流 RDP AVC444v2 vs 滚动感知 ST-444 与静态跳帧](figures/fig5_scroll_st444_vs_avc444.svg)
+$$
+R_v = \left\lfloor \frac{B_{\text{gcc}}}{1 + m^*/k} \right\rfloor, \qquad R_f = B_{\text{gcc}} - R_v \qquad (4)
+$$
 
-为避免只对比 4:2:0 串流器而产生稻草人基线，`KagamiBench` 在 AMD Radeon 780M 上严格按微软 `[MS-RDPEGFX]` §2.2.4.4.3 规范实现了**真双流硬件 `h264_vaapi` `AVC444v2` 编码器**（主流载 `Y` + 偶行偶列 `Cb,Cr`；副流 NV12 亮度/色度平面无损排布其余 3/4 全分辨率 `Cb,Cr` 相位）。所有方案均跑满 **1.0 s（60 帧 @ `1920×1080`，60 fps，BT.709）**：
+干净局域网（$\pi_B < 0.3\%$）下式 (3) 自动给出 $m^* = 0$，100% 带宽服务画质；突发丢包出现时视频帧无缝切换至 RFC 9221 数据报（`0x20`），控制、输入、光标与 ST-444 始终驻留 Priority-100 可靠流。
 
-| 负载场景（1.0 s / 60 帧 @ 1080p60） | 系统 / 编码方案 | 文字 PSNR (dB) | 相对 Sunshine 像素误差缩小 ($\text{MSE}^{-1}$) | 文字 SSIM | 总码率 (Mbps) | 主机编码 (ms/帧) |
+### 6.2 跨端 `CVDisplayLink` 垂直同步锁相环
+客户端渲染严格由显示器绑定的 `CVDisplayLink` 节拍驱动（自适应 60–120 Hz ProMotion）。每 `200 ms` 上报帧到达至垂直同步的相位等待 $\Delta \phi = t_{\text{vsync}} - t_{\text{arrival}}$，主机采集施加 $\pm 1.5\text{ ms}$/周期的限幅比例微调逼近目标 $\Delta \phi^* = 2.0\text{ ms}$，彻底消除拍频抖动并将平均显示排队从 `8.3 ms` 压低至 `~2.0 ms`。
+
+---
+
+## 7. 实验评测
+
+### 7.1 实验环境与评测负载
+全部硬件数据采集自固定双机平台：Linux 主机（**AMD Ryzen 7 8840HS**、**AMD Radeon 780M 核显 / VCN 4.0**、Mesa 26.3.3、Linux 7.4）与 macOS 客户端（**Apple M5**、`3024×1964 @ 120 Hz` Liquid Retina XDR），经 5 GHz Wi-Fi 6 局域网直连（`1200.9 Mbps` PHY，`-19 dBm`）。
+
+评测覆盖四类 `1.0 s`（`60 帧`，BT.709）标准 1080p60 负载：
+1. **视觉小说（`28.9%` 文字区）**：动态渐变背景叠加暗底高对比对话框，每秒翻页 1 次。
+2. **暗色 IDE 平滑滚屏（`100%` 文字区）**：满屏多色语法高亮代码以 `12 px/帧`（`720 px/s`）持续滚动。
+3. **3D 运动 + 边角 HUD（`5.4%` 文字区）**：高熵全屏 60 fps 运动叠加双角 `4 Hz` 更新遥测 HUD。
+4. **静态阅读（`100%` 文字区，`0%` 变化）**：连续 `1.0 s` 无像素变化的暗色文档界面。
+
+除 4:2:0 串流基线（**KRDP H.264 4:2:0**、**Sunshine HEVC 4:2:0**）外，我们严格依据微软 `[MS-RDPEGFX]` §2.2.4.4.3 规范实现了真实硬件双流 **`AVC444v2`** 编码器 [1]：主流编码 NV12 `h264_vaapi`（载 `Y` 与偶行偶列 `Cb,Cr`），副流在 NV12 平面中无损排布其余 3/4 全分辨率 `(Cb, Cr)` 相位并独立硬编，双路硬件解码后重建 4:4:4 RGB。
+
+### 7.2 视觉保真度与带宽对比（4:2:0 与双流 `AVC444v2`）
+
+![图 3：AMD Radeon 780M 真实编解码 1080p60 负载下的文字区域 RGB PSNR 与 MSE 缩减倍数。](figures/fig1_text_psnr.svg)
+
+![图 4：双流 AVC444v2、Sunshine 4:2:0 与滚动感知 ST-444 稳态总带宽对比。](figures/fig5_scroll_st444_vs_avc444.svg)
+
+表 2 汇总了真实解码码流的 PSNR、相对 Sunshine HEVC 4:2:0 的线性像素误差缩减倍数（$\text{MSE}^{-1} = 10^{\Delta\text{PSNR}/10}$）、SSIM、稳态总码率（含实测 QOI-CbCr 旁路）及单帧硬件编码耗时。
+
+| 负载场景（1.0 s / 60 帧 @ 1080p60） | 系统 / 编码方案 | 文字 PSNR (dB) | 相对 HEVC 4:2:0 的 MSE 缩减 | 文字 SSIM | 总码率 (Mbps) | 主机编码 (ms/帧) |
 |---|---|---|---|---|---|---|
-| **Galgame / 视觉小说**（`28.9%` 对话框，每秒翻页 1 次） | KRDP H.264 4:2:0 | `29.40` | `0.93×`（`-0.33 dB`） | `0.9806` | `4.93` | `2.92` |
+| **视觉小说**（`28.9%` 文字） | KRDP H.264 4:2:0 | `29.40` | `0.93×`（`-0.33 dB`） | `0.9806` | `4.93` | `2.92` |
 | | Sunshine HEVC 4:2:0 | `29.73` | `1.0×`（基线） | `0.9823` | `3.89` | `2.90` |
-| | MS RDP `AVC444v2`（双流 H.264） | `33.42` | `2.3×`（`+3.69 dB`） | `0.9839` | `11.44`（`4.93+6.51`） | `5.75` |
-| | **Kagami HEVC + ST-444** | **`43.43`** | **误差小 `23.4×`**（`+13.70 dB`） | **`0.9988`** | `4.81`（`+0.93`） | `2.90` |
-| | **Kagami AV1 + ST-444** | **`43.15`** | **误差小 `22.0×`**（`+13.42 dB`） | **`0.9982`** | **`3.08`（省 `20.8%`）** | **`2.73`** |
-| **暗色 IDE 平滑滚屏**（`12 px/f = 720 px/s`，`100%` 代码） | KRDP H.264 4:2:0 | `23.10` | `0.99×`（`-0.06 dB`） | `0.9251` | `18.13` | `3.03` |
+| | MS-RDPEGFX `AVC444v2` | `33.42` | `2.3×`（`+3.69 dB`） | `0.9839` | `11.44`（`4.93+6.51`） | `5.75` |
+| | **Kagami HEVC + ST-444** | **`43.43`** | **`23.4×`**（`+13.70 dB`） | **`0.9988`** | `4.81`（`+0.93`） | `2.90` |
+| | **Kagami AV1 + ST-444** | **`43.15`** | **`22.0×`**（`+13.42 dB`） | **`0.9982`** | **`3.08`**（`-20.8%`） | **`2.73`** |
+| **暗色 IDE 滚屏**（`720 px/s`） | KRDP H.264 4:2:0 | `23.10` | `0.99×`（`-0.06 dB`） | `0.9251` | `18.13` | `3.03` |
 | | Sunshine HEVC 4:2:0 | `23.16` | `1.0×`（基线） | `0.9282` | `16.80` | `2.91` |
-| | MS RDP `AVC444v2`（双流 H.264） | `21.81` | `0.73×`（`-1.35 dB`） | `0.8230` | `44.14`（`18.13+26.01`） | `5.86` |
-| | 朴素 ST-444（无滚动复用） | `42.94` | 误差小 `95.1×`（`+19.78 dB`） | `0.9986` | `283.69`（`+266.89`） | — |
-| | **Kagami HEVC + 滚动 ST-444** | **`42.94`** | **误差小 `95.1×`**（`+19.78 dB`） | **`0.9986`** | **`19.98`（`+3.18`）** | `2.91` |
-| | **Kagami AV1 + 滚动 ST-444** | **`42.49`** | **误差小 `85.7×`**（`+19.33 dB`） | **`0.9985`** | **`17.72`（`+3.18`）** | `2.92` |
-| **3D FPS + 边角 HUD**（`5.4%` 4 Hz HUD，60fps 3D） | KRDP H.264 4:2:0 | `22.33` | `0.95×`（`-0.23 dB`） | `0.7729` | `16.73` | `2.95` |
+| | MS-RDPEGFX `AVC444v2` | `21.81` | `0.73×`（`-1.35 dB`） | `0.8230` | `44.14`（`18.13+26.01`） | `5.86` |
+| | 朴素 ST-444（无滚动复用） | `42.94` | `95.1×`（`+19.78 dB`） | `0.9986` | `283.69`（`+266.89`） | — |
+| | **Kagami HEVC + 滚动 ST-444** | **`42.94`** | **`95.1×`**（`+19.78 dB`） | **`0.9986`** | **`19.98`**（`+3.18`） | `2.91` |
+| | **Kagami AV1 + 滚动 ST-444** | **`42.49`** | **`85.7×`**（`+19.33 dB`） | **`0.9985`** | **`17.72`**（`+3.18`） | `2.92` |
+| **3D 运动 + HUD**（`5.4%` HUD） | KRDP H.264 4:2:0 | `22.33` | `0.95×`（`-0.23 dB`） | `0.7729` | `16.73` | `2.95` |
 | | Sunshine HEVC 4:2:0 | `22.56` | `1.0×`（基线） | `0.7624` | `17.30` | `2.91` |
-| | MS RDP `AVC444v2`（双流 H.264） | `23.33` | `1.2×`（`+0.77 dB`） | `0.5939` | `44.36`（`16.73+27.63`） | `5.79` |
-| | **Kagami HEVC + ST-444** | **`40.35`** | **误差小 `60.1×`**（`+17.79 dB`） | `0.7669` | `17.89`（`+0.59`） | `2.91` |
-| | **Kagami AV1 + ST-444** | **`34.48`** | **误差小 `15.6×`**（`+11.92 dB`） | `0.6656` | **`16.15`（省 `6.6%`）** | `2.85` |
-| **静态阅读 / 暂停**（`0%` 像素变化，1.0 s） | KRDP H.264 4:2:0 | `29.26` | `0.98×`（`-0.07 dB`） | `0.9685` | `5.33` | `2.92` |
+| | MS-RDPEGFX `AVC444v2` | `23.33` | `1.2×`（`+0.77 dB`） | `0.5939` | `44.36`（`16.73+27.63`） | `5.79` |
+| | **Kagami HEVC + ST-444** | **`40.35`** | **`60.1×`**（`+17.79 dB`） | `0.7669` | `17.89`（`+0.59`） | `2.91` |
+| | **Kagami AV1 + ST-444** | **`34.48`** | **`15.6×`**（`+11.92 dB`） | `0.6656` | **`16.15`**（`-6.6%`） | `2.85` |
+| **静态阅读**（`0%` 变化） | KRDP H.264 4:2:0 | `29.26` | `0.98×`（`-0.07 dB`） | `0.9685` | `5.33` | `2.92` |
 | | Sunshine HEVC 4:2:0 | `29.33` | `1.0×`（基线） | `0.9688` | `6.41` | `2.88` |
-| | MS RDP `AVC444v2`（双流 H.264） | `33.04` | `2.3×`（`+3.71 dB`） | `0.9808` | `6.81`（`5.33+1.49`） | `5.71` |
-| | **Kagami HEVC + 静态跳帧** | **`43.36`** | **误差小 `25.3×`**（`+14.03 dB`） | **`0.9985`** | **`0.11`（省 `58×`）** | `0.05` |
-| | **Kagami AV1 + 静态跳帧** | **`43.02`** | **误差小 `23.4×`**（`+13.69 dB`） | **`0.9983`** | **`0.06`（省 `107×`）** | `0.05` |
+| | MS-RDPEGFX `AVC444v2` | `33.04` | `2.3×`（`+3.71 dB`） | `0.9808` | `6.81`（`5.33+1.49`） | `5.71` |
+| | **Kagami HEVC + 静态跳帧** | **`43.36`** | **`25.3×`**（`+14.03 dB`） | **`0.9985`** | **`0.11`**（省 `58.3×`） | `0.05` |
+| | **Kagami AV1 + 静态跳帧** | **`43.02`** | **`23.4×`**（`+13.69 dB`） | **`0.9983`** | **`0.06`**（省 `106.8×`） | `0.05` |
 
-> **对数 dB 尺度说明**：由于 $\text{PSNR} = 10 \log_{10}(255^2 / \text{MSE})$，每提高 `10 dB` 代表像素均方误差缩小 **10 倍**。YUV 4:2:0 硬件在彩色小字上的物理天花板被锁死在 `25.08 dB`（即使无限码率依然可见彩边发糊），而 **`> 40 dB`（`SSIM 0.9985+`）** 即跨入广播级“视觉无损”区间，因此 `+13.7` 至 `+19.8 dB` 对应 **`23.4×` 至 `95.1×`** 的像素误差缩减。
+表 2 与图 3–4 揭示了三项核心规律：
+- **选择性 ST-444 全面优于双流 `AVC444v2`。** 双流 H.264 使硬件编码耗时翻倍（`2.9 → 5.8 ms/帧`），并在 3D 运动背景上耗费 `27.63 Mbps` 编码无意义色度残差（总计 `44.36 Mbps`，Kagami 仅 `17.89 Mbps`——省 **`2.48×`** 带宽且 HUD PSNR 高 **`+17.02 dB`**）。在 720 px/s IDE 滚屏中，副流 H.264 量化反而使 1–2 px 滚动字符色度失真（`21.81 dB` @ `44.14 Mbps`），而 Kagami 窄条带无损 QOI-CbCr 以 **`19.98 Mbps`**（省 **`2.21×`**）维持 **`42.94 dB`（`SSIM 0.9986`）**。
+- **滚动显存复用消融验证。** 关闭显存滚动平移会使 720 px/s 满屏代码滚屏的 ST-444 流量飙升至 `266.89 Mbps`；窄条带方案将其削减 **`83.9×`** 至 **`3.18 Mbps`**。
+- **AV1 + ST-444 严格支配 4:2:0 游戏串流。** 在视觉小说（`-20.8%`）、3D+HUD（`-6.6%`）与静态阅读（`-99.1%`）负载上，Kagami AV1 + ST-444 以**更低的总带宽**实现 **`15.6×` 至 `85.7×`** 的文字 MSE 缩减。在独立硬件 ROI 微基准中，直连 `hevc_vaapi` 注入 11 个 ROI 区域耗时 `4.09 ms/帧`（`39.7 KiB/帧`，较无 ROI 的 `35.3 KiB/帧` 向文字区倾斜 `+12.5%` 码率）。
 
-核心结论：
-- **选择性 ST-444 全面胜过双流 `AVC444v2`**：双流 H.264 使 GPU 编码耗时翻倍（`2.9 → 5.8 ms/帧`），在 3D FPS 场景白白耗费 **`27.63 Mbps`** 去编码 94.6% 3D 背景的色度残差（总计 `44.36 Mbps`，而 Kagami 仅 **`17.89 Mbps`**——省 **`2.48×`** 带宽且 HUD 清晰 **`+17.02 dB`**）；在满屏 IDE 滚屏中，副流 H.264 量化反而把 1–2 px 滚动色度压糊至 `21.81 dB`（`44.14 Mbps`），Kagami 窄条带无损 QOI-CbCr 则以 **`19.98 Mbps`**（省 **`2.21×`**）维持 **`42.94 dB`**。
-- **AV1 + ST-444 严格支配 4:2:0 串流器**：在 Galgame（`3.08 vs 3.89 Mbps`，`-20.8%`）、3D FPS+HUD（`16.15 vs 17.30 Mbps`，`-6.6%`）与静态阅读（`0.06 vs 6.41 Mbps`，`-99.1%`）中，Kagami AV1 + ST-444 以**更低的总带宽**实现高出 **`+11.9` 至 `+19.3 dB`** 的清晰度。
-- 在独立微基准 `kagami-host --bench-st444` 中，直连 `hevc_vaapi` 注入 11 个合并硬件 ROI 盒耗时 **`4.09 ms/帧`**（`39.7 KiB/帧`，较无 ROI 的 `35.3 KiB/帧` 定向倾斜 +12.5% 码率至文字区），`av1_vaapi` 耗时 **`8.45 ms/帧`**（`27.5 KiB/帧`）。
+### 7.3 多平面 DCC 零拷贝 DMA-BUF 捕获延迟
 
-### 6.2 多平面 DCC 零拷贝 DMA-BUF 对比 `wl_shm` CPU 回拷
+![图 5：主机捕获与硬件编码延迟对比——零拷贝 DMA-BUF 与 wl_shm CPU 回拷。](figures/fig2_dmabuf_speedup.svg)
 
-![图 2：主机采集+编码耗时对比——零拷贝 DMA-BUF vs wl_shm CPU 回拷](figures/fig2_dmabuf_speedup.svg)
+表 3 给出 AMD Radeon 780M 上每组 30 帧的捕获加编码实测对比：
 
-经 `kagami-host --bench-dmabuf` 在 AMD Radeon 780M 真实 RDNA3 DCC 显存上实测（每组 30 帧）：
-
-| 分辨率 | 编码器 | 传统 `wl_shm` CPU 回拷 (ms) | 内嵌 `wlroots-0.20` 零拷贝 DMA-BUF (ms) | 加速比 |
+| 分辨率 | 硬件编码器 | `wl_shm` CPU 回拷 (ms) | 内嵌 `wlroots-0.20` DMA-BUF (ms) | 加速比 |
 |---|---|---|---|---|
 | `1920×1080` | `hevc_vaapi` | `5.05` | **`3.63`** | **`1.39×`**（`-1.42 ms`） |
 | `1920×1080` | `av1_vaapi` | `9.04` | **`7.03`** | **`1.29×`**（`-2.01 ms`） |
 | `2560×1440` | `hevc_vaapi` | `9.24` | **`5.99`** | **`1.54×`**（`-3.25 ms`） |
 | `2560×1440` | `av1_vaapi` | `13.54` | **`10.89`** | **`1.24×`**（`-2.65 ms`） |
 
-在 `2560×1440` 下，消除 CPU 回拷将 HEVC 耗时从超出 120 fps 帧预算（`8.33 ms`）的 `9.24 ms` 压至 **`5.99 ms`**，正式解锁 ProMotion Retina 120 fps 原生流畅投射。
+在 `2560×1440` 分辨率下，消除 CPU 回拷将 HEVC 单帧耗时从超出 120 fps 预算（`8.33 ms`）的 `9.24 ms` 压至 **`5.99 ms`**，支撑 120 Hz 高 DPI 原生投射。
 
-### 6.3 跨层 QUIC 在 Gilbert-Elliott 突发丢包信道下的消融实验
+### 7.4 Gilbert-Elliott 突发丢包信道传输消融
 
-![图 3：Gilbert-Elliott Wi-Fi 突发丢包下跨层 QUIC 对比各类基线](figures/fig3_transport_ablation.svg)
+![图 6：Gilbert-Elliott 突发丢包下的 P99 帧延迟与卡顿率对比（60 fps，36 KiB/帧，6.0 ms RTT）。](figures/fig3_transport_ablation.svg)
 
-经 `kagami-host --bench-transport` 实测（`60 fps`，`36 KiB/帧`，`RTT = 6.0 ms`，每组 600 帧）：
+表 4 汇总了四种信道条件下 600 帧传输消融结果：
 
-| 信道环境 | 传输模式 | P50 (ms) | P95 (ms) | P99 (ms) | 卡顿率 | 平均 FEC 冗余 |
+| 信道条件 | 传输策略 | P50 (ms) | P95 (ms) | P99 (ms) | 卡顿率 | 平均 FEC |
 |---|---|---|---|---|---|---|
-| **干净局域网 (`0%`)** | TCP/可靠流 (RDP) | `3.7` | `4.4` | `4.5` | `0.0%` | `0.0%` |
+| 干净局域网（`0%`） | TCP/可靠流（RDP） | `3.7` | `4.4` | `4.5` | `0.0%` | `0.0%` |
 | | 固定 15% RS-FEC | `4.1` | `4.8` | `4.9` | `0.0%` | `15.0%` |
 | | **Kagami 跨层调度** | **`3.7`** | **`4.4`** | **`4.5`** | **`0.0%`** | **`0.0%`** |
-| **轻度随机丢包 (`2%`, $L_b=1.2$)** | TCP/可靠流 (RDP) | `10.3` | `41.5` | `57.0` | `45.7%` | `0.0%` |
+| 轻度随机（`2%`, $L_b=1.2$） | TCP/可靠流（RDP） | `10.3` | `41.5` | `57.0` | `45.7%` | `0.0%` |
 | | UDP+PLI（无 FEC） | `14.9` | `21.0` | `21.1` | `83.3%` | `0.0%` |
 | | 固定 15% RS-FEC | `4.1` | `4.8` | `4.9` | `0.0%` | `15.0%` |
 | | **Kagami 跨层调度** | **`4.1`** | **`4.8`** | **`4.9`** | **`0.0%`** | **`10.4%`** |
-| **Wi-Fi 突发丢包 (`5%`, $L_b=3.0$)** | TCP/可靠流 (RDP) | `69.2` | `153.1` | `172.2` | `50.0%` | `0.0%` |
+| Wi-Fi 突发（`5%`, $L_b=3.0$） | TCP/可靠流（RDP） | `69.2` | `153.1` | `172.2` | `50.0%` | `0.0%` |
 | | UDP+PLI（无 FEC） | `15.0` | `20.9` | `21.1` | `87.3%` | `0.0%` |
 | | 固定 15% RS-FEC | `4.3` | `13.2` | `13.9` | `9.3%` | `15.0%` |
 | | **Kagami 跨层调度** | **`4.2`** | **`4.9`** | **`12.4`** | **`0.8%`** | `28.2%` |
-| **重度突发丢包 (`10%`, $L_b=4.0$)** | TCP/可靠流 (RDP) | `175.7` | `184.3` | `184.4` | `64.8%` | `0.0%` |
+| 重度突发（`10%`, $L_b=4.0$） | TCP/可靠流（RDP） | `175.7` | `184.3` | `184.4` | `64.8%` | `0.0%` |
 | | 固定 15% RS-FEC | `4.4` | `13.7` | `14.0` | `25.3%` | `15.0%` |
 | | **Kagami 跨层调度** | **`4.2`** | **`12.1`** | **`12.6`** | **`2.3%`** | `37.5%` |
 
-`kagami-host --bench-fec` 进一步验证 1%/5%/10% 丢包下 64 KiB 帧恢复率 **100.0% 字节精确**，编码吞吐 **`330.7 / 184.7 / 136.5 MB/s`**、解码吞吐 **`1,438.2 / 433.4 / 252.8 MB/s`**（亚毫秒级）。
+在 5% 相关突发丢包（$L_b = 3.0$）下，Kagami 卡顿率较固定 15% FEC 降低 **`11.6×`**（`0.8%` vs. `9.3%`），较 TCP/RDP 降低 **`62.5×`** 且 P99 延迟低 **`13.9×`**（`12.4 ms` vs. `172.2 ms`），同时在干净局域网下保持 `0.0%` 冗余。独立柯西 `GF(2^8)` 微基准验证 64 KiB 帧在 1%/5%/10% 丢包下恢复率 `100.0%`，编解码吞吐分别为 `330.7 / 184.7 / 136.5 MB/s` 与 `1,438.2 / 433.4 / 252.8 MB/s`。
 
-### 6.4 端到端真机局域网实测（`nolan-arch` ↔ `nolan-mac`）
+### 7.5 端到端硬件局域网实测
 
-![图 4：端到端运动到光子延迟拆解对比](figures/fig4_pipeline_breakdown.svg)
+![图 7：5 GHz Wi-Fi 6 链路端到端运动到光子延迟拆解（AMD Radeon 780M ↔ Apple M5）。](figures/fig4_pipeline_breakdown.svg)
 
-在同屋 5 GHz Wi-Fi 6 链路（`1200.9 Mbps` 对称，`-19 dBm`）上实测：
-- **Kagami AV1 SCC（AMD VCN 4.0 → Apple M5 VideoToolbox AV1）**：**`59.9 fps`**、**`3.33 ms` QUIC RTT**、**`1.56 ms` 硬件解码**、`0` 丢帧、`0` 解码失败、首帧 `0.2 s`（Metal GPU 读回 `100.0%` 非黑屏）。
-- **Kagami HEVC + 实时 Retina 1:1 缩放（`2560×1440 @ 2.0×`）**：**`4.18 ms` QUIC RTT**，`ResizeSession` `< 50 ms` 动态无缝生效、`0` 解码失败、`100.0%` GPU 非黑屏。
-- **Kagami 1.0 真机 Metal ST-444 融合链路（`nolan-arch` ↔ `nolan-mac`）**：**HEVC + 32-ROI + ST-444**（RTT `4.84 ms`、解码 `2.60 ms`、首帧 `0.2 s`）与 **AV1 SCC + ST-444**（RTT `5.57 ms`、解码 `2.50 ms`、首帧 `0.1 s`）双模式均以 `0` 丢帧、`0` 解码失败与 `100.0%` GPU 非黑屏通过。
-- **同机基线实测**：**KRDP 6.8.4** TCP `:3389` RTT `3.82 ms`，但仅支持 H.264、无音频、无无头应用沙箱；**RustDesk 1.5.5** 经中继打洞延迟 `63 ms`、`h265: false`、软编/内存拷贝锁定 `30 fps`。
-- **主机守护进程待机开销**：`kagami-host.service` 待机常驻内存 **`20.7 MiB`**、**`0%` GPU**，104 秒待机累计 CPU 仅 `183 ms`。
+在 AMD Radeon 780M ↔ Apple M5 5 GHz Wi-Fi 6 实网链路上的端到端测试显示：
+- **AV1 SCC 硬件全链路**：`59.9 fps`、`3.33 ms` QUIC RTT、`1.56 ms` Apple M5 VideoToolbox 硬解、`0` 丢帧、`0` 解码错、首帧 `0.2 s`、GPU 读回 `100.0%` 非黑屏。
+- **HEVC + 动态高 DPI 缩放（`2560×1440 @ 2.0×`）**：`4.18 ms` QUIC RTT，`ResizeSession` `< 50 ms` 无缝生效，`0` 解码错。
+- **端到端 Metal ST-444 融合验证**：HEVC + 32-ROI + ST-444（RTT `4.84 ms`、解码 `2.60 ms`、首帧 `0.2 s`）与 AV1 SCC + ST-444（RTT `5.57 ms`、解码 `2.50 ms`、首帧 `0.1 s`）均达成 `0` 丢帧、`0` 着色器/解码错误与 `100.0%` GPU 非黑屏读回。
+- **同机基线对比**：KRDP 6.8.4 TCP RTT `3.82 ms`，但仅支持 H.264（无 HEVC/AV1、音频及无头应用沙箱）；RustDesk 1.5.5 经中继 RTT 达 `63 ms` 且 RAM 拷贝 H.264 锁定 `30 fps`。主机守护进程待机常驻仅 `20.7 MiB` RSS、`0%` GPU。
 
-### 6.5 零人工全栈自动化 E2E QA 套件（`kagami-host --qa-suite`）
+### 7.6 自动化端到端验证套件
 
-交互式图形投射链路的端到端回归（如静默黑屏、AV1 OBU 序列头丢失、动态缩放卡死、音频断流）极难靠纯人工点击稳定捕获。[host-rs/src/qa_suite.rs](../host-rs/src/qa_suite.rs) 内置自包含的 IETF QUIC v1 自动化验证客户端，可在 **`7.33 s`** 内对线上 `kagami-host` 守护进程完成 **8 项全栈不变量**确定性验收：
+为替代低效且易漏检跨层回归（如切换编解码后黑屏、AV1 序列头缺失、动态缩放卡死或断音）的人工 GUI 点击测试，我们实现了内置 IETF QUIC v1 自动化验证客户端（`--qa-suite`），可在 `7.33 s` 内确定性校验 8 项全栈不变量：
 
-```text
-=== Kagami Zero-Human Full-Stack E2E QA Suite (127.0.0.1:48910) ===
-[PASS 1/8] QUIC Handshake & Catalog (6 apps, RTT=0.08 ms)
-[PASS 2/8] HEVC + 32-ROI + ST-444 E2E (rx=105f, dec=105f, nonBlack=100.0%, st444_tiles=817, kf=39ms)
-[PASS 4/8] Interactive Input Plane (0x02) -> Live Pixel Verification (csum 32084748 -> 32080298)
-[PASS 3/8] Hardware AV1 OBU E2E (rx=72f, dec=72f, nonBlack=100.0%, seqHdr=true)
-[PASS 5/8] Headless Wayland + Live Retina Resize (1280x720 -> 1920x1080@2x) + Opus Audio (48kHz stereo OK, pkts=150)
-[PASS 7/8] Cross-Layer Congestion & Gilbert-Elliott RS-FEC Feedback (state=overusing, video_br=9043kbps, fec=38%)
-[PASS 6/8] Reconnect Cached IDR Instant Replay (first_idr=0.5 ms < 500 ms)
-[PASS 8/8] Clean StopSession Teardown (active_session=None, 0% GPU)
-=== ALL 8/8 ZERO-HUMAN E2E QA SCENARIOS PASSED in 7.33s ===
-```
-
-每项媒体用例均将真实 QUIC 收到的硬件码流送入 `ffmpeg` 实际解码（校验非黑屏像素 `>= 80%` 及注入 `0x02` 键鼠输入后的像素校验和变化），逐瓦片验证 ST-444 QOI-CbCr 编解码往返，并断言动态 Retina 缩放、48 kHz Opus 音频、`< 500 ms` 缓存 IDR 秒重连与 `0%` GPU 彻底释放。
+| 序号 | 真实 QUIC v1 链路自动化验证不变量 | AMD 780M 实测结果 |
+|---|---|---|
+| 1 | TLS 1.3 握手、应用目录查询与 RTT 探测 | `6` 个应用，`RTT = 0.08 ms` |
+| 2 | 真实 HEVC + 32-ROI + ST-444 码流 `ffmpeg` 硬/软解与瓦片往返 | `105/105` 帧，`100.0%` 非黑屏，`817` 个 ST-444 瓦片，IDR `39 ms` |
+| 3 | 真实硬件 AV1 OBU 序列头校验 + IVF 封装 `ffmpeg` 解码 | `72/72` 帧，`100.0%` 非黑屏，`OBU_SEQ_HDR = true` |
+| 4 | 闭环 `0x02` 二进制指针点击注入 → 解码帧像素校验和变化 | 帧校验和发生确定性变更（`32084748 → 32080298`） |
+| 5 | 无头 Wayland 桌面 + 实时 Retina `ResizeSession(1920, 1080, 2.0)` + Opus | 输出 `1920×1080 @ 2.0×`，`48 kHz` 立体声正常，`150` 个 Opus 包 |
+| 6 | 断开后新建 QUIC 连接重连，验证缓存 IDR 秒回放（`< 500 ms`） | 首帧 IDR 回放耗时 `0.5 ms` |
+| 7 | 注入 5% 突发丢包反馈（$L_b = 3.0$）→ 拥塞退避与自适应 RS-FEC | `state = overusing`，`video_br = 9,043 kbps`，`fec = 38%` |
+| 8 | 干净 `StopSession` 销毁与零 GPU 残留断言 | `active_session = None`，`0%` GPU |
 
 ---
 
-## 7. 真实系统排障教训与底层踩坑沉淀
+## 8. 系统实现经验与局限性
 
-1. **AMD RDNA3 多平面 DCC `DRM_PRIME_2` 导入陷阱**：直接把 DRM fourcc（`XR24`）写入 `VADRMPRIMESurfaceDescriptor.fourcc` 或遗漏 Plane 1（DCC 元数据）会导致 `vaCreateSurfaces` 静默报错；必须拆分 `VA_FOURCC_BGRX` 与 `DRM_FORMAT_XRGB8888`、用 `lseek(fd, 0, SEEK_END)` 查询真实 GEM BO 字节数并完整透传 `n_planes`。
-2. **KDE 6 分数缩放指针相位偏移（`2560×1600 @ 1.75×`）**：`RemoteDesktop.NotifyPointerMotionAbsolute` 需要 KWin 的**逻辑流坐标**（`1463×914`）而非物理 PipeWire 尺寸，混用会导致鼠标呈线性相位漂移。
-3. **KDE 6 XDG Portal 持久化与锁屏黑屏陷阱**：联合会话中 `ScreenCast.SelectSources` 禁止传 `persist_mode`/`restore_token`（必须只放在 `RemoteDesktop.SelectDevices`）；同时 `kscreenlocker` 锁屏后会静默输出纯黑帧而不报错，须前置检测 `org.freedesktop.ScreenSaver.GetActive`。
-4. **Apple `Network.framework` 512 单向流配额耗尽**：每个关键帧新建 QUIC 单向流会在运行约 20 分钟后耗尽默认流配额导致冻结；改为单条持久视频单向流（仅在真实拥塞滞后时轮转）+ `initialMaxStreamsUnidirectional = 65535` 彻底根治。
-5. **全帧 PNG 突发饿死 QUIC 控制面**：2–5 MiB 全屏 2K PNG 曾将 `Ping/Pong` RTT 挤升至 `~100 ms`；替换为有界 ST-444 色度补丁（`<= 180 KiB`）+ Priority-100 控制流后 RTT 稳定在 `3–4 ms`。
+**底层实现经验。** 五项隐蔽的驱动与系统交互曾显著影响稳定性：（1）*RDNA3 多平面 DCC 导入*——将 DRM fourcc `XR24` 填入 `VADRMPRIMESurfaceDescriptor.fourcc` 或遗漏 DCC Plane 1 会引发 `vaCreateSurfaces` 静默失败，须分离 `VA_FOURCC_BGRX` 与 `DRM_FORMAT_XRGB8888` 并通过 `lseek` 获取真实 GEM BO 尺寸；（2）*分数缩放坐标相位*——KDE KWin `RemoteDesktop.NotifyPointerMotionAbsolute` 要求逻辑流坐标（`2560×1600 @ 1.75×` 下为 `1463×914`）而非物理 PipeWire 尺寸；（3）*XDG Portal 持久化与锁屏*——联合会话中 `ScreenCast.SelectSources` 拒绝 `persist_mode`（令牌仅可传给 `RemoteDesktop.SelectDevices`），且 `kscreenlocker` 会静默输出纯黑帧，需前置探测 `ScreenSaver.GetActive`；（4）*QUIC 单向流配额耗尽*——每关键帧新建单向流会在约 20 分钟后耗尽 Apple `Network.framework` 512 流窗口，改为单条持久流即可根治；（5）*控制面饥饿*——无界 2–5 MiB 全屏 PNG 突发曾将 RTT 推高至 `~100 ms`，切换为有界 ST-444 色度补丁（`<= 180 KiB`）与 Priority-100 调度后彻底消除。
+
+**局限性与后续工作。** 当前无头会话已完整具备零拷贝 DMA-BUF、32-ROI、ST-444 与 `wp_cursor_shape_v1`，而实体桌面 Portal 路径尚以 `cursor_mode=1` 运行，未直接通过 `libpipewire` 读取 `SPA_META_Cursor` 自定义光标位图。将 ST-444 色度纹理拓展至 `rg16Unorm` 并结合 `VAProfileHEVCMain10`（`P010`）与 Metal `rgba16Float` EDR 渲染，可平滑演进至 10-bit PQ HDR。此外，平台无关的 Swift 传输核心可直接支撑后续 iPadOS/iOS 触控与手柄前端而无需修改协议。
 
 ---
 
-## 8. 局限性与后续工程演进方向
+## 9. 结论
 
-- **KDE 实体桌面自定义光标位图与 ST-444**：当前无头会话已完整具备零拷贝 DMA-BUF、32-ROI、ST-444 与 `wp_cursor_shape_v1`，而 `live-desktop` 实体桌面路径目前走零拷贝 PipeWire DMA-BUF + `cursor_mode=1`（0 ms 本地光标但不含 KDE 自定义位图）；直接以 `libpipewire` 读取 `SPA_META_Cursor` 即可补齐。
-- **10-bit HDR（`P010`）扩展**：AMD VCN 4.0（`VAProfileHEVCMain10`）与 Apple M5 Liquid Retina XDR 均原生支持 10-bit PQ HDR，可将 ST-444 纹理扩展为 `rg16Unorm` 并开启 Metal `rgba16Float` EDR 渲染。
-- **移动端与触控投射**：`StreamCore` 已完全平台无关，封装为 iPadOS/iOS 触控与手柄前端无需修改任何底层协议。
+本文设计并实现了远程应用投射系统 **Kagami**，有效打破了远程桌面排版锐度与云游戏低延迟之间的传统权衡。通过将实时 `64×64` 语义分类、32 区域 VA-API 硬件 ROI、滚动感知 ST-444 色度融合、静态空闲跳帧、多平面 DCC 零拷贝合成、图集裁剪无根多窗口与 Gilbert-Elliott 突发感知 QUIC FEC 深度协同，Kagami 在保持与专用 3D 游戏串流系统同级硬件编码延迟下限的同时，实现了 `23.4×–95.1×` 的文字像素误差缩减、`58×–107×` 的静态带宽节省、相比双流 `AVC444v2` 低 `2.21×–3.71×` 的总码率、`0.0 ms` 本地 120 Hz 光标以及无线突发丢包下 `11.6×–62.5×` 的卡顿率下降。
 
 ---
 
-## 一键复现命令
+## 参考文献
 
-```bash
-# 1. Linux 主机端单测、硅片微基准与零人工 8 场景 E2E QA（需 VA-API + wlroots-0.20）
-cd host-rs
-cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test
-cargo build --release
-./target/release/kagami-host --bench-st444
-./target/release/kagami-host --bench-dmabuf
-./target/release/kagami-host --bench-fec
-./target/release/kagami-host --bench-transport
-./target/release/kagami-host --qa-suite
-
-# 2. 全量 KagamiBench 码流 PSNR/SSIM 基准、SVG 图表与中英文 PDF 技术报告生成
-python3 bench/run_kagami_bench.py host-rs/target/release/kagami-host bench/results.json
-python3 bench/generate_figures.py
-python3 docs/build_pdfs.py
-
-# 3. macOS 原生客户端格式校验、单测与打包（macOS 14+，Swift 6+）
-cd client-apple
-swift format lint --strict --configuration .swift-format --recursive Sources Tests Package.swift
-swift test
-./scripts/bundle-mac-app.sh /Applications/Kagami.app
-```
+1. Microsoft Corporation. *[MS-RDPEGFX]: Remote Desktop Protocol: Graphics Pipeline Extension (AVC444v2)*, Open Specifications Documentation, 2024.
+2. Amazon Web Services. *Amazon DCV (formerly NICE DCV): High-Performance Remote Display Protocol Technical Overview*, 2024.
+3. Citrix Systems. *HDX Thinwire Plus and Selective H.264/H.265 Build-to-Lossless Architecture*, Technical Whitepaper, 2023.
+4. HP Inc. *HP Anyware PCoIP Ultra Protocol Technical Overview*, 2024.
+5. AnyDesk Software GmbH. *DeskRT Low-Latency Interactive Desktop Codec Architecture*, 2023.
+6. LizardByte. *Sunshine & Moonlight: Self-Hosted Hardware-Accelerated Game Streaming*, 2025.
+7. Games on Whales. *Wolf: Headless Wayland Streaming Server with Zero-Copy DMA-BUF Capture*, 2025.
+8. Xpra Project. *Xpra: Multi-Platform Persistent Rootless Application Forwarding and Scroll Encoding*, 2025.
+9. M. Stoeckl. *Waypipe: Transparent Proxy for Wayland Applications*, 2024.
+10. J. Iyengar and M. Thomson. *QUIC: A UDP-Based Multiplexed and Secure Transport*, IETF RFC 9000, May 2021.
+11. T. Pauly, E. Kinnear, and D. Schinazi. *An Unreliable Datagram Extension to QUIC*, IETF RFC 9221, March 2022.
+12. S. Fouladi, J. Emmons, E. Orbay, C. Wu, R. S. Wahby, and K. Winstein. *Salsify: Low-Latency Network Video through Tighter Integration between a Video Codec and a Transport Protocol*, USENIX NSDI, 2018.
+13. S. Holmer, H. Lundin, G. Carlucci, L. De Cicco, and S. Mascolo. *A Google Congestion Control Algorithm for Real-Time Communication*, IETF draft-ietf-rmcat-gcc, 2017.
+14. E. N. Gilbert. *Capacity of a Burst-Noise Channel*, Bell System Technical Journal, 39(5):1253–1265, 1960; E. O. Elliott, *Estimates of Error Rates for Codes on Burst-Noise Channels*, BSTJ, 42(5):1977–1997, 1963.
+15. X. Zhang et al. *EyeNexus: Content- and Gaze-Aware Region-of-Interest Interactive Cloud Streaming*, ACM MMSys, 2025.
