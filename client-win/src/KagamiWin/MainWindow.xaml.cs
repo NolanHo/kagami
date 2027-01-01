@@ -1,15 +1,18 @@
 // Copyright 2026 NolanHo
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Media;
-using System.Windows.Shapes;
 using KagamiCore;
+using Microsoft.UI;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Graphics;
 
 namespace KagamiWin;
 
-public partial class MainWindow : Window
+public sealed partial class MainWindow : Window
 {
     private readonly HostStore _hostStore = new();
     private readonly KagamiSession _session = new(enableAudioPlayback: true);
@@ -17,28 +20,37 @@ public partial class MainWindow : Window
     private string _selectedCategory = "all";
     private bool _pendingFullscreen;
 
-    private static readonly (string Id, string Label)[] Categories =
+    private static readonly (string Id, string Label, string Glyph)[] Categories =
     [
-        ("all", "全部应用"),
-        ("desktop", "云桌面"),
-        ("apps", "应用与游戏"),
-        ("diagnostic", "工具与诊断"),
+        ("all", "全部应用", "\uE80A"),
+        ("desktop", "云桌面", "\uE7F4"),
+        ("apps", "应用与游戏", "\uE7FC"),
+        ("diagnostic", "工具与诊断", "\uE9D9"),
     ];
 
     public MainWindow()
     {
         InitializeComponent();
-        SourceInitialized += (_, _) => Win32Interop.ApplyWindows11Chrome(this, ThemeManager.IsDark);
-        Loaded += OnLoaded;
-        Closed += OnWindowClosed;
 
-        _session.StateChanged += () => Dispatcher.BeginInvoke(RefreshUi);
-        _session.ErrorOccurred += err => Dispatcher.BeginInvoke(() =>
+        var appWin = Win32Interop.GetAppWindow(this);
+        Win32Interop.ApplyAppIcon(appWin);
+        appWin.Resize(new SizeInt32(1100, 720));
+
+        ExtendsContentIntoTitleBar = true;
+        SetTitleBar(AppTitleBar);
+
+        if (_session.Renderer.EnsureInitialized())
         {
-            ErrorText.Text = err;
-            ErrorBanner.Visibility = Visibility.Visible;
+            GpuAdapterBadge.Text = $"Direct3D 11 Zero-Copy · {_session.Renderer.AdapterName}";
+        }
+
+        _session.StateChanged += () => DispatcherQueue.TryEnqueue(RefreshUi);
+        _session.ErrorOccurred += err => DispatcherQueue.TryEnqueue(() =>
+        {
+            ErrorInfoBar.Message = err;
+            ErrorInfoBar.IsOpen = true;
         });
-        _session.SessionStopped += reason => Dispatcher.BeginInvoke(() =>
+        _session.SessionStopped += _ => DispatcherQueue.TryEnqueue(() =>
         {
             if (_playerWindow is not null)
             {
@@ -47,19 +59,20 @@ public partial class MainWindow : Window
             }
             RefreshUi();
         });
+
+        RootGrid.Loaded += OnLoaded;
+        Closed += OnWindowClosed;
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
-        FfmpegWarningBanner.Visibility = FfmpegBootstrap.EnsureInitialized()
-            ? Visibility.Collapsed
-            : Visibility.Visible;
+        FfmpegInfoBar.IsOpen = !FfmpegBootstrap.EnsureInitialized();
         BuildSidebar();
         RefreshUi();
         await ConnectSelectedHostAsync();
     }
 
-    private async void OnWindowClosed(object? sender, EventArgs e)
+    private async void OnWindowClosed(object sender, WindowEventArgs args)
     {
         if (_playerWindow is not null)
         {
@@ -73,9 +86,10 @@ public partial class MainWindow : Window
     {
         var profile = _hostStore.SelectedHost;
         StatusLabel.Text = "正在连接...";
-        StatusDot.Fill = (Brush)FindResource("WarnBrush");
+        StatusDot.Fill = GetThemeBrush("WarnBrush");
         RttLabel.Text = "";
-        ErrorBanner.Visibility = Visibility.Collapsed;
+        ErrorInfoBar.IsOpen = false;
+        EmptySpinner.IsActive = true;
 
         try
         {
@@ -84,14 +98,15 @@ public partial class MainWindow : Window
                 profile.Port,
                 ExpectedFingerprint: string.IsNullOrWhiteSpace(profile.Fingerprint) ? null : profile.Fingerprint,
                 AllowInsecure: true,
-                ClientName: $"kagami-win ({Environment.MachineName})"));
+                ClientName: $"kagami-winui3 ({Environment.MachineName})"));
         }
         catch (Exception ex)
         {
             StatusLabel.Text = "连接失败";
-            StatusDot.Fill = (Brush)FindResource("DangerBrush");
-            ErrorText.Text = $"无法连接到 {profile.Host}:{profile.Port} — {ex.Message}";
-            ErrorBanner.Visibility = Visibility.Visible;
+            StatusDot.Fill = GetThemeBrush("DangerBrush");
+            ErrorInfoBar.Message = $"无法连接到 {profile.Host}:{profile.Port} — {ex.Message}";
+            ErrorInfoBar.IsOpen = true;
+            EmptySpinner.IsActive = false;
         }
         RefreshUi();
     }
@@ -104,78 +119,68 @@ public partial class MainWindow : Window
             bool selected = host.Id == _hostStore.SelectedHost.Id;
             var card = new Border
             {
-                CornerRadius = new CornerRadius(9),
-                Padding = new Thickness(10, 8, 8, 8),
-                Margin = new Thickness(0, 0, 0, 4),
-                Cursor = System.Windows.Input.Cursors.Hand,
-                Background = selected ? (Brush)FindResource("SelectionBrush") : Brushes.Transparent,
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(10, 7, 6, 7),
+                Background = selected ? GetThemeBrush("SelectionGlassBrush") : new SolidColorBrush(Colors.Transparent),
             };
 
-            var dock = new DockPanel();
-            var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            DockPanel.SetDock(actions, Dock.Right);
+            var row = new Grid();
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var editBtn = new Button
-            {
-                Content = "编辑",
-                Style = (Style)FindResource("SubtleButton"),
-                Padding = new Thickness(5, 2, 5, 2),
-                FontSize = 11,
-            };
-            editBtn.Click += async (_, ev) =>
-            {
-                ev.Handled = true;
-                var dlg = new HostEditorDialog(host) { Owner = this };
-                if (dlg.ShowDialog() == true)
-                {
-                    _hostStore.Upsert(dlg.Result);
-                    BuildSidebar();
-                    await ConnectSelectedHostAsync();
-                }
-            };
-            actions.Children.Add(editBtn);
-
-            if (_hostStore.Hosts.Count > 1)
-            {
-                var delBtn = new Button
-                {
-                    Content = "×",
-                    Style = (Style)FindResource("SubtleButton"),
-                    Padding = new Thickness(5, 2, 5, 2),
-                    FontSize = 12,
-                };
-                delBtn.Click += async (_, ev) =>
-                {
-                    ev.Handled = true;
-                    _hostStore.Delete(host.Id);
-                    BuildSidebar();
-                    await ConnectSelectedHostAsync();
-                };
-                actions.Children.Add(delBtn);
-            }
-
-            var info = new StackPanel();
+            var info = new StackPanel { Spacing = 1 };
             info.Children.Add(new TextBlock
             {
                 Text = host.Name,
+                FontFamily = (FontFamily)Application.Current.Resources["UiFont"],
                 FontSize = 13,
-                FontWeight = selected ? FontWeights.SemiBold : FontWeights.Medium,
-                Foreground = (Brush)FindResource("InkPrimaryBrush"),
+                FontWeight = selected ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Medium,
+                Foreground = GetThemeBrush("InkPrimaryBrush"),
                 TextTrimming = TextTrimming.CharacterEllipsis,
             });
             info.Children.Add(new TextBlock
             {
                 Text = $"{host.Host}:{host.Port}",
-                FontFamily = (FontFamily)FindResource("MonoFont"),
+                FontFamily = (FontFamily)Application.Current.Resources["MonoFont"],
                 FontSize = 11,
-                Foreground = (Brush)FindResource("InkMutedBrush"),
+                Foreground = GetThemeBrush("InkMutedBrush"),
             });
+            Grid.SetColumn(info, 0);
+            row.Children.Add(info);
 
-            dock.Children.Add(actions);
-            dock.Children.Add(info);
-            card.Child = dock;
+            var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+            var editBtn = new Button
+            {
+                Content = new FontIcon { Glyph = "\uE70F", FontSize = 11 },
+                Padding = new Thickness(6, 4, 6, 4),
+                Background = new SolidColorBrush(Colors.Transparent),
+                BorderThickness = new Thickness(0),
+            };
+            editBtn.Click += async (_, _) => await ShowHostDialogAsync(host);
+            btns.Children.Add(editBtn);
 
-            card.MouseLeftButtonUp += async (_, _) =>
+            if (_hostStore.Hosts.Count > 1)
+            {
+                var delBtn = new Button
+                {
+                    Content = new FontIcon { Glyph = "\uE711", FontSize = 11 },
+                    Padding = new Thickness(6, 4, 6, 4),
+                    Background = new SolidColorBrush(Colors.Transparent),
+                    BorderThickness = new Thickness(0),
+                };
+                delBtn.Click += async (_, _) =>
+                {
+                    _hostStore.Delete(host.Id);
+                    BuildSidebar();
+                    await ConnectSelectedHostAsync();
+                };
+                btns.Children.Add(delBtn);
+            }
+            Grid.SetColumn(btns, 1);
+            row.Children.Add(btns);
+
+            card.Child = row;
+            card.Tapped += async (_, _) =>
             {
                 if (_hostStore.SelectedHostId != host.Id || !_session.IsConnected)
                 {
@@ -184,25 +189,38 @@ public partial class MainWindow : Window
                     await ConnectSelectedHostAsync();
                 }
             };
-
             HostListPanel.Children.Add(card);
         }
 
         CategoryListPanel.Children.Clear();
-        foreach (var (id, label) in Categories)
+        foreach (var (id, label, glyph) in Categories)
         {
             bool active = _selectedCategory == id;
+            var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+            content.Children.Add(new FontIcon
+            {
+                Glyph = glyph,
+                FontSize = 13.5,
+                Foreground = active ? GetThemeBrush("BrandAccentBrush") : GetThemeBrush("InkSecondaryBrush"),
+            });
+            content.Children.Add(new TextBlock
+            {
+                Text = label,
+                FontFamily = (FontFamily)Application.Current.Resources["UiFont"],
+                FontSize = 13,
+                FontWeight = active ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
+                Foreground = active ? GetThemeBrush("BrandAccentBrush") : GetThemeBrush("InkPrimaryBrush"),
+            });
+
             var btn = new Button
             {
-                Content = label,
+                Content = content,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Left,
                 Padding = new Thickness(10, 7, 10, 7),
-                Margin = new Thickness(0, 0, 0, 2),
-                FontSize = 13,
-                FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal,
-                Foreground = active ? (Brush)FindResource("AccentBrush") : (Brush)FindResource("InkSecondaryBrush"),
-                Background = active ? (Brush)FindResource("SelectionBrush") : Brushes.Transparent,
-                Style = (Style)FindResource("SubtleButton"),
+                CornerRadius = new CornerRadius(8),
+                BorderThickness = new Thickness(0),
+                Background = active ? GetThemeBrush("SelectionGlassBrush") : new SolidColorBrush(Colors.Transparent),
             };
             btn.Click += (_, _) =>
             {
@@ -216,16 +234,16 @@ public partial class MainWindow : Window
 
     private void RefreshUi()
     {
-        ThemeButton.Content = ThemeManager.IsDark ? "浅色" : "深色";
+        bool isDark = RootGrid.ActualTheme == ElementTheme.Dark;
+        ThemeToggleIcon.Glyph = isDark ? "\uE706" : "\uE708";
 
-        // Status Card
         if (_session.IsConnected)
         {
-            StatusDot.Fill = (Brush)FindResource("LiveBrush");
+            StatusDot.Fill = GetThemeBrush("LiveBrush");
             StatusLabel.Text = string.IsNullOrEmpty(_session.HostName) ? "已连接" : _session.HostName;
             RttLabel.Text = _session.Telemetry.RttMs > 0 ? $"{_session.Telemetry.RttMs:F1} ms" : "";
             EncoderLabel.Text = string.IsNullOrEmpty(_session.EncoderName)
-                ? "QUIC v1 · kagami/1"
+                ? "QUIC v1 · D3D11 Zero-Copy"
                 : $"{_session.EncoderName} · QUIC v1";
             if (!string.IsNullOrEmpty(_session.PeerFingerprint))
             {
@@ -235,7 +253,7 @@ public partial class MainWindow : Window
         }
         else
         {
-            StatusDot.Fill = (Brush)FindResource("InkMutedBrush");
+            StatusDot.Fill = GetThemeBrush("InkMutedBrush");
             if (StatusLabel.Text != "连接失败")
             {
                 StatusLabel.Text = "未连接";
@@ -243,28 +261,26 @@ public partial class MainWindow : Window
             RttLabel.Text = "";
         }
 
-        // Active Running Session Banner
         var running = _session.RunningSessionOnHost;
         if (running is not null)
         {
             ActiveSessionBanner.Visibility = Visibility.Visible;
             ActiveSessionTitle.Text = $"运行中 · {running.WindowTitle}";
-            ActiveSessionMeta.Text = $"{running.Width}×{running.Height} · {running.Fps} fps · {running.Codec.ToUpperInvariant()} · {running.EncoderName}" +
-                                     (running.AudioEnabled ? " · Opus" : "");
+            ActiveSessionMeta.Text =
+                $"{running.Width}×{running.Height} · {running.Fps} fps · {running.Codec.ToUpperInvariant()} · {running.EncoderName}" +
+                (running.AudioEnabled ? " · Opus" : "");
         }
         else
         {
             ActiveSessionBanner.Visibility = Visibility.Collapsed;
         }
 
-        // If streaming started from a launch call, open PlayerWindow automatically
         if (_session.IsStreaming && _playerWindow is null)
         {
             OpenPlayerWindow(_pendingFullscreen);
             _pendingFullscreen = false;
         }
 
-        // Filter apps
         var allApps = _session.Apps;
         List<AppEntry> filtered = _selectedCategory switch
         {
@@ -282,6 +298,7 @@ public partial class MainWindow : Window
             DesktopSection.Visibility = Visibility.Collapsed;
             AppsSection.Visibility = Visibility.Collapsed;
             EmptyStateCard.Visibility = Visibility.Visible;
+            EmptySpinner.IsActive = !_session.IsConnected && StatusLabel.Text == "正在连接...";
             EmptyTitle.Text = _session.IsConnected ? "远程主机暂无可投影应用" : "未连接到远程主机";
             EmptySubtitle.Text = _session.IsConnected
                 ? "请检查 host-rs 应用目录或点击右上角刷新"
@@ -290,19 +307,32 @@ public partial class MainWindow : Window
         }
 
         EmptyStateCard.Visibility = Visibility.Collapsed;
-
         var desktops = filtered.Where(IsDesktopApp).ToList();
         var nonDesktops = filtered.Where(a => !IsDesktopApp(a)).ToList();
 
-        // Render Remote Desktop Hero Cards
+        // Render Cloud Desktop Hero Grid (2 columns)
         DesktopGrid.Children.Clear();
+        DesktopGrid.ColumnDefinitions.Clear();
+        DesktopGrid.RowDefinitions.Clear();
         if (desktops.Count > 0)
         {
             DesktopSection.Visibility = Visibility.Visible;
-            DesktopGrid.Columns = desktops.Count == 1 ? 1 : 2;
-            foreach (var app in desktops)
+            int cols = desktops.Count == 1 ? 1 : 2;
+            for (int c = 0; c < cols; c++)
             {
-                DesktopGrid.Children.Add(BuildDesktopCard(app, running?.AppId == app.Id));
+                DesktopGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            }
+            int rows = (desktops.Count + cols - 1) / cols;
+            for (int r = 0; r < rows; r++)
+            {
+                DesktopGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            }
+            for (int i = 0; i < desktops.Count; i++)
+            {
+                var card = BuildDesktopCard(desktops[i], running?.AppId == desktops[i].Id);
+                Grid.SetRow(card, i / cols);
+                Grid.SetColumn(card, i % cols);
+                DesktopGrid.Children.Add(card);
             }
         }
         else
@@ -310,7 +340,7 @@ public partial class MainWindow : Window
             DesktopSection.Visibility = Visibility.Collapsed;
         }
 
-        // Render Apps & Games List
+        // Render Cloud Apps & Games Rows
         AppRowsPanel.Children.Clear();
         if (nonDesktops.Count > 0)
         {
@@ -334,84 +364,75 @@ public partial class MainWindow : Window
         {
             CornerRadius = new CornerRadius(12),
             Padding = new Thickness(16),
-            Margin = new Thickness(0, 0, 12, 10),
-            Background = (Brush)FindResource("SurfaceBrush"),
-            BorderBrush = isRunning ? (Brush)FindResource("LiveBrush") : (Brush)FindResource("HairlineBrush"),
+            Background = GetThemeBrush("CardGlassBrush"),
+            BorderBrush = isRunning ? GetThemeBrush("LiveBrush") : GetThemeBrush("CardStrokeBrush"),
             BorderThickness = new Thickness(1),
         };
 
-        var root = new StackPanel();
-        var header = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+        var root = new StackPanel { Spacing = 12 };
+        var header = new Grid { ColumnSpacing = 12 };
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var iconWell = new Border
         {
-            Width = 36,
-            Height = 36,
+            Width = 38,
+            Height = 38,
             CornerRadius = new CornerRadius(9),
-            Background = (Brush)FindResource("IconWellBrush"),
-            Margin = new Thickness(0, 0, 12, 0),
-            Child = new TextBlock
-            {
-                Text = "桌面",
-                FontSize = 11,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = (Brush)FindResource("AccentBrush"),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-            },
+            Background = GetThemeBrush("IconWellBrush"),
+            Child = new FontIcon { Glyph = "\uE7F4", FontSize = 17, Foreground = GetThemeBrush("BrandAccentBrush") },
         };
-        DockPanel.SetDock(iconWell, Dock.Left);
+        Grid.SetColumn(iconWell, 0);
         header.Children.Add(iconWell);
+
+        var titleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2 };
+        titleStack.Children.Add(new TextBlock
+        {
+            Text = app.Name,
+            FontFamily = (FontFamily)Application.Current.Resources["UiFont"],
+            FontSize = 14.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = GetThemeBrush("InkPrimaryBrush"),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        });
+        titleStack.Children.Add(new TextBlock
+        {
+            Text = string.IsNullOrWhiteSpace(app.Description) ? "低延迟 D3D11 零拷贝云桌面投影" : app.Description,
+            FontFamily = (FontFamily)Application.Current.Resources["UiFont"],
+            FontSize = 12,
+            Foreground = GetThemeBrush("InkSecondaryBrush"),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        });
+        Grid.SetColumn(titleStack, 1);
+        header.Children.Add(titleStack);
 
         var resChip = new Border
         {
             CornerRadius = new CornerRadius(6),
-            Padding = new Thickness(7, 2, 7, 2),
-            Background = (Brush)FindResource("ChipBrush"),
+            Padding = new Thickness(8, 3, 8, 3),
             VerticalAlignment = VerticalAlignment.Top,
+            Background = GetThemeBrush("ChipGlassBrush"),
             Child = new TextBlock
             {
                 Text = $"{app.DefaultWidth}×{app.DefaultHeight}",
+                FontFamily = (FontFamily)Application.Current.Resources["UiFont"],
                 FontSize = 11,
-                Foreground = (Brush)FindResource("InkSecondaryBrush"),
+                Foreground = GetThemeBrush("InkSecondaryBrush"),
             },
         };
-        DockPanel.SetDock(resChip, Dock.Right);
+        Grid.SetColumn(resChip, 2);
         header.Children.Add(resChip);
-
-        var titleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        titleStack.Children.Add(new TextBlock
-        {
-            Text = app.Name,
-            FontSize = 14.5,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = (Brush)FindResource("InkPrimaryBrush"),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        });
-        titleStack.Children.Add(new TextBlock
-        {
-            Text = string.IsNullOrWhiteSpace(app.Description) ? "低延迟自适应桌面投影" : app.Description,
-            FontSize = 12,
-            Margin = new Thickness(0, 2, 0, 0),
-            Foreground = (Brush)FindResource("InkSecondaryBrush"),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        });
-        header.Children.Add(titleStack);
         root.Children.Add(header);
 
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 6, 0, 0) };
-        var winBtn = new Button
-        {
-            Content = isRunning ? "进入窗口" : "窗口打开",
-            Style = (Style)FindResource("SecondaryPillButton"),
-            Margin = new Thickness(0, 0, 8, 0),
-        };
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8 };
+        var winBtn = new Button { Content = isRunning ? "进入窗口" : "窗口打开" };
         winBtn.Click += async (_, _) => await LaunchSelectedAsync(app, fullscreen: false);
 
         var fsBtn = new Button
         {
             Content = "全屏连接",
-            Style = (Style)FindResource("PrimaryPillButton"),
+            Style = (Style)Application.Current.Resources["AccentButtonStyle"],
         };
         fsBtn.Click += async (_, _) => await LaunchSelectedAsync(app, fullscreen: true);
 
@@ -428,63 +449,41 @@ public partial class MainWindow : Window
         var row = new Border
         {
             Padding = new Thickness(16, 12, 16, 12),
-            BorderBrush = (Brush)FindResource("HairlineSubtleBrush"),
+            BorderBrush = GetThemeBrush("DividerSubtleBrush"),
             BorderThickness = showDivider ? new Thickness(0, 0, 0, 1) : new Thickness(0),
         };
 
-        var dock = new DockPanel();
-
-        var launchBtn = new Button
-        {
-            Content = isRunning ? "进入窗口" : "启动",
-            Style = isRunning ? (Style)FindResource("PrimaryPillButton") : (Style)FindResource("SecondaryPillButton"),
-            VerticalAlignment = VerticalAlignment.Center,
-            MinWidth = 76,
-        };
-        launchBtn.Click += async (_, _) => await LaunchSelectedAsync(app, fullscreen: false);
-        DockPanel.SetDock(launchBtn, Dock.Right);
-        dock.Children.Add(launchBtn);
-
-        var resText = new TextBlock
-        {
-            Text = $"{app.DefaultWidth}×{app.DefaultHeight}",
-            FontSize = 12,
-            Foreground = (Brush)FindResource("InkMutedBrush"),
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(12, 0, 16, 0),
-        };
-        DockPanel.SetDock(resText, Dock.Right);
-        dock.Children.Add(resText);
+        var grid = new Grid { ColumnSpacing = 12 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var iconWell = new Border
         {
-            Width = 34,
-            Height = 34,
-            CornerRadius = new CornerRadius(8),
-            Background = (Brush)FindResource("IconWellBrush"),
-            Margin = new Thickness(0, 0, 12, 0),
-            VerticalAlignment = VerticalAlignment.Center,
-            Child = new TextBlock
+            Width = 36,
+            Height = 36,
+            CornerRadius = new CornerRadius(9),
+            Background = GetThemeBrush("IconWellBrush"),
+            Child = new FontIcon
             {
-                Text = CategoryBadge(app.Category),
-                FontSize = 11,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = (Brush)FindResource("AccentBrush"),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
+                Glyph = CategoryGlyph(app.Category),
+                FontSize = 15.5,
+                Foreground = GetThemeBrush("BrandAccentBrush"),
             },
         };
-        DockPanel.SetDock(iconWell, Dock.Left);
-        dock.Children.Add(iconWell);
+        Grid.SetColumn(iconWell, 0);
+        grid.Children.Add(iconWell);
 
-        var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        var titleLine = new StackPanel { Orientation = Orientation.Horizontal };
+        var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2 };
+        var titleLine = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         titleLine.Children.Add(new TextBlock
         {
             Text = app.Name,
+            FontFamily = (FontFamily)Application.Current.Resources["UiFont"],
             FontSize = 14,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = (Brush)FindResource("InkPrimaryBrush"),
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = GetThemeBrush("InkPrimaryBrush"),
         });
         if (isRunning)
         {
@@ -492,14 +491,14 @@ public partial class MainWindow : Window
             {
                 CornerRadius = new CornerRadius(5),
                 Padding = new Thickness(6, 1, 6, 1),
-                Margin = new Thickness(8, 0, 0, 0),
-                Background = (Brush)FindResource("LiveSoftBrush"),
+                Background = GetThemeBrush("LiveSoftBrush"),
                 Child = new TextBlock
                 {
                     Text = "运行中",
+                    FontFamily = (FontFamily)Application.Current.Resources["UiFont"],
                     FontSize = 10.5,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = (Brush)FindResource("LiveBrush"),
+                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                    Foreground = GetThemeBrush("LiveBrush"),
                 },
             });
         }
@@ -510,16 +509,102 @@ public partial class MainWindow : Window
             textStack.Children.Add(new TextBlock
             {
                 Text = app.Description,
+                FontFamily = (FontFamily)Application.Current.Resources["UiFont"],
                 FontSize = 12,
-                Margin = new Thickness(0, 2, 0, 0),
-                Foreground = (Brush)FindResource("InkSecondaryBrush"),
+                Foreground = GetThemeBrush("InkSecondaryBrush"),
                 TextTrimming = TextTrimming.CharacterEllipsis,
             });
         }
+        Grid.SetColumn(textStack, 1);
+        grid.Children.Add(textStack);
 
-        dock.Children.Add(textStack);
-        row.Child = dock;
+        var resText = new TextBlock
+        {
+            Text = $"{app.DefaultWidth}×{app.DefaultHeight}",
+            FontFamily = (FontFamily)Application.Current.Resources["UiFont"],
+            FontSize = 12,
+            Foreground = GetThemeBrush("InkMutedBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 0, 8, 0),
+        };
+        Grid.SetColumn(resText, 2);
+        grid.Children.Add(resText);
+
+        var launchBtn = new Button
+        {
+            Content = isRunning ? "进入窗口" : "启动",
+            MinWidth = 76,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        if (isRunning)
+        {
+            launchBtn.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
+        }
+        launchBtn.Click += async (_, _) => await LaunchSelectedAsync(app, fullscreen: false);
+        Grid.SetColumn(launchBtn, 3);
+        grid.Children.Add(launchBtn);
+
+        row.Child = grid;
         return row;
+    }
+
+    private async Task ShowHostDialogAsync(HostProfile? existing)
+    {
+        var nameBox = new TextBox { Header = "名称", Text = existing?.Name ?? "Linux Host" };
+        var hostBox = new TextBox
+        {
+            Header = "主机地址 / IP",
+            Text = existing?.Host ?? "192.168.5.11",
+            FontFamily = (FontFamily)Application.Current.Resources["MonoFont"],
+        };
+        var portBox = new TextBox
+        {
+            Header = "端口",
+            Text = (existing?.Port ?? 48910).ToString(),
+            FontFamily = (FontFamily)Application.Current.Resources["MonoFont"],
+        };
+        var fpBox = new TextBox
+        {
+            Header = "TLS SHA-256 指纹（可选，留空启用 TOFU）",
+            Text = existing?.Fingerprint ?? "",
+            FontFamily = (FontFamily)Application.Current.Resources["MonoFont"],
+        };
+
+        var panel = new StackPanel { Spacing = 12, MinWidth = 360 };
+        panel.Children.Add(nameBox);
+        panel.Children.Add(hostBox);
+        panel.Children.Add(portBox);
+        panel.Children.Add(fpBox);
+
+        var dlg = new ContentDialog
+        {
+            Title = existing is null ? "添加远程主机" : "编辑远程主机",
+            Content = panel,
+            PrimaryButtonText = "保存并连接",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = RootGrid.XamlRoot,
+        };
+
+        if (await dlg.ShowAsync() == ContentDialogResult.Primary)
+        {
+            string host = hostBox.Text.Trim();
+            if (string.IsNullOrWhiteSpace(host) || !ushort.TryParse(portBox.Text.Trim(), out ushort port) || port == 0)
+            {
+                return;
+            }
+            var profile = new HostProfile
+            {
+                Id = existing?.Id ?? Guid.NewGuid().ToString("N"),
+                Name = string.IsNullOrWhiteSpace(nameBox.Text) ? host : nameBox.Text.Trim(),
+                Host = host,
+                Port = port,
+                Fingerprint = fpBox.Text.Trim(),
+            };
+            _hostStore.Upsert(profile);
+            BuildSidebar();
+            await ConnectSelectedHostAsync();
+        }
     }
 
     private async Task LaunchSelectedAsync(AppEntry app, bool fullscreen)
@@ -528,16 +613,14 @@ public partial class MainWindow : Window
         {
             return;
         }
-        ErrorBanner.Visibility = Visibility.Collapsed;
+        ErrorInfoBar.IsOpen = false;
         _pendingFullscreen = fullscreen;
 
         string codec = (CodecCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "hevc";
         uint fps = uint.TryParse((FpsCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString(), out var f) ? f : 60;
         bool audio = AudioCheck.IsChecked == true;
         var (w, h) = ResolveTargetResolution(app);
-
-        var dpi = VisualTreeHelper.GetDpi(this);
-        float scale = (float)Math.Clamp(dpi.DpiScaleX, 1.0, 2.5);
+        float scale = Win32Interop.GetDpiScale(Win32Interop.GetHwnd(this));
 
         OpenPlayerWindow(fullscreen, app.Name);
         try
@@ -546,8 +629,8 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            ErrorText.Text = $"启动失败: {ex.Message}";
-            ErrorBanner.Visibility = Visibility.Visible;
+            ErrorInfoBar.Message = $"启动失败: {ex.Message}";
+            ErrorInfoBar.IsOpen = true;
         }
     }
 
@@ -565,7 +648,7 @@ public partial class MainWindow : Window
 
         _playerWindow = new PlayerWindow(_session, initialTitle ?? _session.WindowTitle, fullscreen);
         _playerWindow.Closed += (_, _) => _playerWindow = null;
-        _playerWindow.Show();
+        _playerWindow.Activate();
     }
 
     private (ushort Width, ushort Height) ResolveTargetResolution(AppEntry app)
@@ -580,6 +663,13 @@ public partial class MainWindow : Window
         };
     }
 
+    private Brush GetThemeBrush(string key) =>
+        RootGrid.Resources.TryGetValue(key, out object v) && v is Brush b
+            ? b
+            : (Application.Current.Resources.TryGetValue(key, out object av) && av is Brush ab
+                ? ab
+                : new SolidColorBrush(Colors.Gray));
+
     private static bool IsDesktopApp(AppEntry app) =>
         app.Category.Contains("desktop", StringComparison.OrdinalIgnoreCase)
         || app.Id.Contains("desktop", StringComparison.OrdinalIgnoreCase)
@@ -590,27 +680,18 @@ public partial class MainWindow : Window
         || app.Category.Contains("test", StringComparison.OrdinalIgnoreCase)
         || app.Id.Equals("test", StringComparison.OrdinalIgnoreCase);
 
-    private static string CategoryBadge(string category)
+    private static string CategoryGlyph(string category)
     {
-        if (category.Contains("game", StringComparison.OrdinalIgnoreCase)) return "游戏";
-        if (category.Contains("launcher", StringComparison.OrdinalIgnoreCase)) return "平台";
-        if (category.Contains("diagnostic", StringComparison.OrdinalIgnoreCase)) return "诊断";
-        if (category.Contains("browser", StringComparison.OrdinalIgnoreCase)) return "网页";
-        return "应用";
+        if (category.Contains("game", StringComparison.OrdinalIgnoreCase)) return "\uE7FC";
+        if (category.Contains("launcher", StringComparison.OrdinalIgnoreCase)) return "\uE71D";
+        if (category.Contains("diagnostic", StringComparison.OrdinalIgnoreCase)) return "\uE9D9";
+        if (category.Contains("browser", StringComparison.OrdinalIgnoreCase)) return "\uE774";
+        return "\uE737";
     }
 
-    private async void OnAddHost(object sender, RoutedEventArgs e)
-    {
-        var dlg = new HostEditorDialog { Owner = this };
-        if (dlg.ShowDialog() == true)
-        {
-            _hostStore.Upsert(dlg.Result);
-            BuildSidebar();
-            await ConnectSelectedHostAsync();
-        }
-    }
+    private async void OnAddHostClick(object sender, RoutedEventArgs e) => await ShowHostDialogAsync(null);
 
-    private async void OnRefresh(object sender, RoutedEventArgs e)
+    private async void OnRefreshClick(object sender, RoutedEventArgs e)
     {
         if (_session.IsConnected)
         {
@@ -622,28 +703,27 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnToggleTheme(object sender, RoutedEventArgs e)
+    private void OnToggleThemeClick(object sender, RoutedEventArgs e)
     {
-        ((App)Application.Current).ToggleTheme();
+        RootGrid.RequestedTheme = RootGrid.ActualTheme == ElementTheme.Dark
+            ? ElementTheme.Light
+            : ElementTheme.Dark;
         BuildSidebar();
         RefreshUi();
     }
 
-    private void OnCopyFingerprint(object sender, RoutedEventArgs e)
+    private void OnCopyFingerprintClick(object sender, RoutedEventArgs e)
     {
         if (!string.IsNullOrEmpty(_session.PeerFingerprint))
         {
-            Clipboard.SetText(_session.PeerFingerprint);
+            var pkg = new DataPackage();
+            pkg.SetText(_session.PeerFingerprint);
+            Clipboard.SetContent(pkg);
             FingerprintButton.Content = "已复制 SHA-256 指纹";
         }
     }
 
-    private void OnDismissError(object sender, RoutedEventArgs e)
-    {
-        ErrorBanner.Visibility = Visibility.Collapsed;
-    }
-
-    private async void OnAttachRunningSession(object sender, RoutedEventArgs e)
+    private async void OnAttachRunningClick(object sender, RoutedEventArgs e)
     {
         var running = _session.RunningSessionOnHost;
         if (running is null)
@@ -661,7 +741,7 @@ public partial class MainWindow : Window
         await LaunchSelectedAsync(app, fullscreen: false);
     }
 
-    private async void OnStopRunningSession(object sender, RoutedEventArgs e)
+    private async void OnStopRunningClick(object sender, RoutedEventArgs e)
     {
         await _session.StopRemoteSessionAsync();
     }

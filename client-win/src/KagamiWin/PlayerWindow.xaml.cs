@@ -1,41 +1,52 @@
 // Copyright 2026 NolanHo
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Runtime.InteropServices;
-using System.Windows;
-using System.Windows.Input;
-using System.Windows.Interop;
-using System.Windows.Media;
-using System.Windows.Media.Imaging;
-using System.Windows.Threading;
 using KagamiCore;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Input;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Graphics;
+using Windows.System;
+using Windows.UI.Core;
+using WinRT;
+using DispatcherQueueTimer = Microsoft.UI.Dispatching.DispatcherQueueTimer;
+using WindowActivatedEventArgs = Microsoft.UI.Xaml.WindowActivatedEventArgs;
 
 namespace KagamiWin;
 
-public partial class PlayerWindow : Window
+/// <summary>
+/// Thin Grid subclass exposing WinUI 3's `ProtectedCursor` for 0 ms native Windows hardware cursors.
+/// </summary>
+public sealed class CursorOverlayGrid : Grid
 {
+    public void SetHardwareCursor(InputCursor? cursor) => ProtectedCursor = cursor;
+}
+
+public sealed partial class PlayerWindow : Window
+{
+    private const nuint SubclassId = 48910;
+
     private readonly KagamiSession _session;
-    private WriteableBitmap? _bitmap;
-    private DecodedBgraFrame? _pendingFrame;
-    private int _renderScheduled;
-    private int _frameWidth;
-    private int _frameHeight;
+    private readonly AppWindow _appWindow;
+    private readonly nint _hwnd;
+    private readonly Win32Interop.SubclassProc _subclassProc;
+    private readonly DispatcherQueueTimer _dockHideTimer;
+    private readonly DispatcherQueueTimer _resizeDebounceTimer;
+    private readonly DispatcherQueueTimer _hudTimer;
 
+    private bool _swapChainAttached;
     private bool _isFullscreen;
-    private WindowStyle _savedStyle;
-    private ResizeMode _savedResize;
-    private WindowState _savedState;
-    private Rect _savedBounds;
-
     private bool _pointerLocked;
     private bool _closingFromRemote;
     private bool _dockHovered;
+    private bool _leftDown;
+    private bool _rightDown;
+    private bool _middleDown;
     private string _lastSyncedClipboard = "";
-
-    private readonly DispatcherTimer _dockHideTimer;
-    private readonly DispatcherTimer _resizeDebounceTimer;
-    private readonly DispatcherTimer _hudTimer;
-    private HwndSource? _hwndSource;
 
     public PlayerWindow(KagamiSession session, string title, bool startFullscreen)
     {
@@ -45,54 +56,51 @@ public partial class PlayerWindow : Window
         DockTitle.Text = title;
         LoadingTitle.Text = $"正在启动 {title}...";
 
-        _dockHideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.6) };
+        _hwnd = Win32Interop.GetHwnd(this);
+        _appWindow = Win32Interop.GetAppWindow(this);
+        Win32Interop.ApplyAppIcon(_appWindow);
+        _appWindow.Resize(new SizeInt32(1280, 740));
+
+        // Subclass Win32 HWND to intercept WM_INPUT Raw Mouse deltas with zero latency for FPS lock
+        _subclassProc = WindowSubclassProc;
+        Win32Interop.RegisterRawMouse(_hwnd);
+        Win32Interop.SetWindowSubclass(_hwnd, _subclassProc, SubclassId, 0);
+
+        _dockHideTimer = DispatcherQueue.CreateTimer();
+        _dockHideTimer.Interval = TimeSpan.FromSeconds(2.6);
+        _dockHideTimer.IsRepeating = false;
         _dockHideTimer.Tick += (_, _) =>
         {
-            _dockHideTimer.Stop();
             if (!_dockHovered && !_pointerLocked)
             {
                 ControlDock.Visibility = Visibility.Collapsed;
             }
         };
 
-        _resizeDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
-        _resizeDebounceTimer.Tick += async (_, _) =>
-        {
-            _resizeDebounceTimer.Stop();
-            await SendViewportResizeAsync();
-        };
+        _resizeDebounceTimer = DispatcherQueue.CreateTimer();
+        _resizeDebounceTimer.Interval = TimeSpan.FromMilliseconds(180);
+        _resizeDebounceTimer.IsRepeating = false;
+        _resizeDebounceTimer.Tick += async (_, _) => await SendViewportResizeAsync();
 
-        _hudTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+        _hudTimer = DispatcherQueue.CreateTimer();
+        _hudTimer.Interval = TimeSpan.FromMilliseconds(350);
+        _hudTimer.IsRepeating = true;
         _hudTimer.Tick += (_, _) => UpdateHudAndButtons();
         _hudTimer.Start();
 
-        SourceInitialized += OnSourceInitialized;
-        SizeChanged += (_, _) =>
-        {
-            if (IsLoaded && _session.IsStreaming)
-            {
-                _resizeDebounceTimer.Stop();
-                _resizeDebounceTimer.Start();
-            }
-        };
+        VideoSwapChainPanel.Loaded += OnSwapChainPanelLoaded;
+        VideoSwapChainPanel.SizeChanged += OnSwapChainPanelSizeChanged;
         Activated += OnWindowActivated;
-        Deactivated += (_, _) =>
-        {
-            if (_pointerLocked)
-            {
-                SetPointerLock(false);
-            }
-        };
-        Closing += OnWindowClosing;
+        Closed += OnWindowClosed;
 
-        _session.FrameDecoded += OnFrameDecoded;
+        _session.FrameRendered += OnFrameRendered;
         _session.CursorShapeChanged += OnCursorShapeChanged;
         _session.RemoteClipboardReceived += OnRemoteClipboardReceived;
         _session.StateChanged += OnSessionStateChanged;
 
         if (startFullscreen)
         {
-            Loaded += (_, _) => SetFullscreen(true);
+            SetFullscreen(true);
         }
         _dockHideTimer.Start();
     }
@@ -103,16 +111,7 @@ public partial class PlayerWindow : Window
         Close();
     }
 
-    private void OnSourceInitialized(object? sender, EventArgs e)
-    {
-        Win32Interop.ApplyWindows11Chrome(this, isDark: true);
-        var hwnd = new WindowInteropHelper(this).Handle;
-        Win32Interop.RegisterRawMouse(hwnd);
-        _hwndSource = HwndSource.FromHwnd(hwnd);
-        _hwndSource?.AddHook(WndProc);
-    }
-
-    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    private nint WindowSubclassProc(nint hwnd, uint msg, nint wParam, nint lParam, nuint uIdSubclass, nuint dwRefData)
     {
         if (msg == Win32Interop.WmInput && _pointerLocked)
         {
@@ -121,72 +120,72 @@ public partial class PlayerWindow : Window
                 _session.SendInput(InputPacketEncoder.MouseMoveRelative(dx, dy));
             }
         }
-        return IntPtr.Zero;
+        return Win32Interop.DefSubclassProc(hwnd, msg, wParam, lParam);
     }
 
-    private void OnFrameDecoded(DecodedBgraFrame frame)
+    private void OnSwapChainPanelLoaded(object sender, RoutedEventArgs e)
     {
-        // Always overwrite latest pending frame so the UI thread never lags behind
-        Interlocked.Exchange(ref _pendingFrame, frame);
-        if (Interlocked.CompareExchange(ref _renderScheduled, 1, 0) == 0)
-        {
-            Dispatcher.BeginInvoke(DispatcherPriority.Render, RenderLatestFrame);
-        }
-    }
-
-    private void RenderLatestFrame()
-    {
-        Interlocked.Exchange(ref _renderScheduled, 0);
-        var frame = Interlocked.Exchange(ref _pendingFrame, null);
-        if (frame is null)
+        if (_swapChainAttached)
         {
             return;
         }
+        float dpi = Win32Interop.GetDpiScale(_hwnd);
+        int physW = Math.Max(64, (int)Math.Round(VideoSwapChainPanel.ActualWidth * dpi));
+        int physH = Math.Max(64, (int)Math.Round(VideoSwapChainPanel.ActualHeight * dpi));
+        nint panelPtr = ((IWinRTObject)VideoSwapChainPanel).NativeObject.ThisPtr;
+        _swapChainAttached = _session.Renderer.AttachSwapChainPanel(panelPtr, physW, physH, dpi);
+        RootHost.Focus(FocusState.Programmatic);
+    }
 
-        _frameWidth = frame.Width;
-        _frameHeight = frame.Height;
-
-        if (_bitmap is null || _bitmap.PixelWidth != frame.Width || _bitmap.PixelHeight != frame.Height)
+    private void OnSwapChainPanelSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (!_swapChainAttached)
         {
-            _bitmap = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Pbgra32, null);
-            VideoImage.Source = _bitmap;
+            return;
         }
+        float dpi = Win32Interop.GetDpiScale(_hwnd);
+        int physW = Math.Max(64, (int)Math.Round(e.NewSize.Width * dpi));
+        int physH = Math.Max(64, (int)Math.Round(e.NewSize.Height * dpi));
+        _session.Renderer.ResizeSwapChain(physW, physH, dpi);
 
-        _bitmap.Lock();
-        try
+        if (_session.IsStreaming)
         {
-            int stride = frame.Width * 4;
-            Marshal.Copy(frame.BgraBytes, 0, _bitmap.BackBuffer, Math.Min(frame.BgraBytes.Length, _bitmap.BackBufferStride * frame.Height));
-            _bitmap.AddDirtyRect(new Int32Rect(0, 0, frame.Width, frame.Height));
+            _resizeDebounceTimer.Stop();
+            _resizeDebounceTimer.Start();
         }
-        finally
-        {
-            _bitmap.Unlock();
-        }
+    }
 
+    private void OnFrameRendered(DecodedFrameMetrics metrics)
+    {
         if (StartupVeil.Visibility == Visibility.Visible)
         {
-            StartupVeil.Visibility = Visibility.Collapsed;
+            DispatcherQueue.TryEnqueue(() => StartupVeil.Visibility = Visibility.Collapsed);
         }
     }
 
     private void OnCursorShapeChanged(CursorShapeMessage cur)
     {
-        Dispatcher.BeginInvoke(() =>
+        DispatcherQueue.TryEnqueue(() =>
         {
             if (_pointerLocked)
             {
                 return;
             }
-            ViewportGrid.Cursor = cur.Visible
-                ? Win32Interop.MapRemoteCursor(cur.Named)
-                : Cursors.None;
+            if (!cur.Visible)
+            {
+                InputLayer.SetHardwareCursor(null);
+            }
+            else
+            {
+                var shape = Win32Interop.MapRemoteCursorShape(cur.Named);
+                InputLayer.SetHardwareCursor(InputSystemCursor.Create(shape));
+            }
         });
     }
 
     private void OnRemoteClipboardReceived(string text)
     {
-        Dispatcher.BeginInvoke(() =>
+        DispatcherQueue.TryEnqueue(() =>
         {
             if (text == _lastSyncedClipboard)
             {
@@ -195,7 +194,9 @@ public partial class PlayerWindow : Window
             try
             {
                 _lastSyncedClipboard = text;
-                Clipboard.SetText(text);
+                var pkg = new DataPackage();
+                pkg.SetText(text);
+                Clipboard.SetContent(pkg);
             }
             catch { }
         });
@@ -203,7 +204,7 @@ public partial class PlayerWindow : Window
 
     private void OnSessionStateChanged()
     {
-        Dispatcher.BeginInvoke(() =>
+        DispatcherQueue.TryEnqueue(() =>
         {
             if (!string.IsNullOrEmpty(_session.WindowTitle))
             {
@@ -219,7 +220,7 @@ public partial class PlayerWindow : Window
         var t = _session.Telemetry;
         if (StartupVeil.Visibility == Visibility.Visible)
         {
-            LoadingMeta.Text = $"已收 {t.VideoFramesReceived} 帧 · 已解码 {t.VideoFramesDecoded} 帧" +
+            LoadingMeta.Text = $"已收 {t.VideoFramesReceived} 帧 · 已渲染 {t.VideoFramesDecoded} 帧" +
                                (string.IsNullOrEmpty(t.Resolution) ? "" : $" · {t.Resolution}");
         }
 
@@ -232,47 +233,21 @@ public partial class PlayerWindow : Window
         {
             HudModeText.Text = $"{t.ActiveMode} · {_session.DecoderName}";
             HudFpsText.Text = $"{t.Fps:F1} fps";
-            HudLatencyText.Text = $"RTT {t.RttMs:F1} ms · 编码 {t.HostEncodeMs:F1} ms · 解码 {t.ClientDecodeMs:F1} ms";
+            HudLatencyText.Text = $"RTT {t.RttMs:F1} ms · 编码 {t.HostEncodeMs:F1} ms · GPU 解渲 {t.ClientDecodeMs:F2} ms";
             string st444State = !_session.LosslessRefinementEnabled
                 ? "ST-444 关"
                 : (t.St444Active ? $"ST-444 ({t.St444TilesApplied} 块)" : "ST-444 待机");
             HudStreamText.Text = $"{t.BitrateMbps:F1} Mbps · {t.Resolution} · {st444State}";
+            HudGpuText.Text = $"Direct3D 11 HLSL · {_session.Renderer.AdapterName}";
         }
     }
 
     // MARK: - Pointer & Keyboard Input Forwarding
 
-    private bool TryMapPointToNormalized(Point pt, out float nx, out float ny)
+    private void OnPointerMoved(object sender, PointerRoutedEventArgs e)
     {
-        nx = 0;
-        ny = 0;
-        double gw = ViewportGrid.ActualWidth;
-        double gh = ViewportGrid.ActualHeight;
-        if (gw <= 1 || gh <= 1)
-        {
-            return false;
-        }
-
-        double vw = VideoImage.ActualWidth;
-        double vh = VideoImage.ActualHeight;
-        if (vw <= 1 || vh <= 1)
-        {
-            nx = (float)Math.Clamp(pt.X / gw, 0, 1);
-            ny = (float)Math.Clamp(pt.Y / gh, 0, 1);
-            return true;
-        }
-
-        double ox = (gw - vw) * 0.5;
-        double oy = (gh - vh) * 0.5;
-        nx = (float)Math.Clamp((pt.X - ox) / vw, 0, 1);
-        ny = (float)Math.Clamp((pt.Y - oy) / vh, 0, 1);
-        return true;
-    }
-
-    private void OnViewportMouseMove(object sender, MouseEventArgs e)
-    {
-        var pos = e.GetPosition(ViewportGrid);
-        if (!_pointerLocked && pos.Y <= 18)
+        var pt = e.GetCurrentPoint(InputLayer).Position;
+        if (!_pointerLocked && pt.Y <= 18)
         {
             ShowDockTemporarily();
         }
@@ -280,100 +255,113 @@ public partial class PlayerWindow : Window
         {
             return;
         }
-        if (TryMapPointToNormalized(pos, out float nx, out float ny))
+        var (nx, ny) = _session.Renderer.MapPanelPointToNormalized(pt.X, pt.Y, InputLayer.ActualWidth, InputLayer.ActualHeight);
+        _session.SendInput(InputPacketEncoder.MouseMove(nx, ny));
+    }
+
+    private void OnPointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        RootHost.Focus(FocusState.Programmatic);
+        var cp = e.GetCurrentPoint(InputLayer);
+        var props = cp.Properties;
+        var (nx, ny) = _pointerLocked
+            ? (-1f, -1f)
+            : _session.Renderer.MapPanelPointToNormalized(cp.Position.X, cp.Position.Y, InputLayer.ActualWidth, InputLayer.ActualHeight);
+
+        if (props.IsLeftButtonPressed && !_leftDown)
         {
-            _session.SendInput(InputPacketEncoder.MouseMove(nx, ny));
+            _leftDown = true;
+            _session.SendInput(InputPacketEncoder.MouseButton(1, true, nx, ny));
+        }
+        if (props.IsRightButtonPressed && !_rightDown)
+        {
+            _rightDown = true;
+            _session.SendInput(InputPacketEncoder.MouseButton(2, true, nx, ny));
+        }
+        if (props.IsMiddleButtonPressed && !_middleDown)
+        {
+            _middleDown = true;
+            _session.SendInput(InputPacketEncoder.MouseButton(3, true, nx, ny));
         }
     }
 
-    private void OnViewportMouseDown(object sender, MouseButtonEventArgs e)
+    private void OnPointerReleased(object sender, PointerRoutedEventArgs e)
     {
-        if (IsInsideControlDock(e.OriginalSource as DependencyObject))
+        var cp = e.GetCurrentPoint(InputLayer);
+        var props = cp.Properties;
+        var (nx, ny) = _pointerLocked
+            ? (-1f, -1f)
+            : _session.Renderer.MapPanelPointToNormalized(cp.Position.X, cp.Position.Y, InputLayer.ActualWidth, InputLayer.ActualHeight);
+
+        if (!props.IsLeftButtonPressed && _leftDown)
         {
-            return;
+            _leftDown = false;
+            _session.SendInput(InputPacketEncoder.MouseButton(1, false, nx, ny));
         }
-        byte btn = MapMouseButton(e.ChangedButton);
-        if (btn == 0)
+        if (!props.IsRightButtonPressed && _rightDown)
         {
-            return;
+            _rightDown = false;
+            _session.SendInput(InputPacketEncoder.MouseButton(2, false, nx, ny));
         }
-        if (_pointerLocked)
+        if (!props.IsMiddleButtonPressed && _middleDown)
         {
-            _session.SendInput(InputPacketEncoder.MouseButton(btn, true, -1f, -1f));
-        }
-        else if (TryMapPointToNormalized(e.GetPosition(ViewportGrid), out float nx, out float ny))
-        {
-            _session.SendInput(InputPacketEncoder.MouseButton(btn, true, nx, ny));
+            _middleDown = false;
+            _session.SendInput(InputPacketEncoder.MouseButton(3, false, nx, ny));
         }
     }
 
-    private void OnViewportMouseUp(object sender, MouseButtonEventArgs e)
+    private void OnPointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
-        if (IsInsideControlDock(e.OriginalSource as DependencyObject))
+        var props = e.GetCurrentPoint(InputLayer).Properties;
+        float delta = props.MouseWheelDelta / 120.0f;
+        if (props.IsHorizontalMouseWheel)
         {
-            return;
+            _session.SendInput(InputPacketEncoder.MouseScroll(delta, 0f));
         }
-        byte btn = MapMouseButton(e.ChangedButton);
-        if (btn == 0)
+        else
         {
-            return;
-        }
-        if (_pointerLocked)
-        {
-            _session.SendInput(InputPacketEncoder.MouseButton(btn, false, -1f, -1f));
-        }
-        else if (TryMapPointToNormalized(e.GetPosition(ViewportGrid), out float nx, out float ny))
-        {
-            _session.SendInput(InputPacketEncoder.MouseButton(btn, false, nx, ny));
+            _session.SendInput(InputPacketEncoder.MouseScroll(0f, delta));
         }
     }
 
-    private void OnViewportMouseWheel(object sender, MouseWheelEventArgs e)
+    private async void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        float dy = e.Delta / 120.0f;
-        _session.SendInput(InputPacketEncoder.MouseScroll(0f, dy));
-    }
-
-    private async void OnPreviewKeyDown(object sender, KeyEventArgs e)
-    {
-        Key key = e.Key == Key.System ? e.SystemKey : e.Key;
-        var mods = Keyboard.Modifiers;
-
-        if (key == Key.F11)
+        if (e.Key == VirtualKey.F11)
         {
             SetFullscreen(!_isFullscreen);
             e.Handled = true;
             return;
         }
 
-        if ((mods & (ModifierKeys.Control | ModifierKeys.Alt)) == (ModifierKeys.Control | ModifierKeys.Alt))
+        bool ctrl = (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control) & CoreVirtualKeyStates.Down) != 0;
+        bool alt = (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu) & CoreVirtualKeyStates.Down) != 0;
+        if (ctrl && alt)
         {
-            switch (key)
+            switch (e.Key)
             {
-                case Key.I:
+                case VirtualKey.I:
                     ToggleHud();
                     e.Handled = true;
                     return;
-                case Key.G:
+                case VirtualKey.G:
                     SetPointerLock(!_pointerLocked);
                     e.Handled = true;
                     return;
-                case Key.L:
+                case VirtualKey.L:
                     await _session.ToggleLosslessRefinementAsync();
                     UpdateHudAndButtons();
                     e.Handled = true;
                     return;
-                case Key.F:
+                case VirtualKey.F:
                     SetFullscreen(!_isFullscreen);
                     e.Handled = true;
                     return;
             }
         }
 
-        if (!e.IsRepeat)
+        if (!e.KeyStatus.WasKeyDown)
         {
-            int vk = KeyInterop.VirtualKeyFromKey(key);
-            if (KeycodeMap.Win32VkToEvdev(vk) is ushort evdev)
+            if (KeycodeMap.Win32VkToEvdev((int)e.Key) is ushort evdev)
             {
                 _session.SendInput(InputPacketEncoder.KeyEvent(evdev, pressed: true));
             }
@@ -381,39 +369,16 @@ public partial class PlayerWindow : Window
         e.Handled = true;
     }
 
-    private void OnPreviewKeyUp(object sender, KeyEventArgs e)
+    private void OnPreviewKeyUp(object sender, KeyRoutedEventArgs e)
     {
-        Key key = e.Key == Key.System ? e.SystemKey : e.Key;
-        int vk = KeyInterop.VirtualKeyFromKey(key);
-        if (KeycodeMap.Win32VkToEvdev(vk) is ushort evdev)
+        if (KeycodeMap.Win32VkToEvdev((int)e.Key) is ushort evdev)
         {
             _session.SendInput(InputPacketEncoder.KeyEvent(evdev, pressed: false));
         }
         e.Handled = true;
     }
 
-    private static byte MapMouseButton(MouseButton btn) => btn switch
-    {
-        MouseButton.Left => 1,
-        MouseButton.Right => 2,
-        MouseButton.Middle => 3,
-        _ => 0,
-    };
-
-    private bool IsInsideControlDock(DependencyObject? source)
-    {
-        while (source is not null)
-        {
-            if (ReferenceEquals(source, ControlDock))
-            {
-                return true;
-            }
-            source = VisualTreeHelper.GetParent(source);
-        }
-        return false;
-    }
-
-    // MARK: - Window & Control Dock Actions
+    // MARK: - Native Full-Screen, FPS Lock, Resize & Lifecycle
 
     public void SetFullscreen(bool enable)
     {
@@ -422,31 +387,7 @@ public partial class PlayerWindow : Window
             return;
         }
         _isFullscreen = enable;
-        if (enable)
-        {
-            _savedStyle = WindowStyle;
-            _savedResize = ResizeMode;
-            _savedState = WindowState;
-            _savedBounds = new Rect(Left, Top, Width, Height);
-
-            WindowStyle = WindowStyle.None;
-            ResizeMode = ResizeMode.NoResize;
-            WindowState = WindowState.Normal;
-            WindowState = WindowState.Maximized;
-        }
-        else
-        {
-            WindowState = _savedState == WindowState.Maximized ? WindowState.Maximized : WindowState.Normal;
-            WindowStyle = _savedStyle;
-            ResizeMode = _savedResize;
-            if (_savedBounds.Width > 100 && _savedBounds.Height > 100)
-            {
-                Left = _savedBounds.Left;
-                Top = _savedBounds.Top;
-                Width = _savedBounds.Width;
-                Height = _savedBounds.Height;
-            }
-        }
+        _appWindow.SetPresenter(enable ? AppWindowPresenterKind.FullScreen : AppWindowPresenterKind.Overlapped);
         UpdateHudAndButtons();
     }
 
@@ -457,8 +398,8 @@ public partial class PlayerWindow : Window
             return;
         }
         _pointerLocked = lockOn;
-        Win32Interop.ClipPointerToWindow(this, lockOn);
-        ViewportGrid.Cursor = lockOn ? Cursors.None : Cursors.Arrow;
+        Win32Interop.ClipPointerToHwnd(_hwnd, lockOn);
+        InputLayer.SetHardwareCursor(lockOn ? null : InputSystemCursor.Create(InputSystemCursorShape.Arrow));
         if (lockOn)
         {
             ControlDock.Visibility = Visibility.Collapsed;
@@ -488,29 +429,39 @@ public partial class PlayerWindow : Window
 
     private async Task SendViewportResizeAsync()
     {
-        double w = ViewportGrid.ActualWidth;
-        double h = ViewportGrid.ActualHeight;
+        double w = VideoSwapChainPanel.ActualWidth;
+        double h = VideoSwapChainPanel.ActualHeight;
         if (w < 320 || h < 240)
         {
             return;
         }
-        var dpi = VisualTreeHelper.GetDpi(this);
-        ushort physW = (ushort)Math.Clamp(((int)(w * dpi.DpiScaleX)) & ~1, 640, 3840);
-        ushort physH = (ushort)Math.Clamp(((int)(h * dpi.DpiScaleY)) & ~1, 480, 2160);
-        if (Math.Abs(physW - _frameWidth) < 8 && Math.Abs(physH - _frameHeight) < 8)
+        float dpi = Win32Interop.GetDpiScale(_hwnd);
+        ushort physW = (ushort)Math.Clamp(((int)Math.Round(w * dpi)) & ~1, 640, 3840);
+        ushort physH = (ushort)Math.Clamp(((int)Math.Round(h * dpi)) & ~1, 480, 2160);
+        if (Math.Abs(physW - _session.Renderer.VideoWidth) < 8 && Math.Abs(physH - _session.Renderer.VideoHeight) < 8)
         {
             return;
         }
-        await _session.ResizeSessionAsync(physW, physH, (float)Math.Clamp(dpi.DpiScaleX, 1.0, 2.5));
+        await _session.ResizeSessionAsync(physW, physH, dpi);
     }
 
-    private async void OnWindowActivated(object? sender, EventArgs e)
+    private async void OnWindowActivated(object sender, WindowActivatedEventArgs args)
     {
+        if (args.WindowActivationState == WindowActivationState.Deactivated)
+        {
+            if (_pointerLocked)
+            {
+                SetPointerLock(false);
+            }
+            return;
+        }
+
         try
         {
-            if (Clipboard.ContainsText())
+            var view = Clipboard.GetContent();
+            if (view.Contains(StandardDataFormats.Text))
             {
-                string txt = Clipboard.GetText();
+                string txt = await view.GetTextAsync();
                 if (!string.IsNullOrEmpty(txt) && txt != _lastSyncedClipboard)
                 {
                     _lastSyncedClipboard = txt;
@@ -521,7 +472,7 @@ public partial class PlayerWindow : Window
         catch { }
     }
 
-    private async void OnWindowClosing(object? sender, System.ComponentModel.CancelEventArgs e)
+    private async void OnWindowClosed(object sender, WindowEventArgs args)
     {
         _hudTimer.Stop();
         _dockHideTimer.Stop();
@@ -530,11 +481,19 @@ public partial class PlayerWindow : Window
         {
             SetPointerLock(false);
         }
-        _hwndSource?.RemoveHook(WndProc);
-        _session.FrameDecoded -= OnFrameDecoded;
+        Win32Interop.RemoveWindowSubclass(_hwnd, _subclassProc, SubclassId);
+
+        _session.FrameRendered -= OnFrameRendered;
         _session.CursorShapeChanged -= OnCursorShapeChanged;
         _session.RemoteClipboardReceived -= OnRemoteClipboardReceived;
         _session.StateChanged -= OnSessionStateChanged;
+
+        if (_swapChainAttached)
+        {
+            nint panelPtr = ((IWinRTObject)VideoSwapChainPanel).NativeObject.ThisPtr;
+            _session.Renderer.DetachSwapChainPanel(panelPtr);
+            _swapChainAttached = false;
+        }
 
         if (!_closingFromRemote && _session.IsStreaming)
         {
@@ -542,41 +501,41 @@ public partial class PlayerWindow : Window
         }
     }
 
-    private void OnDockMouseEnter(object sender, MouseEventArgs e)
+    private void OnDockPointerEntered(object sender, PointerRoutedEventArgs e)
     {
         _dockHovered = true;
         _dockHideTimer.Stop();
     }
 
-    private void OnDockMouseLeave(object sender, MouseEventArgs e)
+    private void OnDockPointerExited(object sender, PointerRoutedEventArgs e)
     {
         _dockHovered = false;
         _dockHideTimer.Start();
     }
 
-    private void OnToggleFullscreen(object sender, RoutedEventArgs e) => SetFullscreen(!_isFullscreen);
+    private void OnToggleFullscreenClick(object sender, RoutedEventArgs e) => SetFullscreen(!_isFullscreen);
 
-    private void OnToggleScale(object sender, RoutedEventArgs e)
+    private void OnToggleScaleClick(object sender, RoutedEventArgs e)
     {
-        bool fill = VideoImage.Stretch == Stretch.Uniform;
-        VideoImage.Stretch = fill ? Stretch.UniformToFill : Stretch.Uniform;
+        bool fill = !_session.Renderer.FillMode;
+        _session.Renderer.FillMode = fill;
         ScaleBtn.Content = fill ? "铺满" : "适应";
     }
 
-    private async void OnToggleSt444(object sender, RoutedEventArgs e)
+    private async void OnToggleSt444Click(object sender, RoutedEventArgs e)
     {
         await _session.ToggleLosslessRefinementAsync();
         UpdateHudAndButtons();
     }
 
-    private void OnToggleAudio(object sender, RoutedEventArgs e)
+    private void OnToggleAudioClick(object sender, RoutedEventArgs e)
     {
         _session.AudioMuted = !_session.AudioMuted;
         UpdateHudAndButtons();
     }
 
-    private void OnTogglePointerLock(object sender, RoutedEventArgs e) => SetPointerLock(!_pointerLocked);
-    private void OnToggleHud(object sender, RoutedEventArgs e) => ToggleHud();
-    private async void OnRefreshKeyframe(object sender, RoutedEventArgs e) => await _session.RequestKeyframeAsync("user_refresh");
-    private void OnDetach(object sender, RoutedEventArgs e) => Close();
+    private void OnTogglePointerLockClick(object sender, RoutedEventArgs e) => SetPointerLock(!_pointerLocked);
+    private void OnToggleHudClick(object sender, RoutedEventArgs e) => ToggleHud();
+    private async void OnRefreshKeyframeClick(object sender, RoutedEventArgs e) => await _session.RequestKeyframeAsync("user_refresh");
+    private void OnDetachClick(object sender, RoutedEventArgs e) => Close();
 }

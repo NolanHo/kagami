@@ -8,9 +8,10 @@ using KagamiCore;
 namespace KagamiWin;
 
 /// <summary>
-/// Zero-human Windows E2E smoke verifier (`KagamiWin.exe --smoke --host 192.168.5.11 --codec hevc`).
-/// Connects over real Windows MsQuic (`kagami/1`), hardware-decodes video + ST-444 chroma fusion,
-/// verifies non-black pixels, injects `0x02` input, and verifies pixel checksum mutation.
+/// Zero-human Windows 11 E2E smoke verifier (`KagamiWin.exe --smoke --host 192.168.5.11 --codec hevc`).
+/// Connects over Windows MsQuic (`kagami/1`), executes the REAL Zero-Copy D3D11VA + Single-Pass HLSL 5.0
+/// ST-444 4:4:4 GPU pipeline on the system GPU, probes GPU render target pixels before & after `0x02` input,
+/// and reports exact hardware decode+render latency with zero per-frame CPU readback overhead.
 /// </summary>
 public static class SmokeRunner
 {
@@ -22,6 +23,7 @@ public static class SmokeRunner
         }
         try { Console.OutputEncoding = Encoding.UTF8; } catch { }
         Console.WriteLine($"[kagami-win smoke] Connecting to {host}:{port} -> app={appId} codec={codec} ({seconds:F1}s)...");
+
         if (!FfmpegBootstrap.EnsureInitialized())
         {
             Console.Error.WriteLine("[kagami-win smoke] ERROR: FFmpeg 7.x shared DLLs (avcodec-61.dll) not found.");
@@ -30,10 +32,18 @@ public static class SmokeRunner
         Console.WriteLine($"[kagami-win smoke] FFmpeg 7.x loaded from: {FfmpegBootstrap.ResolvedRoot}");
 
         await using var session = new KagamiSession(enableAudioPlayback: false);
+        if (!session.Renderer.EnsureInitialized())
+        {
+            Console.Error.WriteLine("[kagami-win smoke] ERROR: Direct3D 11 device / HLSL 5.0 shader init failed.");
+            return 4;
+        }
+        Console.WriteLine($"[kagami-win smoke] Direct3D 11 GPU: {session.Renderer.AdapterName}");
+
         long firstChecksum = 0;
         long lastChecksum = 0;
         double lastNonBlackPct = 0;
         int st444FusedFrames = 0;
+        int zeroCopyFrames = 0;
         double firstVisSec = -1;
         double peakFps = 0;
         var sw = Stopwatch.StartNew();
@@ -46,24 +56,26 @@ public static class SmokeRunner
             }
         };
 
-        session.FrameDecoded += frame =>
+        session.FrameRendered += metrics =>
         {
-            if (frame.St444Fused)
+            if (metrics.St444Fused)
             {
                 Interlocked.Increment(ref st444FusedFrames);
             }
-            var (nonBlackPct, csum) = AnalyzeFrame(frame.BgraBytes);
-            lastNonBlackPct = nonBlackPct;
-            if (firstChecksum == 0 && nonBlackPct > 50.0)
+            if (metrics.ZeroCopyGpu)
+            {
+                Interlocked.Increment(ref zeroCopyFrames);
+            }
+            // Probe GPU render target ONLY on first frame to record initial checksum & firstVisSec
+            if (firstChecksum == 0 && session.Renderer.TryProbeOffscreenPixels(out double pct, out long csum) && pct > 50.0)
             {
                 firstChecksum = csum;
+                lastNonBlackPct = pct;
                 firstVisSec = sw.Elapsed.TotalSeconds;
             }
-            lastChecksum = csum;
         };
 
-        await session.ConnectAsync(new ConnectionConfig(host, port, ClientName: "kagami-win-smoke"));
-        // Wait up to 3s for Welcome catalog
+        await session.ConnectAsync(new ConnectionConfig(host, port, ClientName: "kagami-winui3-smoke"));
         var waitStart = Stopwatch.StartNew();
         while (!session.IsConnected && waitStart.Elapsed.TotalSeconds < 3.0)
         {
@@ -89,11 +101,19 @@ public static class SmokeRunner
         session.SendInput(InputPacketEncoder.MouseButton(1, false, 0.55f, 0.45f));
         await Task.Delay(TimeSpan.FromSeconds(Math.Max(0.8, seconds * 0.6)));
 
+        // Final GPU render target pixel probe (verifies live HLSL output mutated after 0x02 input)
+        if (session.Renderer.TryProbeOffscreenPixels(out double endPct, out long endCsum))
+        {
+            lastNonBlackPct = endPct;
+            lastChecksum = endCsum;
+        }
+
         var t = session.Telemetry;
         Console.WriteLine(
-            $"[kagami-win smoke] RESULT codec={t.ActiveMode} decoder={session.DecoderName} res={t.Resolution.Replace('×', 'x')} rx={t.VideoFramesReceived} " +
-            $"dec={t.VideoFramesDecoded} fail={t.VideoDecodeFailed} peakFps={peakFps:F1} curFps={t.Fps:F1} rtt={t.RttMs:F2}ms " +
-            $"decMs={t.ClientDecodeMs:F2}ms st444Frames={st444FusedFrames} st444Tiles={t.St444TilesApplied} " +
+            $"[kagami-win smoke] RESULT codec={t.ActiveMode} decoder={session.DecoderName} res={t.Resolution.Replace('×', 'x')} " +
+            $"rx={t.VideoFramesReceived} dec={t.VideoFramesDecoded} fail={t.VideoDecodeFailed} zeroCopy={zeroCopyFrames} " +
+            $"peakFps={peakFps:F1} curFps={t.Fps:F1} rtt={t.RttMs:F2}ms gpuDecRenderMs={t.ClientDecodeMs:F2}ms " +
+            $"st444Frames={st444FusedFrames} st444Tiles={t.St444TilesApplied} " +
             $"nonBlack={lastNonBlackPct:F1}% firstVis={firstVisSec:F2}s csum={firstChecksum}->{lastChecksum}");
 
         await session.StopRemoteSessionAsync();
@@ -106,25 +126,5 @@ public static class SmokeRunner
             && firstChecksum != lastChecksum;
         Console.WriteLine(ok ? "[kagami-win smoke] PASS" : "[kagami-win smoke] FAIL");
         return ok ? 0 : 1;
-    }
-
-    private static (double NonBlackPct, long Checksum) AnalyzeFrame(byte[] bgra)
-    {
-        int nonBlack = 0;
-        int sampled = 0;
-        long csum = 0;
-        for (int i = 0; i + 3 < bgra.Length; i += 68) // sample every 17th pixel
-        {
-            byte b = bgra[i];
-            byte g = bgra[i + 1];
-            byte r = bgra[i + 2];
-            if (Math.Max(r, Math.Max(g, b)) > 14)
-            {
-                nonBlack++;
-            }
-            csum = unchecked(csum + r + g * 3L + b * 7L);
-            sampled++;
-        }
-        return (sampled > 0 ? (nonBlack * 100.0 / sampled) : 0.0, csum);
     }
 }

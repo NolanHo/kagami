@@ -1,63 +1,53 @@
 // Copyright 2026 NolanHo
 // SPDX-License-Identifier: Apache-2.0
 
+using System.IO;
 using System.Runtime.InteropServices;
-using System.Windows;
-using System.Windows.Input;
-using System.Windows.Interop;
-using Microsoft.Win32;
+using Microsoft.UI;
+using Microsoft.UI.Input;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using WinRT.Interop;
 
 namespace KagamiWin;
 
 /// <summary>
-/// Windows 11 DWM integration (adaptive dark titlebar, rounded corners, Mica backdrop),
-/// Raw Mouse Input (`WM_INPUT`) for FPS pointer lock, and native hardware cursor mapping.
+/// Windows 11 WinUI 3 interop helpers: AppWindow icon/sizing/full-screen, DPI scale,
+/// `comctl32` subclass hook for `WM_INPUT` Raw Mouse FPS pointer lock, and 0 ms hardware cursor mapping.
 /// </summary>
 internal static class Win32Interop
 {
-    public const int WmInput = 0x00FF;
-    private const int DwmwaUseImmersiveDarkMode = 20;
-    private const int DwmwaWindowCornerPreference = 33;
-    private const int DwmwaSystemBackdropType = 38;
-    private const int DwmwcpRound = 2;
-    private const int DwmsbtMainWindow = 2; // Mica
+    public const uint WmInput = 0x00FF;
     private const uint RidInput = 0x10000003;
     private const uint RimTypeMouse = 0;
 
-    public static bool IsSystemDarkTheme()
+    public delegate nint SubclassProc(nint hwnd, uint msg, nint wParam, nint lParam, nuint uIdSubclass, nuint dwRefData);
+
+    public static nint GetHwnd(Window window) => WindowNative.GetWindowHandle(window);
+
+    public static AppWindow GetAppWindow(Window window)
     {
-        try
+        nint hwnd = GetHwnd(window);
+        WindowId id = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
+        return AppWindow.GetFromWindowId(id);
+    }
+
+    public static void ApplyAppIcon(AppWindow appWindow)
+    {
+        string icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "Kagami.ico");
+        if (File.Exists(icoPath))
         {
-            using var key = Registry.CurrentUser.OpenSubKey(
-                @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-            object? val = key?.GetValue("AppsUseLightTheme");
-            return val is int i && i == 0;
-        }
-        catch
-        {
-            return false;
+            appWindow.SetIcon(icoPath);
         }
     }
 
-    public static void ApplyWindows11Chrome(Window window, bool isDark, bool enableMica = false)
+    public static float GetDpiScale(nint hwnd)
     {
-        var hwnd = new WindowInteropHelper(window).Handle;
-        if (hwnd == IntPtr.Zero)
-        {
-            return;
-        }
-        int dark = isDark ? 1 : 0;
-        DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkMode, ref dark, sizeof(int));
-        int corner = DwmwcpRound;
-        DwmSetWindowAttribute(hwnd, DwmwaWindowCornerPreference, ref corner, sizeof(int));
-        if (enableMica)
-        {
-            int mica = DwmsbtMainWindow;
-            DwmSetWindowAttribute(hwnd, DwmwaSystemBackdropType, ref mica, sizeof(int));
-        }
+        uint dpi = hwnd != nint.Zero ? GetDpiForWindow(hwnd) : 96;
+        return dpi > 0 ? dpi / 96.0f : 1.0f;
     }
 
-    public static void RegisterRawMouse(IntPtr hwnd)
+    public static void RegisterRawMouse(nint hwnd)
     {
         var rid = new RawInputDevice
         {
@@ -69,18 +59,18 @@ internal static class Win32Interop
         RegisterRawInputDevices([rid], 1, (uint)Marshal.SizeOf<RawInputDevice>());
     }
 
-    public static bool TryReadRawMouseDelta(IntPtr lParam, out int dx, out int dy)
+    public static bool TryReadRawMouseDelta(nint lParam, out int dx, out int dy)
     {
         dx = 0;
         dy = 0;
         uint size = 0;
         uint hdrSize = (uint)Marshal.SizeOf<RawInputHeader>();
-        GetRawInputData(lParam, RidInput, IntPtr.Zero, ref size, hdrSize);
+        GetRawInputData(lParam, RidInput, nint.Zero, ref size, hdrSize);
         if (size == 0 || size > 256)
         {
             return false;
         }
-        IntPtr buffer = Marshal.AllocHGlobal((int)size);
+        nint buffer = Marshal.AllocHGlobal((int)size);
         try
         {
             if (GetRawInputData(lParam, RidInput, buffer, ref size, hdrSize) != size)
@@ -92,7 +82,7 @@ internal static class Win32Interop
             {
                 return false;
             }
-            var mouse = Marshal.PtrToStructure<RawMouse>(IntPtr.Add(buffer, (int)hdrSize));
+            var mouse = Marshal.PtrToStructure<RawMouse>(nint.Add(buffer, (int)hdrSize));
             if ((mouse.Flags & 0x01) == 0) // MOUSE_MOVE_RELATIVE
             {
                 dx = mouse.LastX;
@@ -107,15 +97,14 @@ internal static class Win32Interop
         }
     }
 
-    public static void ClipPointerToWindow(Window window, bool clip)
+    public static void ClipPointerToHwnd(nint hwnd, bool clip)
     {
         if (!clip)
         {
-            ClipCursor(IntPtr.Zero);
+            ClipCursor(nint.Zero);
             return;
         }
-        var hwnd = new WindowInteropHelper(window).Handle;
-        if (hwnd != IntPtr.Zero && GetWindowRect(hwnd, out var rect))
+        if (hwnd != nint.Zero && GetWindowRect(hwnd, out var rect))
         {
             int cx = (rect.Left + rect.Right) / 2;
             int cy = (rect.Top + rect.Bottom) / 2;
@@ -124,38 +113,47 @@ internal static class Win32Interop
         }
     }
 
-    public static Cursor MapRemoteCursor(string named) => named.ToLowerInvariant() switch
+    public static InputSystemCursorShape MapRemoteCursorShape(string named) => named.ToLowerInvariant() switch
     {
-        "text" or "ibeam" => Cursors.IBeam,
-        "pointer" or "hand" => Cursors.Hand,
-        "ew-resize" or "col-resize" => Cursors.SizeWE,
-        "ns-resize" or "row-resize" => Cursors.SizeNS,
-        "nwse-resize" => Cursors.SizeNWSE,
-        "nesw-resize" => Cursors.SizeNESW,
-        "move" or "all-scroll" => Cursors.SizeAll,
-        "wait" or "progress" => Cursors.Wait,
-        "crosshair" => Cursors.Cross,
-        "not-allowed" => Cursors.No,
-        _ => Cursors.Arrow,
+        "text" or "ibeam" => InputSystemCursorShape.IBeam,
+        "pointer" or "hand" => InputSystemCursorShape.Hand,
+        "ew-resize" or "col-resize" => InputSystemCursorShape.SizeWestEast,
+        "ns-resize" or "row-resize" => InputSystemCursorShape.SizeNorthSouth,
+        "nwse-resize" => InputSystemCursorShape.SizeNorthwestSoutheast,
+        "nesw-resize" => InputSystemCursorShape.SizeNortheastSouthwest,
+        "move" or "all-scroll" => InputSystemCursorShape.SizeAll,
+        "wait" or "progress" => InputSystemCursorShape.Wait,
+        "crosshair" => InputSystemCursorShape.Cross,
+        "not-allowed" => InputSystemCursorShape.UniversalNo,
+        _ => InputSystemCursorShape.Arrow,
     };
 
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(nint hwnd);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool RegisterRawInputDevices(RawInputDevice[] devices, uint numDevices, uint cbSize);
 
-    [DllImport("user32.dll")]
-    private static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, IntPtr pData, ref uint pcbSize, uint cbSizeHeader);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint GetRawInputData(nint hRawInput, uint uiCommand, nint pData, ref uint pcbSize, uint cbSizeHeader);
 
     [DllImport("user32.dll")]
     private static extern bool ClipCursor(ref WinRect lpRect);
 
     [DllImport("user32.dll")]
-    private static extern bool ClipCursor(IntPtr lpRect);
+    private static extern bool ClipCursor(nint lpRect);
 
     [DllImport("user32.dll")]
-    private static extern bool GetWindowRect(IntPtr hwnd, out WinRect lpRect);
+    private static extern bool GetWindowRect(nint hwnd, out WinRect lpRect);
+
+    [DllImport("comctl32.dll", SetLastError = true)]
+    public static extern bool SetWindowSubclass(nint hWnd, SubclassProc pfnSubclass, nuint uIdSubclass, nuint dwRefData);
+
+    [DllImport("comctl32.dll", SetLastError = true)]
+    public static extern bool RemoveWindowSubclass(nint hWnd, SubclassProc pfnSubclass, nuint uIdSubclass);
+
+    [DllImport("comctl32.dll")]
+    public static extern nint DefSubclassProc(nint hWnd, uint uMsg, nint wParam, nint lParam);
 
     [DllImport("kernel32.dll")]
     public static extern bool AttachConsole(int dwProcessId);
@@ -169,7 +167,7 @@ internal static class Win32Interop
         public ushort UsagePage;
         public ushort Usage;
         public uint Flags;
-        public IntPtr Target;
+        public nint Target;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -177,8 +175,8 @@ internal static class Win32Interop
     {
         public uint Type;
         public uint Size;
-        public IntPtr Device;
-        public IntPtr WParam;
+        public nint Device;
+        public nint WParam;
     }
 
     [StructLayout(LayoutKind.Sequential)]

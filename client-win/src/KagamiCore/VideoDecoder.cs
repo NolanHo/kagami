@@ -78,45 +78,46 @@ public static class FfmpegBootstrap
     }
 }
 
-public sealed record DecodedBgraFrame(
+public sealed record DecodedFrameMetrics(
     int Width,
     int Height,
-    byte[] BgraBytes,
-    double DecodeMs,
-    bool St444Fused);
+    double DecodeAndRenderMs,
+    bool St444Fused,
+    bool ZeroCopyGpu);
 
 /// <summary>
-/// Ultra-low-latency Windows H.264 / HEVC / AV1 decoder via FFmpeg 7.x (`avcodec-61.dll` + `swscale-8.dll`)
-/// with automatic D3D11VA hardware acceleration (fallback to AVX2 multi-threaded CPU) and inline
-/// ST-444 Selective 4:4:4 BT.709 Chroma Fusion.
+/// Ultra-low-latency Windows H.264 / HEVC / AV1 decoder via FFmpeg 7.x (`avcodec-61.dll`)
+/// sharing the exact `ID3D11Device` with `D3D11VideoRenderer` for true Zero-Copy D3D11VA
+/// VRAM-to-HLSL presentation (zero CPU readback, zero `sws_scale`).
 /// </summary>
 public sealed unsafe class VideoDecoder : IDisposable
 {
+    private readonly D3D11VideoRenderer _renderer;
     private readonly object _lock = new();
     private AVCodecContext* _ctx;
     private AVPacket* _pkt;
     private AVFrame* _frame;
     private AVFrame* _swFrame;
     private AVBufferRef* _hwDeviceCtx;
-    private SwsContext* _sws;
     private FrameKind? _activeKind;
-    private int _swsW;
-    private int _swsH;
-    private int _swsFmt = -1;
     private bool _useHw;
     private bool _disposed;
 
     public bool IsHardwareAccelerated => _useHw;
     public string ActiveDecoderName { get; private set; } = "uninitialized";
 
-    public DecodedBgraFrame? Decode(
+    public VideoDecoder(D3D11VideoRenderer renderer)
+    {
+        _renderer = renderer;
+    }
+
+    public DecodedFrameMetrics? DecodeAndRender(
         FrameKind kind,
         ReadOnlySpan<byte> payload,
-        St444Compositor? st444,
         out bool needsMoreData)
     {
         needsMoreData = false;
-        if (payload.Length == 0 || !FfmpegBootstrap.EnsureInitialized())
+        if (payload.Length == 0 || !FfmpegBootstrap.EnsureInitialized() || !_renderer.EnsureInitialized())
         {
             return null;
         }
@@ -164,72 +165,63 @@ public sealed unsafe class VideoDecoder : IDisposable
                 return null;
             }
 
-            AVFrame* usable = _frame;
-            if (_useHw && _frame->format == (int)AVPixelFormat.AV_PIX_FMT_D3D11)
-            {
-                ffmpeg.av_frame_unref(_swFrame);
-                if (ffmpeg.av_hwframe_transfer_data(_swFrame, _frame, 0) == 0)
-                {
-                    usable = _swFrame;
-                }
-                else
-                {
-                    return null;
-                }
-            }
-
-            int w = usable->width;
-            int h = usable->height;
-            int pixFmt = usable->format;
+            int w = _frame->width;
+            int h = _frame->height;
             if (w <= 0 || h <= 0)
             {
                 return null;
             }
 
-            if (_sws is null || _swsW != w || _swsH != h || _swsFmt != pixFmt)
+            bool isFullRange = _frame->color_range == AVColorRange.AVCOL_RANGE_JPEG;
+            bool ok;
+            bool zeroCopy = false;
+
+            if (_useHw && _frame->format == (int)AVPixelFormat.AV_PIX_FMT_D3D11)
             {
-                if (_sws is not null)
+                // TRUE ZERO-COPY VRAM PATH: data[0] = ID3D11Texture2D*, data[1] = array slice index
+                nint texPtr = (nint)_frame->data[0];
+                int sliceIdx = (int)(nint)_frame->data[1];
+                ok = _renderer.PresentD3D11Nv12(texPtr, sliceIdx, w, h, isFullRange);
+                zeroCopy = ok;
+            }
+            else if (_frame->format == (int)AVPixelFormat.AV_PIX_FMT_YUV420P)
+            {
+                // Direct GPU Y/U/V upload (e.g., libdav1d AV1 -> HLSL shader, zero CPU sws_scale)
+                ok = _renderer.PresentYuv420p(
+                    _frame->data[0], _frame->linesize[0],
+                    _frame->data[1], _frame->linesize[1],
+                    _frame->data[2], _frame->linesize[2],
+                    w, h, isFullRange);
+            }
+            else if (_frame->format == (int)AVPixelFormat.AV_PIX_FMT_NV12)
+            {
+                ok = _renderer.PresentCpuNv12(
+                    _frame->data[0], _frame->linesize[0],
+                    _frame->data[1], _frame->linesize[1],
+                    w, h, isFullRange);
+            }
+            else
+            {
+                // Unexpected HW format fallback
+                ffmpeg.av_frame_unref(_swFrame);
+                if (ffmpeg.av_hwframe_transfer_data(_swFrame, _frame, 0) == 0
+                    && _swFrame->format == (int)AVPixelFormat.AV_PIX_FMT_NV12)
                 {
-                    ffmpeg.sws_freeContext(_sws);
+                    ok = _renderer.PresentCpuNv12(
+                        _swFrame->data[0], _swFrame->linesize[0],
+                        _swFrame->data[1], _swFrame->linesize[1],
+                        w, h, isFullRange);
                 }
-                _sws = ffmpeg.sws_getContext(
-                    w, h, (AVPixelFormat)pixFmt,
-                    w, h, AVPixelFormat.AV_PIX_FMT_BGRA,
-                    ffmpeg.SWS_FAST_BILINEAR, null, null, null);
-                _swsW = w;
-                _swsH = h;
-                _swsFmt = pixFmt;
-            }
-            if (_sws is null)
-            {
-                return null;
-            }
-
-            int stride = w * 4;
-            var bgra = new byte[stride * h];
-            bool fused = false;
-            fixed (byte* dstPtr = bgra)
-            {
-                byte*[] dstData = [dstPtr, null, null, null];
-                int[] dstLinesize = [stride, 0, 0, 0];
-                ffmpeg.sws_scale(
-                    _sws,
-                    usable->data,
-                    usable->linesize,
-                    0,
-                    h,
-                    dstData,
-                    dstLinesize);
-
-                if (st444 is not null && st444.HasActiveOverlay)
+                else
                 {
-                    st444.FuseIntoBgra(dstPtr, w, h, stride);
-                    fused = true;
+                    ok = false;
                 }
             }
 
             sw.Stop();
-            return new DecodedBgraFrame(w, h, bgra, sw.Elapsed.TotalMilliseconds, fused);
+            return ok
+                ? new DecodedFrameMetrics(w, h, sw.Elapsed.TotalMilliseconds, _renderer.HasActiveSt444Overlay, zeroCopy)
+                : null;
         }
     }
 
@@ -257,7 +249,6 @@ public sealed unsafe class VideoDecoder : IDisposable
             return false;
         }
 
-        // Prefer libdav1d for blazing low-latency AV1 decode on Windows CPU/iGPU
         AVCodec* codec = codecId == AVCodecID.AV_CODEC_ID_AV1
             ? ffmpeg.avcodec_find_decoder_by_name("libdav1d")
             : null;
@@ -280,16 +271,27 @@ public sealed unsafe class VideoDecoder : IDisposable
         _ctx->thread_count = Math.Clamp(Environment.ProcessorCount / 2, 2, 8);
         _ctx->thread_type = ffmpeg.FF_THREAD_SLICE;
 
-        // Try D3D11VA hardware acceleration for H.264 / HEVC on Windows AMD/Intel/NVIDIA GPUs
+        // Bind FFmpeg's D3D11VA hardware decoder directly to our renderer's shared ID3D11Device
         _useHw = false;
-        if (kind is FrameKind.H264AnnexB or FrameKind.HevcAnnexB)
+        if (kind is FrameKind.H264AnnexB or FrameKind.HevcAnnexB && _renderer.SharedDeviceNativePtr != nint.Zero)
         {
-            AVBufferRef* hwDev = null;
-            if (ffmpeg.av_hwdevice_ctx_create(&hwDev, AVHWDeviceType.AV_HWDEVICE_TYPE_D3D11VA, null, null, 0) == 0)
+            AVBufferRef* devRef = ffmpeg.av_hwdevice_ctx_alloc(AVHWDeviceType.AV_HWDEVICE_TYPE_D3D11VA);
+            if (devRef is not null)
             {
-                _hwDeviceCtx = hwDev;
-                _ctx->hw_device_ctx = ffmpeg.av_buffer_ref(hwDev);
-                _useHw = true;
+                AVHWDeviceContext* devCtx = (AVHWDeviceContext*)devRef->data;
+                // Offset 0 of AVD3D11VADeviceContext is ID3D11Device* (verified against FFmpeg 7.1.1 hwcontext_d3d11va.h)
+                Marshal.AddRef(_renderer.SharedDeviceNativePtr);
+                *(nint*)devCtx->hwctx = _renderer.SharedDeviceNativePtr;
+                if (ffmpeg.av_hwdevice_ctx_init(devRef) == 0)
+                {
+                    _hwDeviceCtx = devRef;
+                    _ctx->hw_device_ctx = ffmpeg.av_buffer_ref(devRef);
+                    _useHw = true;
+                }
+                else
+                {
+                    ffmpeg.av_buffer_unref(&devRef);
+                }
             }
         }
 
@@ -297,7 +299,6 @@ public sealed unsafe class VideoDecoder : IDisposable
         {
             if (_useHw)
             {
-                // Graceful fallback to CPU decoding if D3D11VA cannot open in current session
                 FreeNative();
                 _ctx = ffmpeg.avcodec_alloc_context3(codec);
                 if (_ctx is null)
@@ -325,13 +326,12 @@ public sealed unsafe class VideoDecoder : IDisposable
         _frame = ffmpeg.av_frame_alloc();
         _swFrame = ffmpeg.av_frame_alloc();
         _activeKind = kind;
-        ActiveDecoderName = $"{Marshal.PtrToStringAnsi((IntPtr)codec->name)}{(_useHw ? "-d3d11va" : "-sw")}";
+        ActiveDecoderName = $"{Marshal.PtrToStringAnsi((nint)codec->name)}{(_useHw ? "-d3d11va-zerocopy" : "-hlsl")}";
         return true;
     }
 
     private void FreeNative()
     {
-        if (_sws is not null) { ffmpeg.sws_freeContext(_sws); _sws = null; }
         if (_pkt is not null) { var p = _pkt; ffmpeg.av_packet_free(&p); _pkt = null; }
         if (_frame is not null) { var f = _frame; ffmpeg.av_frame_free(&f); _frame = null; }
         if (_swFrame is not null) { var sf = _swFrame; ffmpeg.av_frame_free(&sf); _swFrame = null; }

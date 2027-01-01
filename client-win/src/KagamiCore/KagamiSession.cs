@@ -7,14 +7,13 @@ using System.Text.Json;
 namespace KagamiCore;
 
 /// <summary>
-/// High-level Kagami client session coordinating QUIC v1 transport, hardware video decoding,
-/// Scroll-Aware ST-444 4:4:4 chroma fusion, isolated Opus audio, telemetry, and input forwarding.
+/// High-level Kagami client session coordinating QUIC v1 transport, Zero-Copy D3D11VA + HLSL ST-444
+/// GPU rendering, isolated Opus audio, telemetry, and input forwarding.
 /// </summary>
 public sealed class KagamiSession : IAsyncDisposable
 {
     private readonly QuicTransport _transport = new();
-    private readonly VideoDecoder _decoder = new();
-    private readonly St444Compositor _st444 = new();
+    private readonly VideoDecoder _decoder;
     private readonly OpusAudioPlayer _audio = new();
     private readonly bool _enableAudioPlayback;
 
@@ -25,6 +24,7 @@ public sealed class KagamiSession : IAsyncDisposable
     private long _bytesInWindow;
     private double _lastWindowSec;
 
+    public D3D11VideoRenderer Renderer { get; } = new();
     public bool IsConnected { get; private set; }
     public bool IsStreaming { get; private set; }
     public bool LosslessRefinementEnabled { get; private set; } = true;
@@ -46,7 +46,7 @@ public sealed class KagamiSession : IAsyncDisposable
     }
 
     public event Action? StateChanged;
-    public event Action<DecodedBgraFrame>? FrameDecoded;
+    public event Action<DecodedFrameMetrics>? FrameRendered;
     public event Action<CursorShapeMessage>? CursorShapeChanged;
     public event Action<string>? RemoteClipboardReceived;
     public event Action<string>? SessionStopped;
@@ -55,6 +55,7 @@ public sealed class KagamiSession : IAsyncDisposable
     public KagamiSession(bool enableAudioPlayback = true)
     {
         _enableAudioPlayback = enableAudioPlayback;
+        _decoder = new VideoDecoder(Renderer);
         _transport.ControlMessageReceived += OnControlMessage;
         _transport.VideoFrameReceived += OnVideoFrame;
         _transport.AudioHeaderReceived += OnAudioHeader;
@@ -88,7 +89,8 @@ public sealed class KagamiSession : IAsyncDisposable
         float scale = 1.0f)
     {
         _decoder.Reset();
-        _st444.Clear();
+        Renderer.ClearSt444();
+        Renderer.St444Enabled = LosslessRefinementEnabled;
         Telemetry.VideoFramesReceived = 0;
         Telemetry.VideoFramesDecoded = 0;
         Telemetry.VideoDecodeFailed = 0;
@@ -126,9 +128,9 @@ public sealed class KagamiSession : IAsyncDisposable
     public async Task ToggleLosslessRefinementAsync()
     {
         LosslessRefinementEnabled = !LosslessRefinementEnabled;
+        Renderer.St444Enabled = LosslessRefinementEnabled;
         if (!LosslessRefinementEnabled)
         {
-            _st444.Clear();
             Telemetry.St444Active = false;
         }
         await _transport.SendControlAsync(new
@@ -165,7 +167,7 @@ public sealed class KagamiSession : IAsyncDisposable
     public async Task DetachSessionAsync()
     {
         IsStreaming = false;
-        _st444.Clear();
+        Renderer.ClearSt444();
         await _transport.SendControlAsync(new { type = "detach_session" }).ConfigureAwait(false);
         await RefreshAppsAsync().ConfigureAwait(false);
         StateChanged?.Invoke();
@@ -175,7 +177,7 @@ public sealed class KagamiSession : IAsyncDisposable
     {
         IsStreaming = false;
         RunningSessionOnHost = null;
-        _st444.Clear();
+        Renderer.ClearSt444();
         await _transport.SendControlAsync(new { type = "stop_session" }).ConfigureAwait(false);
         await RefreshAppsAsync().ConfigureAwait(false);
         StateChanged?.Invoke();
@@ -226,6 +228,7 @@ public sealed class KagamiSession : IAsyncDisposable
                     ActiveAppId = ss.AppId;
                     WindowTitle = ss.WindowTitle;
                     LosslessRefinementEnabled = ss.LosslessRefinement;
+                    Renderer.St444Enabled = ss.LosslessRefinement;
                     Telemetry.AudioEnabled = ss.AudioEnabled;
                     Telemetry.Resolution = $"{ss.Width}×{ss.Height}";
                     Telemetry.ActiveMode = ss.Codec.ToUpperInvariant();
@@ -253,7 +256,7 @@ public sealed class KagamiSession : IAsyncDisposable
                 {
                     RunningSessionOnHost = null;
                 }
-                _st444.Clear();
+                Renderer.ClearSt444();
                 SessionStopped?.Invoke(reason);
                 StateChanged?.Invoke();
                 break;
@@ -317,7 +320,7 @@ public sealed class KagamiSession : IAsyncDisposable
                 var overlay = St444Decoder.DecodePacket(payload, hdr.Width, hdr.Height);
                 if (overlay is not null)
                 {
-                    _st444.ApplyOverlay(overlay);
+                    Renderer.ApplySt444Overlay(overlay);
                     Telemetry.St444Active = true;
                     Telemetry.St444TilesApplied += overlay.Tiles.Count;
                 }
@@ -341,12 +344,8 @@ public sealed class KagamiSession : IAsyncDisposable
             _ => Telemetry.ActiveMode,
         };
 
-        var decoded = _decoder.Decode(
-            hdr.FrameKind,
-            payload,
-            LosslessRefinementEnabled ? _st444 : null,
-            out bool needsMoreData);
-        if (decoded is null)
+        var metrics = _decoder.DecodeAndRender(hdr.FrameKind, payload, out bool needsMoreData);
+        if (metrics is null)
         {
             if (!needsMoreData)
             {
@@ -357,8 +356,8 @@ public sealed class KagamiSession : IAsyncDisposable
 
         Telemetry.VideoFramesDecoded++;
         Telemetry.ClientDecodeMs = Telemetry.ClientDecodeMs <= 0
-            ? decoded.DecodeMs
-            : (Telemetry.ClientDecodeMs * 0.8 + decoded.DecodeMs * 0.2);
+            ? metrics.DecodeAndRenderMs
+            : (Telemetry.ClientDecodeMs * 0.8 + metrics.DecodeAndRenderMs * 0.2);
 
         Interlocked.Increment(ref _framesInWindow);
         double nowSec = _clock.Elapsed.TotalSeconds;
@@ -373,7 +372,7 @@ public sealed class KagamiSession : IAsyncDisposable
             StateChanged?.Invoke();
         }
 
-        FrameDecoded?.Invoke(decoded);
+        FrameRendered?.Invoke(metrics);
     }
 
     private void OnAudioHeader(AudioStreamHeader hdr)
@@ -432,7 +431,7 @@ public sealed class KagamiSession : IAsyncDisposable
         IsStreaming = false;
         await _transport.DisconnectAsync().ConfigureAwait(false);
         _decoder.Reset();
-        _st444.Clear();
+        Renderer.ClearSt444();
     }
 
     public async ValueTask DisposeAsync()
@@ -441,5 +440,6 @@ public sealed class KagamiSession : IAsyncDisposable
         await _transport.DisposeAsync().ConfigureAwait(false);
         _decoder.Dispose();
         _audio.Dispose();
+        Renderer.Dispose();
     }
 }

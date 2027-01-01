@@ -45,7 +45,7 @@ jobs:
         run: swift test
 
   client-win:
-    name: Windows Client (.NET 8 WPF build + test)
+    name: Windows Client (WinUI 3 + D3D11 Zero-Copy)
     runs-on: windows-latest
     defaults:
       run:
@@ -55,7 +55,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
-      - name: Restore & build release
-        run: dotnet build KagamiWin.sln -c Release
-      - name: Unit tests
-        run: dotnet test KagamiWin.sln -c Release --no-build --verbosity normal
+      - name: Core + D3D11 HLSL GPU unit tests
+        run: dotnet test tests/KagamiCore.Tests/KagamiCore.Tests.csproj -c Release --verbosity normal
+      - name: Build WinUI 3 release (win-x64)
+        run: dotnet build src/KagamiWin/KagamiWin.csproj -c Release -r win-x64

@@ -128,4 +128,51 @@ public sealed class KagamiCoreTests
         Assert.True(bgra[pxOff + 0] > 220, $"Expected high blue after ST-444 fusion, got {bgra[pxOff]}");
         Assert.True(bgra[pxOff + 2] < 80, $"Expected low red after ST-444 fusion, got {bgra[pxOff + 2]}");
     }
+
+    [Fact]
+    public unsafe void D3D11RendererCompilesHlslAndRendersYuv420pWithSt444OnGpu()
+    {
+        using var renderer = new D3D11VideoRenderer();
+        Assert.True(renderer.EnsureInitialized(), "D3D11 device + HLSL 5.0 shader init failed");
+        Assert.NotEqual(nint.Zero, renderer.SharedDeviceNativePtr);
+
+        const int w = 128;
+        const int h = 128;
+        var yPlane = new byte[w * h];
+        var uPlane = new byte[(w / 2) * (h / 2)];
+        var vPlane = new byte[(w / 2) * (h / 2)];
+        Array.Fill(yPlane, (byte)160);
+        Array.Fill(uPlane, (byte)128);
+        Array.Fill(vPlane, (byte)128);
+
+        fixed (byte* yp = yPlane)
+        fixed (byte* up = uPlane)
+        fixed (byte* vp = vPlane)
+        {
+            Assert.True(renderer.PresentYuv420p(yp, w, up, w / 2, vp, w / 2, w, h, isFullRange: false));
+        }
+        Assert.True(renderer.TryProbeOffscreenPixels(out double pct1, out long csum1));
+        Assert.True(pct1 >= 99.0, $"Expected non-black GPU HLSL output, got {pct1:F1}%");
+
+        // Apply ST-444 full-res vivid chroma tile onto VRAM and verify GPU shader output mutates
+        var tileCbCr = new byte[64 * 64 * 2];
+        for (int i = 0; i < tileCbCr.Length; i += 2)
+        {
+            tileCbCr[i] = 210;     // high Cb (blue)
+            tileCbCr[i + 1] = 80;  // low Cr
+        }
+        renderer.ApplySt444Overlay(new St444OverlayFrame(
+            w, h, ResetMask: true, ScrollDy: 0,
+            Tiles: [new St444DecodedTile(0, 0, 64, 64, tileCbCr)]));
+
+        fixed (byte* yp = yPlane)
+        fixed (byte* up = uPlane)
+        fixed (byte* vp = vPlane)
+        {
+            Assert.True(renderer.PresentYuv420p(yp, w, up, w / 2, vp, w / 2, w, h, isFullRange: false));
+        }
+        Assert.True(renderer.TryProbeOffscreenPixels(out double pct2, out long csum2));
+        Assert.True(pct2 >= 99.0);
+        Assert.NotEqual(csum1, csum2);
+    }
 }

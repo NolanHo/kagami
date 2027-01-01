@@ -8,7 +8,7 @@
   <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-> A **headless, window-level, ultra-low-latency Cloud App projection engine（原生云 App 引擎）** that projects Linux desktop apps, visual novels, strategy games, and 3D FPS titles directly onto your **Mac (SwiftPM/Metal)** and **Windows 11 (.NET 8 WPF/D3D11VA)** as native windows — combining **Embedded `wlroots-0.20` Zero-Copy DMA-BUF**, **ST-444 Selective 4:4:4 Chroma Fusion + 32-Region VA-API Hardware ROI**, **AV1 Screen Content Coding & HEVC**, **0 ms Local Hardware Cursor**, **Cross-Host `CVDisplayLink` VSync PLL**, and **Gilbert-Elliott Burst-Loss Adaptive Reed-Solomon `GF(2^8)` FEC** over **IETF QUIC v1**.
+> A **headless, window-level, ultra-low-latency Cloud App projection engine（原生云 App 引擎）** that projects Linux desktop apps, visual novels, strategy games, and 3D FPS titles directly onto your **Mac (SwiftPM/Metal)** and **Windows 11 (WinUI 3 Fluent 2 / Direct3D 11 Zero-Copy HLSL)** as native windows — combining **Embedded `wlroots-0.20` Zero-Copy DMA-BUF**, **ST-444 Selective 4:4:4 Chroma Fusion + 32-Region VA-API Hardware ROI**, **AV1 Screen Content Coding & HEVC**, **0 ms Local Hardware Cursor**, **Cross-Host `CVDisplayLink` VSync PLL**, and **Gilbert-Elliott Burst-Loss Adaptive Reed-Solomon `GF(2^8)` FEC** over **IETF QUIC v1**.
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![Technical Report (EN PDF)](https://img.shields.io/badge/Report_EN-PDF-C84B31.svg)](docs/Kagami_Technical_Report_EN.pdf) [![技术报告 (中文 PDF)](https://img.shields.io/badge/中文报告-PDF-1F6F54.svg)](docs/Kagami_Technical_Report_ZH.pdf) [![Markdown Docs](https://img.shields.io/badge/Docs-EN_%7C_中文-374151.svg)](docs/TECHNICAL_REPORT.md)
 
@@ -107,12 +107,12 @@ kagami/
     ├── Sources/KagamiMac/              # Adaptive Clear Glass Console, Metal 4:4:4, Rootless WM
     ├── Tests/StreamCoreTests/          # Swift Testing unit suite (AV1 av1C, ST-444, Cursor, RS-FEC)
     └── scripts/bundle-mac-app.sh       # Builds & installs /Applications/Kagami.app with C1 .icns icon
-└── client-win/                    # Native Windows 11 .NET 8 WPF Cloud App client
+└── client-win/                    # Native Windows 11 WinUI 3 (Fluent 2 + Mica) & D3D11 Zero-Copy client
     ├── KagamiWin.sln                   # Solution: KagamiCore + KagamiWin + KagamiCore.Tests
-    ├── src/KagamiCore/                 # Native System.Net.Quic (MsQuic) + FFmpeg D3D11VA/libdav1d + ST-444 + Opus
-    ├── src/KagamiWin/                  # Adaptive Clear Glass Console, Win11 DWM, Raw Input FPS Lock, --smoke E2E
-    ├── tests/KagamiCore.Tests/         # xUnit wire protocol, KeycodeMap & ST-444 scroll/fusion unit suite
-    └── scripts/install-win.ps1         # Publishes %LOCALAPPDATA%\Kagami\KagamiWin.exe + Desktop shortcut
+    ├── src/KagamiCore/                 # Native System.Net.Quic (MsQuic) + D3D11VA Zero-Copy + HLSL 5.0 ST-444 + Opus
+    ├── src/KagamiWin/                  # WinUI 3 Fluent 2 Mica Console, SwapChainPanel, Raw Input FPS Lock, --smoke E2E
+    ├── tests/KagamiCore.Tests/         # xUnit wire protocol, KeycodeMap, ST-444 & D3D11 HLSL GPU unit suite
+    └── scripts/install-win.ps1         # Publishes unpackaged WinUI 3 %LOCALAPPDATA%\Kagami\KagamiWin.exe + shortcut
 ```
 
 ---
@@ -157,15 +157,15 @@ Shortcuts inside a Cloud App window:
 - **`⌥⌘R` / `⇧⌘R`** — Refresh keyframe / Reconnect host
 - **`⇧⌘D`** — Stop remote Cloud App cleanly
 
-### 3. Build, Test & Install Native Windows 11 Cloud App Client (`client-win` on Windows 11)
+### 3. Build, Test & Install Native Windows 11 WinUI 3 Client (`client-win` on Windows 11)
 
-Requirements: Windows 11 (built-in `msquic.dll`), .NET 8 Desktop SDK, and FFmpeg 7.x shared DLLs (`winget install Gyan.FFmpeg.Shared --version 7.1.1`).
+Requirements: Windows 11 (built-in `msquic.dll` + Direct3D 11), .NET 8 SDK, and FFmpeg 7.x shared DLLs (`winget install Gyan.FFmpeg.Shared --version 7.1.1`).
 
 ```powershell
 cd client-win
-dotnet test KagamiWin.sln -c Release
+dotnet test tests\KagamiCore.Tests\KagamiCore.Tests.csproj -c Release
 .\scripts\install-win.ps1
-# Optional zero-human live E2E smoke test against a Linux host:
+# Optional zero-human live GPU E2E smoke test against a Linux host:
 & "$env:LOCALAPPDATA\Kagami\KagamiWin.exe" --smoke --host 192.168.5.11 --app test --codec hevc
 & "$env:LOCALAPPDATA\Kagami\KagamiWin.exe" --smoke --host 192.168.5.11 --app test --codec av1
 ```

@@ -1,15 +1,21 @@
 # Copyright 2026 NolanHo
 # SPDX-License-Identifier: Apache-2.0
-# Builds & installs Kagami for Windows 11 into %LOCALAPPDATA%\Kagami with bundled FFmpeg 7.x DLLs + Desktop shortcut.
+# Builds & installs Kagami WinUI 3 (Fluent 2 + Mica + D3D11 Zero-Copy HLSL) into %LOCALAPPDATA%\Kagami + Desktop shortcut.
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $InstallDir = Join-Path $env:LOCALAPPDATA "Kagami"
 
-Write-Host "[kagami-win] Building & publishing Release build..." -ForegroundColor Cyan
-dotnet publish (Join-Path $Root "src\KagamiWin\KagamiWin.csproj") -c Release -r win-x64 --no-self-contained -o $InstallDir
+# Clean previous installation cleanly before publishing WinUI 3 unpackaged bundle
+if (Test-Path $InstallDir) {
+    Remove-Item -Recurse -Force $InstallDir
+}
 
-# Copy FFmpeg 7.x shared DLLs alongside KagamiWin.exe so Desktop/Start Menu launch works cleanly
+Write-Host "[kagami-win] Publishing WinUI 3 Release build (win-x64)..." -ForegroundColor Cyan
+dotnet publish (Join-Path $Root "src\KagamiWin\KagamiWin.csproj") -c Release -r win-x64 -o $InstallDir
+if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+
+# Bundle FFmpeg 7.x shared DLLs alongside KagamiWin.exe so Desktop launch works cleanly out of the box
 $wingetPkgs = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages"
 $ffmpegBin = Get-ChildItem -Path $wingetPkgs -Filter "avcodec-61.dll" -Recurse -ErrorAction SilentlyContinue |
     Select-Object -First 1 -ExpandProperty DirectoryName
@@ -20,7 +26,7 @@ if ($ffmpegBin) {
     Write-Warning "[kagami-win] avcodec-61.dll not found in WinGet cache; install with: winget install Gyan.FFmpeg.Shared --version 7.1.1"
 }
 
-# Create Desktop shortcut with C1 Dual Optical Glass icon
+# Create/update Desktop shortcut with C1 Dual Optical Glass icon
 $desktop = [Environment]::GetFolderPath("Desktop")
 $shortcutPath = Join-Path $desktop "Kagami.lnk"
 $exePath = Join-Path $InstallDir "KagamiWin.exe"
@@ -29,8 +35,8 @@ $sc = $wsh.CreateShortcut($shortcutPath)
 $sc.TargetPath = $exePath
 $sc.WorkingDirectory = $InstallDir
 $sc.IconLocation = "$exePath,0"
-$sc.Description = "Kagami Native Cloud App Projection Client"
+$sc.Description = "Kagami Native Cloud App Projection Client (WinUI 3 + D3D11 Zero-Copy)"
 $sc.Save()
 
-Write-Host "[kagami-win] Installed -> $exePath" -ForegroundColor Green
+Write-Host "[kagami-win] Installed WinUI 3 -> $exePath" -ForegroundColor Green
 Write-Host "[kagami-win] Desktop shortcut -> $shortcutPath" -ForegroundColor Green

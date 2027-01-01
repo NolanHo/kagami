@@ -8,7 +8,7 @@
   <a href="README.md">English</a> | <strong>简体中文</strong>
 </p>
 
-> 一款**无头化、窗口级、超低延迟的原生云 App 投射引擎（Native Cloud App Projection Engine）**，将 Linux 桌面应用、视觉小说（Galgame）、策略游戏（4X/SLG）与 3D FPS 游戏直接以原生窗口形态投射到 **macOS（SwiftPM/Metal）** 与 **Windows 11（.NET 8 WPF/D3D11VA）**——整合 **内嵌 `wlroots-0.20` 多平面 DCC 零拷贝 DMA-BUF**、**滚动感知 ST-444 选择性 4:4:4 色度融合 + 32 区域 VA-API 硬件 ROI**、**AV1 屏幕内容编码（SCC）与 HEVC**、**0 ms 本地硬件光标**、**跨端 `CVDisplayLink` VSync 锁相环（PLL）**以及基于 **IETF QUIC v1** 的 **Gilbert-Elliott 突发丢包自适应柯西 Reed-Solomon `GF(2^8)` FEC**。
+> 一款**无头化、窗口级、超低延迟的原生云 App 投射引擎（Native Cloud App Projection Engine）**，将 Linux 桌面应用、视觉小说（Galgame）、策略游戏（4X/SLG）与 3D FPS 游戏直接以原生窗口形态投射到 **macOS（SwiftPM/Metal）** 与 **Windows 11（WinUI 3 Fluent 2 / Direct3D 11 零拷贝 HLSL）**——整合 **内嵌 `wlroots-0.20` 多平面 DCC 零拷贝 DMA-BUF**、**滚动感知 ST-444 选择性 4:4:4 色度融合 + 32 区域 VA-API 硬件 ROI**、**AV1 屏幕内容编码（SCC）与 HEVC**、**0 ms 本地硬件光标**、**跨端 `CVDisplayLink` VSync 锁相环（PLL）**以及基于 **IETF QUIC v1** 的 **Gilbert-Elliott 突发丢包自适应柯西 Reed-Solomon `GF(2^8)` FEC**。
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![技术报告 (中文 PDF)](https://img.shields.io/badge/中文技术报告-PDF-1F6F54.svg)](docs/Kagami_Technical_Report_ZH.pdf) [![Technical Report (EN PDF)](https://img.shields.io/badge/Report_EN-PDF-C84B31.svg)](docs/Kagami_Technical_Report_EN.pdf) [![Markdown 文档](https://img.shields.io/badge/文档-中文_%7C_EN-374151.svg)](docs/TECHNICAL_REPORT.zh-CN.md)
 
@@ -111,12 +111,12 @@ kagami/
 │   ├── Sources/KagamiMac/             # 澄澈水镜自适应控制台、CVDisplayLink Metal 4:4:4 融合、Rootless WM
 │   ├── Tests/StreamCoreTests/         # Swift Testing 单元测试套件（AV1、ST-444 滚动头、光标、FEC）
 │   └── scripts/bundle-mac-app.sh      # 编译打包并安装 /Applications/Kagami.app（含 C1 .icns）
-└── client-win/                        # 原生 Windows 11 .NET 8 WPF 客户端
+└── client-win/                        # 原生 Windows 11 WinUI 3（Fluent 2 + Mica）& D3D11 零拷贝客户端
     ├── KagamiWin.sln                  # 解决方案：KagamiCore + KagamiWin + KagamiCore.Tests
-    ├── src/KagamiCore/                # 原生 System.Net.Quic (MsQuic) + FFmpeg D3D11VA/libdav1d + ST-444 + Opus
-    ├── src/KagamiWin/                 # 澄澈水镜自适应控制台、Win11 DWM、Raw Input FPS 锁鼠、--smoke 端到端自检
-    ├── tests/KagamiCore.Tests/        # xUnit 协议帧、Win32->evdev 键码与 ST-444 滚屏色度融合单测
-    └── scripts/install-win.ps1        # 一键发布 %LOCALAPPDATA%\Kagami\KagamiWin.exe 并创建桌面快捷方式
+    ├── src/KagamiCore/                # 原生 System.Net.Quic (MsQuic) + D3D11VA 零拷贝 + HLSL 5.0 ST-444 + Opus
+    ├── src/KagamiWin/                 # WinUI 3 Fluent 2 Mica 控制台、SwapChainPanel、Raw Input 锁鼠、--smoke 自检
+    ├── tests/KagamiCore.Tests/        # xUnit 协议帧、Win32->evdev 键码、ST-444 与 D3D11 HLSL GPU 单测
+    └── scripts/install-win.ps1        # 一键发布免打包 WinUI 3 %LOCALAPPDATA%\Kagami\KagamiWin.exe + 桌面快捷方式
 ```
 
 ---
@@ -161,15 +161,15 @@ open /Applications/Kagami.app
 - **`⌥⌘R` / `⇧⌘R`**：强制刷新关键帧 / 重新连接宿主机
 - **`⇧⌘D`**：优雅关闭远端云 App 并释放 GPU
 
-### 3. 编译、验证与安装 Windows 11 原生客户端（`client-win`）
+### 3. 编译、验证与安装 Windows 11 原生 WinUI 3 客户端（`client-win`）
 
-依赖：Windows 11（原生内置 `msquic.dll`）、.NET 8 Desktop SDK 及 FFmpeg 7.x 动态库（`winget install Gyan.FFmpeg.Shared --version 7.1.1`）。
+依赖：Windows 11（原生内置 `msquic.dll` 与 Direct3D 11）、.NET 8 SDK 及 FFmpeg 7.x 动态库（`winget install Gyan.FFmpeg.Shared --version 7.1.1`）。
 
 ```powershell
 cd client-win
-dotnet test KagamiWin.sln -c Release
+dotnet test tests\KagamiCore.Tests\KagamiCore.Tests.csproj -c Release
 .\scripts\install-win.ps1
-# 可选：针对远端 Linux 宿主机运行全栈 QUIC + 硬解 + ST-444 自动化端到端自检
+# 可选：针对远端 Linux 宿主机运行全栈 QUIC + D3D11 零拷贝 HLSL ST-444 自动化端到端自检
 & "$env:LOCALAPPDATA\Kagami\KagamiWin.exe" --smoke --host 192.168.5.11 --app test --codec hevc
 & "$env:LOCALAPPDATA\Kagami\KagamiWin.exe" --smoke --host 192.168.5.11 --app test --codec av1
 ```
