@@ -680,6 +680,9 @@ impl ClientStreams {
         let v_sess = session.clone();
         let v_task = tokio::spawn(async move {
             let mut video_stream: Option<quinn::SendStream> = None;
+            // After replaying a cached IDR keyframe on attach, skip stale P-frames from the
+            // prior GOP until the fresh keyframe triggered by request_keyframe_and_refresh arrives.
+            let mut await_fresh_idr = false;
 
             // Replay the latest cached IDR keyframe immediately (<1ms) so newly attached or
             // reconnected clients paint immediately even on a static desktop or after a missed
@@ -699,6 +702,7 @@ impl ClientStreams {
                             "Replayed cached IDR keyframe on client attach"
                         );
                         video_stream = Some(uni);
+                        await_fresh_idr = true;
                     }
                 }
             }
@@ -714,6 +718,7 @@ impl ClientStreams {
                         if let Some(mut old) = video_stream.take() {
                             let _ = old.reset(0u32.into());
                         }
+                        await_fresh_idr = false;
                         v_sess.request_keyframe_and_refresh();
                         continue;
                     }
@@ -727,6 +732,14 @@ impl ClientStreams {
                 let payload = pkt.payload.clone();
                 let is_lossless = pkt.frame_kind == FRAME_KIND_LOSSLESS_PNG;
                 let is_keyframe = (pkt.flags & FLAG_KEYFRAME) != 0;
+
+                if await_fresh_idr {
+                    if is_keyframe && !is_lossless {
+                        await_fresh_idr = false;
+                    } else if !is_lossless {
+                        continue;
+                    }
+                }
 
                 // Optional RFC 9221 QUIC Datagram + Reed-Solomon GF(2^8) FEC mode for lossy Wi-Fi
                 if !is_lossless && v_sess.use_datagram_fec.load(Ordering::Relaxed) {

@@ -74,6 +74,10 @@ public final class KagamiSession: ObservableObject {
   @Published public private(set) var hasVisibleFrame: Bool = false
   @Published public var losslessRefinementEnabled: Bool = true
   @Published public var clipboardSyncEnabled: Bool = true
+  @Published public var hideLocalCursorInLiveDesktop: Bool = true
+  @Published public var audioMuted: Bool = false
+  @Published public var preferFullScreenOnLaunch: Bool = false
+  @Published public var isPlayerFullScreen: Bool = false
   @Published public var fillScreenMode: Bool = false
   @Published public var showHud: Bool = false
   @Published public var fpsPointerLock: Bool = false {
@@ -81,6 +85,14 @@ public final class KagamiSession: ObservableObject {
       guard fpsPointerLock != oldValue else { return }
       transport?.setCursorOverlay(visible: fpsPointerLock)
     }
+  }
+
+  public var activeAppId: String? {
+    runningSessionOnHost?.appId
+  }
+
+  public var connectedHostAddress: String {
+    lastConfig?.host ?? ""
   }
 
   private let audioCountLock = NSLock()
@@ -447,7 +459,7 @@ public final class KagamiSession: ObservableObject {
 
     t.onAudioPacket = { [weak self] _, opus in
       guard let self else { return }
-      if self.enableAudioPlayback {
+      if self.enableAudioPlayback && !self.audioMuted {
         self.audioPlayer.enqueueOpusPacket(opus)
       }
       self.audioCountLock.lock()
@@ -753,12 +765,14 @@ public final class KagamiSession: ObservableObject {
     width: UInt16? = nil,
     height: UInt16? = nil,
     codec: String = "hevc",
-    audio: Bool = true
+    audio: Bool = true,
+    fullScreen: Bool = false
   ) {
     let w = width ?? app.defaultWidth
     let h = height ?? app.defaultHeight
     lastLaunchedApp = (app.id, w, h, codec, audio)
     DispatchQueue.main.async {
+      self.preferFullScreenOnLaunch = fullScreen
       self.isLaunching = true
       self.errorBanner = nil
       self.stallMessage = nil
@@ -778,10 +792,12 @@ public final class KagamiSession: ObservableObject {
     width: UInt16 = 1280,
     height: UInt16 = 720,
     codec: String = "hevc",
-    audio: Bool = true
+    audio: Bool = true,
+    fullScreen: Bool = false
   ) {
     lastLaunchedApp = (appId, width, height, codec, audio)
     DispatchQueue.main.async {
+      self.preferFullScreenOnLaunch = fullScreen
       self.isLaunching = true
       self.errorBanner = nil
       self.stallMessage = nil

@@ -10,7 +10,7 @@ use std::fs;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream, Proxy};
 
@@ -21,11 +21,14 @@ const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const IFACE_REMOTE_DESKTOP: &str = "org.freedesktop.portal.RemoteDesktop";
 const IFACE_SCREEN_CAST: &str = "org.freedesktop.portal.ScreenCast";
 const IFACE_REQUEST: &str = "org.freedesktop.portal.Request";
+const SCREENSAVER_DEST: &str = "org.freedesktop.ScreenSaver";
+const SCREENSAVER_PATH: &str = "/ScreenSaver";
+const SCREENSAVER_IFACE: &str = "org.freedesktop.ScreenSaver";
 
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub struct PortalSession {
-    conn: Connection,
+    proxy: Proxy<'static>,
     session_handle: OwnedObjectPath,
     pub pipewire_fd: OwnedFd,
     pub stream_node_id: u32,
@@ -45,6 +48,24 @@ impl PortalSession {
         let conn = Connection::session()
             .await
             .context("connect to user session D-Bus (is KDE/GNOME session active?)")?;
+
+        // Check KDE/desktop lock screen state upfront: Wayland ScreenCast Portal intentionally
+        // emits pure black frames while kscreenlocker is active, causing silent black screens.
+        if let Ok(ss_proxy) =
+            Proxy::new(&conn, SCREENSAVER_DEST, SCREENSAVER_PATH, SCREENSAVER_IFACE).await
+        {
+            if ss_proxy
+                .call::<_, _, bool>("GetActive", &())
+                .await
+                .unwrap_or(false)
+            {
+                return Err(anyhow!(
+                    "主机当前处于 KDE 锁屏状态，Wayland 安全策略会屏蔽物理屏幕画面（导致黑屏）。请先在 Arch 上解锁，或改用「独立无头桌面」。"
+                ));
+            }
+            // If unlocked but idle-dimmed, gently wake display activity so KWin emits frames.
+            let _ = ss_proxy.call::<_, _, ()>("SimulateUserActivity", &()).await;
+        }
 
         let unique_name = conn
             .unique_name()
@@ -186,7 +207,7 @@ impl PortalSession {
         debug!(fd = pipewire_fd.as_raw_fd(), "Opened PipeWire remote FD");
 
         Ok(Self {
-            conn,
+            proxy: rd_proxy,
             session_handle,
             pipewire_fd,
             stream_node_id,
@@ -197,7 +218,7 @@ impl PortalSession {
 
     pub fn input_handle(&self) -> PortalInput {
         PortalInput {
-            conn: self.conn.clone(),
+            proxy: self.proxy.clone(),
             session_handle: self.session_handle.clone(),
             stream_node_id: self.stream_node_id,
             logical_width: self.width,
@@ -208,7 +229,8 @@ impl PortalSession {
 
 #[derive(Clone)]
 pub struct PortalInput {
-    conn: Connection,
+    /// Cached D-Bus proxy to `org.freedesktop.portal.RemoteDesktop` for sub-ms input injection.
+    proxy: Proxy<'static>,
     session_handle: OwnedObjectPath,
     stream_node_id: u32,
     /// Logical Wayland stream coordinate space reported by `stream_props["size"]`.
@@ -220,14 +242,7 @@ pub struct PortalInput {
 
 impl PortalInput {
     pub async fn inject(&self, ev: InputEvent) {
-        let proxy =
-            match Proxy::new(&self.conn, PORTAL_DEST, PORTAL_PATH, IFACE_REMOTE_DESKTOP).await {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!(error = %e, "failed to get RemoteDesktop proxy");
-                    return;
-                }
-            };
+        let proxy = &self.proxy;
         let empty: HashMap<&str, Value<'_>> = HashMap::new();
         let width = self.logical_width.max(1) as f64;
         let height = self.logical_height.max(1) as f64;
@@ -284,10 +299,13 @@ impl PortalInput {
                     .await
             }
             InputEvent::MouseScroll { dx, dy } => {
+                // Smooth pixel scrolling (already normalized by client for trackpad vs wheel).
+                let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+                opts.insert("finish", Value::from(false));
                 proxy
                     .call(
                         "NotifyPointerAxis",
-                        &(&self.session_handle, &empty, dx as f64, dy as f64),
+                        &(&self.session_handle, &opts, dx as f64, dy as f64),
                     )
                     .await
             }

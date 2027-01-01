@@ -61,7 +61,7 @@ final class HostStore: ObservableObject {
     } else {
       let initial = HostProfile(
         name: "nolan-arch",
-        host: "192.168.5.11",
+        host: "192.168.31.249",
         port: 48910,
         fingerprint: "",
         note: "CachyOS • AMD Radeon 780M"

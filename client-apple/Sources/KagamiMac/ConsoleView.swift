@@ -8,6 +8,7 @@ import SwiftUI
 struct ConsoleView: View {
   @ObservedObject var session: KagamiSession
   @ObservedObject var hostStore: HostStore
+  @ObservedObject private var previewStore = PreviewStore.shared
 
   @Environment(\.openWindow) private var openWindow
   @Environment(\.dismissWindow) private var dismissWindow
@@ -20,6 +21,7 @@ struct ConsoleView: View {
   @State private var showAddHostSheet = false
   @State private var showSettingsPopover = false
   @State private var editingHost: HostProfile?
+  @State private var hoveredHostId: UUID?
   @State private var hoveredAppId: String?
   @State private var copiedFp = false
 
@@ -38,8 +40,18 @@ struct ConsoleView: View {
     }
   }
 
+  private var desktopApps: [AppEntry] {
+    let list = filteredApps.filter { $0.category.caseInsensitiveCompare("desktop") == .orderedSame }
+    // Put live-desktop first so primary physical desktop is always top-left.
+    return list.sorted { lhs, _ in lhs.id == "live-desktop" }
+  }
+
+  private var libraryApps: [AppEntry] {
+    filteredApps.filter { $0.category.caseInsensitiveCompare("desktop") != .orderedSame }
+  }
+
   private var availableCategories: [String] {
-    let preferredOrder = ["galgame", "fps", "launcher", "desktop", "diagnostic"]
+    let preferredOrder = ["desktop", "galgame", "fps", "launcher", "diagnostic"]
     let present = Set(session.apps.map { $0.category.lowercased() })
     let ordered = preferredOrder.filter { present.contains($0) }
     let extras = present.subtracting(preferredOrder).sorted()
@@ -54,7 +66,7 @@ struct ConsoleView: View {
   }
 
   private var currentSectionTitle: String {
-    if selectedCategory == "All" { return "全部应用" }
+    if selectedCategory == "All" { return "工作台" }
     return KagamiTheme.categoryLabel(selectedCategory)
   }
 
@@ -63,6 +75,14 @@ struct ConsoleView: View {
     let res = resPreset == .auto ? "默认" : resPreset.rawValue
     let audio = enableAudio ? "音频" : "静音"
     return "\(codec) · \(res) · \(audio)"
+  }
+
+  private var rttAccent: Color {
+    let rtt = session.telemetry.rttMs
+    if rtt <= 0 { return KagamiTheme.inkSecondary }
+    if rtt < 15 { return KagamiTheme.matcha }
+    if rtt < 45 { return KagamiTheme.ochre }
+    return KagamiTheme.vermilion
   }
 
   var body: some View {
@@ -74,7 +94,7 @@ struct ConsoleView: View {
         .ignoresSafeArea(.all, edges: .top)
       mainStage
     }
-    .frame(minWidth: 840, minHeight: 540)
+    .frame(minWidth: 860, minHeight: 560)
     .background(KagamiTheme.canvas.ignoresSafeArea())
     .preferredColorScheme(.light)
     .sheet(isPresented: $showAddHostSheet) {
@@ -122,7 +142,6 @@ struct ConsoleView: View {
     .ignoresSafeArea(.all, edges: .top)
     .overlay(alignment: .topLeading) {
       VStack(alignment: .leading, spacing: 0) {
-        // Brand title cleared cleanly below macOS window traffic lights
         HStack(spacing: 9) {
           KagamiHankoSeal(size: 24)
           Text("Kagami")
@@ -142,7 +161,6 @@ struct ConsoleView: View {
 
         ScrollView(.vertical, showsIndicators: false) {
           VStack(alignment: .leading, spacing: 20) {
-            // Hosts section
             VStack(alignment: .leading, spacing: 6) {
               HStack {
                 Text("主机")
@@ -170,7 +188,6 @@ struct ConsoleView: View {
               }
             }
 
-            // Library categories section
             if session.isConnected && !session.apps.isEmpty {
               VStack(alignment: .leading, spacing: 6) {
                 Text("分类")
@@ -191,7 +208,6 @@ struct ConsoleView: View {
 
         Spacer(minLength: 8)
 
-        // Quiet connection status footer
         Rectangle()
           .fill(KagamiTheme.hairline)
           .frame(height: 1)
@@ -201,12 +217,13 @@ struct ConsoleView: View {
           .padding(.vertical, 12)
       }
     }
-    .frame(width: 220)
+    .frame(width: 224)
   }
 
   private func hostRow(_ item: HostProfile) -> some View {
     let isSelected = hostStore.selectedHostId == item.id
     let isLive = isSelected && session.isConnected
+    let isHovered = hoveredHostId == item.id
 
     return HStack(spacing: 9) {
       Circle()
@@ -228,7 +245,24 @@ struct ConsoleView: View {
           .lineLimit(1)
       }
 
-      Spacer(minLength: 0)
+      Spacer(minLength: 4)
+
+      if isHovered || isSelected {
+        Button {
+          editingHost = item
+        } label: {
+          Image(systemName: "pencil")
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(KagamiTheme.inkSecondary)
+            .frame(width: 22, height: 22)
+            .background(
+              Color.black.opacity(isHovered ? 0.06 : 0.0),
+              in: RoundedRectangle(cornerRadius: 5)
+            )
+        }
+        .buttonStyle(.plain)
+        .help("编辑主机地址与端口")
+      }
     }
     .padding(.horizontal, 10)
     .padding(.vertical, 7)
@@ -242,6 +276,9 @@ struct ConsoleView: View {
         .strokeBorder(isSelected ? KagamiTheme.hairline : Color.clear, lineWidth: 0.75)
     )
     .contentShape(Rectangle())
+    .onHover { over in
+      hoveredHostId = over ? item.id : nil
+    }
     .onTapGesture {
       hostStore.selectedHostId = item.id
       connect(to: item)
@@ -321,8 +358,8 @@ struct ConsoleView: View {
         Spacer()
         if session.isConnected && session.telemetry.rttMs > 0 {
           Text(String(format: "%.1f ms", session.telemetry.rttMs))
-            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-            .foregroundStyle(KagamiTheme.inkSecondary)
+            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+            .foregroundStyle(rttAccent)
         }
       }
 
@@ -364,7 +401,7 @@ struct ConsoleView: View {
 
       if session.isConnected {
         ScrollView {
-          VStack(alignment: .leading, spacing: 18) {
+          VStack(alignment: .leading, spacing: 22) {
             if let err = session.errorBanner {
               errorNotice(err)
             }
@@ -373,10 +410,16 @@ struct ConsoleView: View {
               runningSessionStrip(running)
             }
 
-            appIndexSheet
+            if !desktopApps.isEmpty {
+              desktopSection
+            }
+
+            if !libraryApps.isEmpty {
+              librarySection
+            }
           }
           .padding(.horizontal, 28)
-          .padding(.top, 22)
+          .padding(.top, 20)
           .padding(.bottom, 24)
         }
       } else {
@@ -405,7 +448,6 @@ struct ConsoleView: View {
 
       Spacer()
 
-      // Stream parameters popover trigger
       Button {
         showSettingsPopover.toggle()
       } label: {
@@ -430,7 +472,6 @@ struct ConsoleView: View {
         streamSettingsPopover
       }
 
-      // Refresh button
       Button {
         if session.isConnected {
           session.refreshApps()
@@ -460,7 +501,7 @@ struct ConsoleView: View {
 
   private var streamSettingsPopover: some View {
     VStack(alignment: .leading, spacing: 14) {
-      Text("串流参数")
+      Text("串流与桌面偏好")
         .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(KagamiTheme.inkPrimary)
 
@@ -523,6 +564,23 @@ struct ConsoleView: View {
           .controlSize(.small)
       }
 
+      HStack {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("KDE 单光标模式")
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(KagamiTheme.inkPrimary)
+          Text("画面内自动隐藏本地重复光标")
+            .font(.system(size: 10.5))
+            .foregroundStyle(KagamiTheme.inkMuted)
+        }
+        Spacer()
+        Toggle("", isOn: $session.hideLocalCursorInLiveDesktop)
+          .labelsHidden()
+          .toggleStyle(.switch)
+          .tint(KagamiTheme.vermilion)
+          .controlSize(.small)
+      }
+
       Rectangle()
         .fill(KagamiTheme.hairlineSubtle)
         .frame(height: 1)
@@ -531,15 +589,363 @@ struct ConsoleView: View {
         Text("快捷键")
           .font(.system(size: 11, weight: .medium))
           .foregroundStyle(KagamiTheme.inkSecondary)
-        Text("⌘F 全屏 · ⌘0 铺满 · ⌘I 指示条 · ⌘G 锁鼠 · ⌘R 刷新")
+        Text("⌃⌘F 全屏 · ⌘0 铺满 · ⌃⌘I 常驻栏 · ⌃⌘G 锁鼠")
           .font(.system(size: 10.5, design: .monospaced))
           .foregroundStyle(KagamiTheme.inkMuted)
       }
     }
     .padding(16)
-    .frame(width: 284)
+    .frame(width: 296)
     .background(KagamiTheme.surface)
     .preferredColorScheme(.light)
+  }
+
+  // MARK: - Section 1: Windows App-style Remote Desktop Hero Cards
+
+  private var desktopSection: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        Text("远程桌面")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(KagamiTheme.inkSecondary)
+        Spacer()
+        if session.telemetry.rttMs > 0 {
+          Text(String(format: "局域网直连 · %.1f ms", session.telemetry.rttMs))
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(KagamiTheme.inkMuted)
+        }
+      }
+
+      LazyVGrid(
+        columns: [GridItem(.adaptive(minimum: 280, maximum: 460), spacing: 16)],
+        spacing: 16
+      ) {
+        ForEach(desktopApps) { app in
+          desktopHeroCard(app)
+        }
+      }
+    }
+  }
+
+  private func desktopHeroCard(_ app: AppEntry) -> some View {
+    let isThisRunning = session.runningSessionOnHost?.appId == app.id
+    let isHovered = hoveredAppId == app.id
+    let isLivePhysical = app.id == "live-desktop"
+    let thumb = previewStore.thumbnail(host: session.connectedHostAddress, appId: app.id)
+
+    return VStack(alignment: .leading, spacing: 0) {
+      // 16:10 Visual Desktop Thumbnail Stage
+      ZStack(alignment: .bottomLeading) {
+        if let thumb {
+          Image(nsImage: thumb)
+            .resizable()
+            .aspectRatio(contentMode: .fill)
+            .frame(height: 144)
+            .clipped()
+            .overlay(
+              LinearGradient(
+                colors: [.clear, Color.black.opacity(0.45)],
+                startPoint: .center,
+                endPoint: .bottom
+              )
+            )
+        } else {
+          desktopSchematicPlaceholder(isLivePhysical: isLivePhysical)
+            .frame(height: 144)
+        }
+
+        // Top-right live badge
+        VStack {
+          HStack {
+            Spacer()
+            if isThisRunning {
+              HStack(spacing: 5) {
+                Circle().fill(KagamiTheme.overlayLive).frame(width: 6, height: 6)
+                Text("运行中")
+                  .font(.system(size: 10, weight: .semibold))
+                  .foregroundStyle(.white)
+              }
+              .padding(.horizontal, 8)
+              .padding(.vertical, 3)
+              .background(Color.black.opacity(0.62), in: Capsule())
+            } else {
+              Text(isLivePhysical ? "实机接管" : "独立无头")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(thumb == nil ? KagamiTheme.inkSecondary : Color.white.opacity(0.9))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                  thumb == nil ? KagamiTheme.chipFill : Color.black.opacity(0.48),
+                  in: Capsule()
+                )
+            }
+          }
+          Spacer()
+        }
+        .padding(10)
+
+        // Bottom-left resolution & codec spec pill
+        HStack(spacing: 6) {
+          Text(
+            isLivePhysical
+              ? "KDE Plasma · 60fps"
+              : "\(app.defaultWidth)×\(app.defaultHeight) · 自适应"
+          )
+          .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+          .foregroundStyle(thumb == nil ? KagamiTheme.inkSecondary : .white)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
+        .background(
+          thumb == nil ? KagamiTheme.surface.opacity(0.9) : Color.black.opacity(0.55),
+          in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+        )
+        .padding(10)
+      }
+      .frame(maxWidth: .infinity)
+      .clipped()
+
+      Rectangle()
+        .fill(KagamiTheme.hairlineSubtle)
+        .frame(height: 1)
+
+      // Card Footer: Title + Window / Full-Screen Actions
+      HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(app.name)
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(KagamiTheme.inkPrimary)
+            .lineLimit(1)
+          Text(
+            isLivePhysical
+              ? "单光标 · 双向剪贴板 · 音频"
+              : "独立后台桌面 · 窗口拉伸自适应"
+          )
+          .font(.system(size: 11.5))
+          .foregroundStyle(KagamiTheme.inkSecondary)
+          .lineLimit(1)
+        }
+
+        Spacer(minLength: 6)
+
+        Button {
+          launch(app, fullScreen: false)
+        } label: {
+          Text("窗口")
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(KagamiTheme.inkPrimary)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(KagamiTheme.surface, in: RoundedRectangle(cornerRadius: 7))
+            .overlay(
+              RoundedRectangle(cornerRadius: 7).strokeBorder(KagamiTheme.hairline, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(session.isLaunching)
+
+        Button {
+          launch(app, fullScreen: true)
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: "arrow.up.left.and.arrow.down.right")
+              .font(.system(size: 9.5, weight: .semibold))
+            Text(isThisRunning ? "全屏进入" : "全屏连接")
+              .font(.system(size: 11.5, weight: .medium))
+          }
+          .foregroundStyle(.white)
+          .padding(.horizontal, 12)
+          .padding(.vertical, 6)
+          .background(
+            KagamiTheme.inkPrimary,
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+          )
+        }
+        .buttonStyle(.plain)
+        .disabled(session.isLaunching)
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 12)
+    }
+    .background(KagamiTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .strokeBorder(
+          isHovered ? KagamiTheme.inkMuted.opacity(0.65) : KagamiTheme.hairline,
+          lineWidth: 1
+        )
+    )
+    .shadow(
+      color: Color.black.opacity(isHovered ? 0.08 : 0.035),
+      radius: isHovered ? 10 : 6,
+      y: isHovered ? 4 : 2
+    )
+    .contentShape(Rectangle())
+    .onHover { over in
+      withAnimation(.easeOut(duration: 0.14)) {
+        hoveredAppId = over ? app.id : nil
+      }
+    }
+    .onTapGesture(count: 2) {
+      if !session.isLaunching {
+        launch(app, fullScreen: false)
+      }
+    }
+  }
+
+  private func desktopSchematicPlaceholder(isLivePhysical: Bool) -> some View {
+    ZStack {
+      KagamiTheme.iconWell
+      // Minimal architectural Japanese desktop wireframe (no neon gradients)
+      VStack(spacing: 8) {
+        HStack(spacing: 6) {
+          RoundedRectangle(cornerRadius: 4, style: .continuous)
+            .fill(KagamiTheme.surface)
+            .overlay(
+              RoundedRectangle(cornerRadius: 4).strokeBorder(KagamiTheme.hairline, lineWidth: 0.75)
+            )
+            .frame(width: 112, height: 64)
+          RoundedRectangle(cornerRadius: 4, style: .continuous)
+            .fill(KagamiTheme.surface.opacity(0.75))
+            .overlay(
+              RoundedRectangle(cornerRadius: 4).strokeBorder(KagamiTheme.hairline, lineWidth: 0.75)
+            )
+            .frame(width: 68, height: 64)
+        }
+        Capsule()
+          .fill(KagamiTheme.hairline.opacity(0.9))
+          .frame(width: 96, height: 5)
+      }
+      .overlay {
+        Image(systemName: isLivePhysical ? "display" : "macwindow.on.rectangle")
+          .font(.system(size: 18, weight: .light))
+          .foregroundStyle(KagamiTheme.inkSecondary)
+      }
+    }
+  }
+
+  // MARK: - Section 2: Clean Paper App & Game Index
+
+  private var librarySection: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      if !desktopApps.isEmpty {
+        Text("应用与游戏")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(KagamiTheme.inkSecondary)
+      }
+
+      VStack(spacing: 0) {
+        ForEach(Array(libraryApps.enumerated()), id: \.element.id) { index, app in
+          appRow(app)
+          if index < libraryApps.count - 1 {
+            Rectangle()
+              .fill(KagamiTheme.hairlineSubtle)
+              .frame(height: 1)
+              .padding(.leading, 64)
+          }
+        }
+      }
+      .background(KagamiTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+      .overlay(
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+          .strokeBorder(KagamiTheme.hairline, lineWidth: 1)
+      )
+      .shadow(color: Color.black.opacity(0.035), radius: 6, y: 2)
+    }
+  }
+
+  private func appRow(_ app: AppEntry) -> some View {
+    let isThisRunning = session.runningSessionOnHost?.appId == app.id
+    let isHovered = hoveredAppId == app.id
+
+    return HStack(spacing: 14) {
+      ZStack {
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+          .fill(isThisRunning ? KagamiTheme.matcha.opacity(0.12) : KagamiTheme.iconWell)
+          .frame(width: 36, height: 36)
+        Image(systemName: KagamiTheme.icon(for: app.category))
+          .font(.system(size: 15, weight: .regular))
+          .foregroundStyle(isThisRunning ? KagamiTheme.matcha : KagamiTheme.inkPrimary)
+      }
+
+      VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 7) {
+          Text(app.name)
+            .font(.system(size: 13.5, weight: .semibold))
+            .foregroundStyle(KagamiTheme.inkPrimary)
+            .lineLimit(1)
+
+          Text(isThisRunning ? "运行中" : KagamiTheme.categoryLabel(app.category))
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(isThisRunning ? KagamiTheme.matcha : KagamiTheme.inkSecondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+              isThisRunning ? KagamiTheme.matcha.opacity(0.10) : KagamiTheme.chipFill,
+              in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+            )
+        }
+
+        Text(app.description)
+          .font(.system(size: 12))
+          .foregroundStyle(KagamiTheme.inkSecondary)
+          .lineLimit(1)
+      }
+
+      Spacer(minLength: 12)
+
+      Text("\(app.defaultWidth)×\(app.defaultHeight)")
+        .font(.system(size: 11.5, design: .monospaced))
+        .foregroundStyle(KagamiTheme.inkMuted)
+
+      Button {
+        launch(app, fullScreen: false)
+      } label: {
+        HStack(spacing: 5) {
+          if session.isLaunching {
+            ProgressView()
+              .controlSize(.mini)
+          } else {
+            Image(systemName: isThisRunning ? "macwindow" : "play.fill")
+              .font(.system(size: 9.5, weight: .semibold))
+          }
+          Text(isThisRunning ? "打开窗口" : "启动")
+            .font(.system(size: 12, weight: .medium))
+        }
+        .foregroundStyle(
+          (isHovered || isThisRunning) ? .white : KagamiTheme.inkPrimary
+        )
+        .padding(.horizontal, 13)
+        .padding(.vertical, 6)
+        .background(
+          (isHovered || isThisRunning) ? KagamiTheme.inkPrimary : KagamiTheme.surface,
+          in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .strokeBorder(
+              (isHovered || isThisRunning) ? Color.clear : KagamiTheme.hairline,
+              lineWidth: 1
+            )
+        )
+      }
+      .buttonStyle(.plain)
+      .disabled(session.isLaunching)
+    }
+    .padding(.horizontal, 16)
+    .padding(.vertical, 13)
+    .background(isHovered ? KagamiTheme.surfaceHover : Color.clear)
+    .contentShape(Rectangle())
+    .onHover { over in
+      withAnimation(.easeOut(duration: 0.12)) {
+        hoveredAppId = over ? app.id : nil
+      }
+    }
+    .onTapGesture(count: 2) {
+      if !session.isLaunching {
+        launch(app, fullScreen: false)
+      }
+    }
   }
 
   private func errorNotice(_ message: String) -> some View {
@@ -600,7 +1006,8 @@ struct ConsoleView: View {
             width: running.width,
             height: running.height,
             codec: running.codec,
-            audio: running.audioEnabled
+            audio: running.audioEnabled,
+            fullScreen: false
           )
         }
       } label: {
@@ -645,121 +1052,6 @@ struct ConsoleView: View {
     .shadow(color: Color.black.opacity(0.03), radius: 5, y: 2)
   }
 
-  private var appIndexSheet: some View {
-    VStack(spacing: 0) {
-      ForEach(Array(filteredApps.enumerated()), id: \.element.id) { index, app in
-        appRow(app)
-        if index < filteredApps.count - 1 {
-          Rectangle()
-            .fill(KagamiTheme.hairlineSubtle)
-            .frame(height: 1)
-            .padding(.leading, 64)
-        }
-      }
-    }
-    .background(KagamiTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    .overlay(
-      RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .strokeBorder(KagamiTheme.hairline, lineWidth: 1)
-    )
-    .shadow(color: Color.black.opacity(0.035), radius: 6, y: 2)
-  }
-
-  private func appRow(_ app: AppEntry) -> some View {
-    let isThisRunning = session.runningSessionOnHost?.appId == app.id
-    let isHovered = hoveredAppId == app.id
-
-    return HStack(spacing: 14) {
-      // Quiet monochrome monograph icon tile
-      ZStack {
-        RoundedRectangle(cornerRadius: 8, style: .continuous)
-          .fill(isThisRunning ? KagamiTheme.matcha.opacity(0.12) : KagamiTheme.iconWell)
-          .frame(width: 36, height: 36)
-        Image(systemName: KagamiTheme.icon(for: app.category))
-          .font(.system(size: 15, weight: .regular))
-          .foregroundStyle(isThisRunning ? KagamiTheme.matcha : KagamiTheme.inkPrimary)
-      }
-
-      VStack(alignment: .leading, spacing: 3) {
-        HStack(spacing: 7) {
-          Text(app.name)
-            .font(.system(size: 13.5, weight: .semibold))
-            .foregroundStyle(KagamiTheme.inkPrimary)
-            .lineLimit(1)
-
-          Text(isThisRunning ? "运行中" : KagamiTheme.categoryLabel(app.category))
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(isThisRunning ? KagamiTheme.matcha : KagamiTheme.inkSecondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(
-              isThisRunning ? KagamiTheme.matcha.opacity(0.10) : KagamiTheme.chipFill,
-              in: RoundedRectangle(cornerRadius: 4, style: .continuous)
-            )
-        }
-
-        Text(app.description)
-          .font(.system(size: 12))
-          .foregroundStyle(KagamiTheme.inkSecondary)
-          .lineLimit(1)
-      }
-
-      Spacer(minLength: 12)
-
-      Text("\(app.defaultWidth)×\(app.defaultHeight)")
-        .font(.system(size: 11.5, design: .monospaced))
-        .foregroundStyle(KagamiTheme.inkMuted)
-
-      Button {
-        launch(app)
-      } label: {
-        HStack(spacing: 5) {
-          if session.isLaunching {
-            ProgressView()
-              .controlSize(.mini)
-          } else {
-            Image(systemName: isThisRunning ? "macwindow" : "play.fill")
-              .font(.system(size: 9.5, weight: .semibold))
-          }
-          Text(isThisRunning ? "打开窗口" : "启动")
-            .font(.system(size: 12, weight: .medium))
-        }
-        .foregroundStyle(
-          (isHovered || isThisRunning) ? .white : KagamiTheme.inkPrimary
-        )
-        .padding(.horizontal, 13)
-        .padding(.vertical, 6)
-        .background(
-          (isHovered || isThisRunning) ? KagamiTheme.inkPrimary : KagamiTheme.surface,
-          in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-        )
-        .overlay(
-          RoundedRectangle(cornerRadius: 7, style: .continuous)
-            .strokeBorder(
-              (isHovered || isThisRunning) ? Color.clear : KagamiTheme.hairline,
-              lineWidth: 1
-            )
-        )
-      }
-      .buttonStyle(.plain)
-      .disabled(session.isLaunching)
-    }
-    .padding(.horizontal, 16)
-    .padding(.vertical, 13)
-    .background(isHovered ? KagamiTheme.surfaceHover : Color.clear)
-    .contentShape(Rectangle())
-    .onHover { over in
-      withAnimation(.easeOut(duration: 0.12)) {
-        hoveredAppId = over ? app.id : nil
-      }
-    }
-    .onTapGesture(count: 2) {
-      if !session.isLaunching {
-        launch(app)
-      }
-    }
-  }
-
   private var disconnectedEmptyState: some View {
     VStack(spacing: 14) {
       Spacer()
@@ -768,19 +1060,34 @@ struct ConsoleView: View {
       Text(session.statusText)
         .font(.system(size: 12.5, design: .monospaced))
         .foregroundStyle(KagamiTheme.inkSecondary)
-      if let current = hostStore.selectedHost {
-        Button("重新连接 \(current.name)") {
-          connect(to: current)
+      HStack(spacing: 10) {
+        if let current = hostStore.selectedHost {
+          Button("重新连接 \(current.name)") {
+            connect(to: current)
+          }
+          .buttonStyle(.plain)
+          .font(.system(size: 12.5, weight: .medium))
+          .foregroundStyle(.white)
+          .padding(.horizontal, 16)
+          .padding(.vertical, 7)
+          .background(
+            KagamiTheme.inkPrimary,
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+          )
+
+          Button("修改主机 IP") {
+            editingHost = current
+          }
+          .buttonStyle(.plain)
+          .font(.system(size: 12.5, weight: .medium))
+          .foregroundStyle(KagamiTheme.inkPrimary)
+          .padding(.horizontal, 14)
+          .padding(.vertical, 7)
+          .background(KagamiTheme.surface, in: RoundedRectangle(cornerRadius: 7))
+          .overlay(
+            RoundedRectangle(cornerRadius: 7).strokeBorder(KagamiTheme.hairline, lineWidth: 1)
+          )
         }
-        .buttonStyle(.plain)
-        .font(.system(size: 12.5, weight: .medium))
-        .foregroundStyle(.white)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 7)
-        .background(
-          KagamiTheme.inkPrimary,
-          in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-        )
       }
       Spacer()
     }
@@ -789,7 +1096,7 @@ struct ConsoleView: View {
 
   private var bottomFootnoteBar: some View {
     HStack {
-      Text("⌘I 指示条   ⌘F 全屏   ⌘G 锁鼠   ⌘L 无损锐化")
+      Text("鼠标移至画面顶部居中可滑出控制坞 · ⌃⌘F 全屏 · ⌘0 铺满 · ⌘C/⌘V 双向剪贴板")
         .font(.system(size: 10.5, design: .monospaced))
         .foregroundStyle(KagamiTheme.inkMuted)
       Spacer()
@@ -804,14 +1111,22 @@ struct ConsoleView: View {
     .background(KagamiTheme.canvas)
   }
 
-  private func launch(_ app: AppEntry) {
+  private func launch(_ app: AppEntry, fullScreen: Bool) {
     let dims = resPreset.dims
+    // For headless desktop in Auto mode, match the active Mac display aspect/resolution neatly.
+    var reqW = dims?.0
+    var reqH = dims?.1
+    if app.id == "desktop", dims == nil, let screen = NSScreen.main?.frame {
+      reqW = UInt16(min(2560, max(1280, (Int(screen.width) / 2) * 2)))
+      reqH = UInt16(min(1600, max(720, (Int(screen.height) / 2) * 2)))
+    }
     session.launchApp(
       app,
-      width: dims?.0,
-      height: dims?.1,
+      width: reqW,
+      height: reqH,
       codec: selectedCodec,
-      audio: enableAudio
+      audio: enableAudio,
+      fullScreen: fullScreen
     )
   }
 

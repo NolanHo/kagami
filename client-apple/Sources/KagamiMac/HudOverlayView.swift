@@ -5,140 +5,182 @@ import AppKit
 import StreamCore
 import SwiftUI
 
+/// Sleek Apple-style frosted floating control dock shown on top-center hover or when pinned.
 struct HudOverlayView: View {
   @ObservedObject var session: KagamiSession
+  var onToggleFullScreen: () -> Void
+  var onDisconnect: () -> Void
 
-  private var modeColor: Color {
-    if session.telemetry.isLosslessActive {
-      return KagamiTheme.overlayLive
-    }
-    return KagamiTheme.overlayTextPrimary
+  private var rttColor: Color {
+    let rtt = session.telemetry.rttMs
+    if rtt <= 0 { return KagamiTheme.overlayTextSecondary }
+    if rtt < 15 { return KagamiTheme.overlayLive }
+    if rtt < 45 { return KagamiTheme.overlayWarn }
+    return Color(red: 0.95, green: 0.42, blue: 0.36)
   }
 
   var body: some View {
-    HStack(spacing: 10) {
-      HStack(spacing: 5) {
+    HStack(spacing: 8) {
+      HStack(spacing: 6) {
         Circle()
-          .fill(session.isConnected ? KagamiTheme.overlayLive : KagamiTheme.overlayWarn)
+          .fill(session.isConnected ? rttColor : KagamiTheme.overlayWarn)
           .frame(width: 6, height: 6)
-        Text(session.telemetry.activeMode)
-          .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-          .foregroundStyle(modeColor)
-      }
-
-      divider
-      metric(String(format: "%.0f fps", session.telemetry.fps))
-      divider
-      metric(String(format: "%.1f Mbps", session.telemetry.bitrateMbps))
-      if session.telemetry.gccTargetKbps > 0 {
-        divider
-        metric(String(format: "GCC %.1fM", Double(session.telemetry.gccTargetKbps) / 1000.0))
-      }
-      divider
-      metric(String(format: "RTT %.1fms", session.telemetry.rttMs))
-      divider
-      metric(String(format: "Dec %.1fms", session.telemetry.clientDecodeMs))
-
-      if session.telemetry.audioEnabled {
-        divider
-        Image(systemName: "speaker.wave.2")
-          .font(.system(size: 10))
-          .foregroundStyle(KagamiTheme.overlayTextSecondary)
-      }
-
-      divider
-
-      Button {
-        session.toggleLosslessRefinement()
-      } label: {
-        Text(session.losslessRefinementEnabled ? "无损 ON" : "无损 OFF")
-          .font(.system(size: 10, weight: .medium))
-          .foregroundStyle(
-            session.losslessRefinementEnabled
-              ? KagamiTheme.overlayLive : KagamiTheme.overlayTextMuted
+        Text(
+          String(
+            format: "%.0f fps · %.1f ms · %@",
+            session.telemetry.fps,
+            session.telemetry.rttMs,
+            session.telemetry.activeMode
           )
-          .padding(.horizontal, 7)
-          .padding(.vertical, 3)
-          .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+        )
+        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+        .foregroundStyle(KagamiTheme.overlayTextPrimary)
+        if session.telemetry.bitrateMbps > 0.1 {
+          Text(String(format: "%.1fM", session.telemetry.bitrateMbps))
+            .font(.system(size: 10, design: .monospaced))
+            .foregroundStyle(KagamiTheme.overlayTextMuted)
+        }
       }
-      .buttonStyle(.plain)
-      .help("切换静止无损文字锐化 (⌘L)")
+      .padding(.leading, 2)
 
-      Button {
-        session.fpsPointerLock.toggle()
-      } label: {
-        Text(session.fpsPointerLock ? "锁鼠" : "自由光标")
-          .font(.system(size: 10, weight: .medium))
-          .foregroundStyle(
-            session.fpsPointerLock ? KagamiTheme.overlayWarn : KagamiTheme.overlayTextSecondary
-          )
-          .padding(.horizontal, 7)
-          .padding(.vertical, 3)
-          .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+      divider
+
+      dockButton(
+        icon: session.isPlayerFullScreen
+          ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+        label: session.isPlayerFullScreen ? "退出全屏" : "全屏",
+        active: session.isPlayerFullScreen,
+        help: "切换原生全屏 (⌃⌘F)"
+      ) {
+        onToggleFullScreen()
       }
-      .buttonStyle(.plain)
-      .help("切换 FPS 相对鼠标锁定 (⌘G)")
 
-      Button {
+      dockButton(
+        icon: "aspectratio",
+        label: session.fillScreenMode ? "铺满" : "适应",
+        active: session.fillScreenMode,
+        help: "切换适应比例 / 铺满屏幕 (⌘0)"
+      ) {
         session.fillScreenMode.toggle()
-      } label: {
-        Text(session.fillScreenMode ? "铺满" : "适应")
-          .font(.system(size: 10, weight: .medium))
-          .foregroundStyle(
-            session.fillScreenMode ? KagamiTheme.overlayTextPrimary : KagamiTheme.overlayTextMuted
-          )
-          .padding(.horizontal, 7)
-          .padding(.vertical, 3)
-          .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
       }
-      .buttonStyle(.plain)
-      .help("切换适应比例 / 铺满屏幕 (⌘0)")
+
+      if session.activeAppId == "live-desktop" {
+        dockButton(
+          icon: "cursorarrow",
+          label: session.hideLocalCursorInLiveDesktop ? "单光标" : "双光标",
+          active: session.hideLocalCursorInLiveDesktop,
+          help: "在 KDE 桌面画面内隐藏重复的 Mac 本地光标"
+        ) {
+          session.hideLocalCursorInLiveDesktop.toggle()
+        }
+      }
+
+      dockButton(
+        icon: "sparkles",
+        label: "无损",
+        active: session.losslessRefinementEnabled,
+        accent: KagamiTheme.overlayLive,
+        help: "切换 64×64 静止无损文字锐化"
+      ) {
+        session.toggleLosslessRefinement()
+      }
+
+      dockButton(
+        icon: session.audioMuted ? "speaker.slash" : "speaker.wave.2",
+        label: nil,
+        active: !session.audioMuted && session.telemetry.audioEnabled,
+        help: session.audioMuted ? "取消静音" : "静音远端音频"
+      ) {
+        session.audioMuted.toggle()
+      }
+
+      dockButton(
+        icon: "scope",
+        label: session.fpsPointerLock ? "锁鼠中" : nil,
+        active: session.fpsPointerLock,
+        accent: KagamiTheme.overlayWarn,
+        help: "切换 FPS 相对锁鼠 (⌃⌘G)"
+      ) {
+        session.fpsPointerLock.toggle()
+      }
+
+      dockButton(
+        icon: "arrow.clockwise",
+        label: nil,
+        active: false,
+        help: "刷新画面关键帧 (⌥⌘R)"
+      ) {
+        session.requestKeyframe(reason: "dock_refresh")
+      }
+
+      divider
+
+      dockButton(
+        icon: session.showHud ? "pin.fill" : "pin",
+        label: nil,
+        active: session.showHud,
+        help: session.showHud ? "取消常驻控制栏 (⌃⌘I)" : "常驻控制栏 (⌃⌘I)"
+      ) {
+        session.showHud.toggle()
+      }
 
       Button {
-        NSApp.keyWindow?.toggleFullScreen(nil)
-      } label: {
-        Image(systemName: "arrow.up.left.and.arrow.down.right")
-          .font(.system(size: 10, weight: .medium))
-          .foregroundStyle(KagamiTheme.overlayTextSecondary)
-          .padding(.horizontal, 5)
-          .padding(.vertical, 3)
-      }
-      .buttonStyle(.plain)
-      .help("切换全屏模式 (⌘F / ⌃⌘F)")
-
-      Button {
-        session.showHud = false
+        onDisconnect()
       } label: {
         Image(systemName: "xmark")
-          .font(.system(size: 9.5, weight: .semibold))
-          .foregroundStyle(KagamiTheme.overlayTextMuted)
-          .padding(3)
+          .font(.system(size: 10, weight: .semibold))
+          .foregroundStyle(KagamiTheme.overlayTextSecondary)
+          .frame(width: 22, height: 22)
+          .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
       }
       .buttonStyle(.plain)
-      .help("隐藏指示条 (⌘I)")
+      .help("返回控制台（保持远端后台运行）")
     }
-    .padding(.horizontal, 12)
+    .padding(.horizontal, 11)
     .padding(.vertical, 6)
     .background(
-      KagamiTheme.overlaySurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+      KagamiTheme.overlaySurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous)
     )
     .overlay(
-      RoundedRectangle(cornerRadius: 9, style: .continuous)
+      RoundedRectangle(cornerRadius: 11, style: .continuous)
         .strokeBorder(KagamiTheme.overlayBorder, lineWidth: 1)
     )
-    .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
+    .shadow(color: .black.opacity(0.42), radius: 14, y: 5)
     .preferredColorScheme(.dark)
   }
 
-  private func metric(_ text: String) -> some View {
-    Text(text)
-      .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-      .foregroundStyle(KagamiTheme.overlayTextPrimary)
+  private func dockButton(
+    icon: String,
+    label: String?,
+    active: Bool,
+    accent: Color = KagamiTheme.overlayTextPrimary,
+    help: String,
+    action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      HStack(spacing: 4) {
+        Image(systemName: icon)
+          .font(.system(size: 10.5, weight: .medium))
+        if let label {
+          Text(label)
+            .font(.system(size: 10.5, weight: .medium))
+        }
+      }
+      .foregroundStyle(active ? accent : KagamiTheme.overlayTextSecondary)
+      .padding(.horizontal, label == nil ? 6 : 8)
+      .padding(.vertical, 4)
+      .background(
+        active ? Color.white.opacity(0.14) : Color.white.opacity(0.05),
+        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+      )
+    }
+    .buttonStyle(.plain)
+    .help(help)
   }
 
   private var divider: some View {
     Rectangle()
       .fill(Color.white.opacity(0.14))
-      .frame(width: 1, height: 10)
+      .frame(width: 1, height: 13)
   }
 }

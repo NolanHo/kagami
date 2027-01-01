@@ -64,6 +64,8 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
   private var videoHeight: CGFloat = 720
   private var lastModifierFlags: NSEvent.ModifierFlags = []
   private var cursorHiddenForLock = false
+  private var localCursorHidden = false
+  private var isPointerInView = false
 
   public private(set) var diagUpdateCount: Int = 0
   public private(set) var diagDrawCount: Int = 0
@@ -82,6 +84,7 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     didSet {
       guard fpsPointerLock != oldValue else { return }
       applyPointerLock(fpsPointerLock)
+      syncLocalCursorVisibility()
     }
   }
   public var fillScreenMode: Bool = false {
@@ -90,6 +93,19 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
       forceRedraw()
     }
   }
+  public var suppressLocalCursor: Bool = false {
+    didSet {
+      guard suppressLocalCursor != oldValue else { return }
+      syncLocalCursorVisibility()
+    }
+  }
+  public var isHoveringOverlayControls: Bool = false {
+    didSet {
+      guard isHoveringOverlayControls != oldValue else { return }
+      syncLocalCursorVisibility()
+    }
+  }
+  public var isDesktopSession: Bool = false
 
   public var onInput: ((InputPacket) -> Void)?
   public var onToggleHud: (() -> Void)?
@@ -97,6 +113,8 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
   public var onTogglePointerLock: (() -> Void)?
   public var onToggleFullScreen: (() -> Void)?
   public var onToggleFillMode: (() -> Void)?
+  public var onRefreshRequested: (() -> Void)?
+  public var onFullScreenChanged: ((Bool) -> Void)?
   public var onWindowResized: ((CGSize) -> Void)?
 
   private var windowObservers: [NSObjectProtocol] = []
@@ -127,9 +145,37 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     for obs in windowObservers {
       NotificationCenter.default.removeObserver(obs)
     }
+    if localCursorHidden {
+      NSCursor.unhide()
+      localCursorHidden = false
+    }
     if cursorHiddenForLock {
       CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
       NSCursor.unhide()
+      cursorHiddenForLock = false
+    }
+  }
+
+  private func unhideLocalCursorIfNeeded() {
+    if localCursorHidden {
+      NSCursor.unhide()
+      localCursorHidden = false
+    }
+  }
+
+  private func syncLocalCursorVisibility() {
+    let shouldHide =
+      !fpsPointerLock
+      && suppressLocalCursor
+      && isPointerInView
+      && !isHoveringOverlayControls
+      && (window?.isKeyWindow ?? false)
+    if shouldHide && !localCursorHidden {
+      NSCursor.hide()
+      localCursorHidden = true
+    } else if !shouldHide && localCursorHidden {
+      NSCursor.unhide()
+      localCursorHidden = false
     }
   }
 
@@ -270,21 +316,39 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
         NSWindow.didEnterFullScreenNotification,
         NSWindow.didExitFullScreenNotification,
         NSWindow.didBecomeKeyNotification,
+        NSWindow.didResignKeyNotification,
         NSWindow.didEndLiveResizeNotification,
       ]
       for name in names {
         let obs = nc.addObserver(forName: name, object: win, queue: .main) {
-          [weak self, weak win] _ in
+          [weak self, weak win] n in
           guard let self else { return }
           if let win {
             self.ensureFullScreenCapable(win)
+            if n.name == NSWindow.didEnterFullScreenNotification
+              || n.name == NSWindow.didExitFullScreenNotification
+            {
+              self.onFullScreenChanged?(win.styleMask.contains(.fullScreen))
+            }
           }
+          self.syncLocalCursorVisibility()
           self.forceRedraw()
           self.onWindowResized?(self.bounds.size)
         }
         windowObservers.append(obs)
       }
+      let appResign = nc.addObserver(
+        forName: NSApplication.didResignActiveNotification,
+        object: nil,
+        queue: .main
+      ) { [weak self] _ in
+        self?.unhideLocalCursorIfNeeded()
+      }
+      windowObservers.append(appResign)
+      onFullScreenChanged?(win.styleMask.contains(.fullScreen))
       forceRedraw()
+    } else {
+      unhideLocalCursorIfNeeded()
     }
   }
 
@@ -450,11 +514,24 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
     }
     let area = NSTrackingArea(
       rect: bounds,
-      options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect, .enabledDuringMouseDrag],
+      options: [
+        .mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect,
+        .enabledDuringMouseDrag,
+      ],
       owner: self,
       userInfo: nil
     )
     addTrackingArea(area)
+  }
+
+  public override func mouseEntered(with event: NSEvent) {
+    isPointerInView = true
+    syncLocalCursorVisibility()
+  }
+
+  public override func mouseExited(with event: NSEvent) {
+    isPointerInView = false
+    unhideLocalCursorIfNeeded()
   }
 
   private func normalizedPoint(for event: NSEvent) -> (Float, Float)? {
@@ -534,43 +611,88 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
   }
 
   public override func scrollWheel(with event: NSEvent) {
-    let dx = Float(-event.scrollingDeltaX)
-    let dy = Float(-event.scrollingDeltaY)
-    onInput?(.mouseScroll(dx: dx, dy: dy))
+    // Distinguish MacBook smooth pixel trackpad vs discrete mouse wheel notches for native RDP feel.
+    let scale: CGFloat = event.hasPreciseScrollingDeltas ? 1.15 : 18.0
+    let dx = Float(-event.scrollingDeltaX * scale)
+    let dy = Float(-event.scrollingDeltaY * scale)
+    if dx != 0 || dy != 0 {
+      onInput?(.mouseScroll(dx: dx, dy: dy))
+    }
   }
 
   public override func keyDown(with event: NSEvent) {
-    if event.modifierFlags.contains(.command) {
+    let flags = event.modifierFlags
+    if flags.contains(.command) {
       let ch = event.charactersIgnoringModifiers?.lowercased()
-      switch ch {
-      case "i":
-        onToggleHud?()
+      if flags.contains(.control) {
+        switch ch {
+        case "f":
+          onToggleFullScreen?()
+          return
+        case "g":
+          onTogglePointerLock?()
+          return
+        case "i":
+          onToggleHud?()
+          return
+        default:
+          break
+        }
+      }
+      if flags.contains(.option), ch == "r" {
+        onRefreshRequested?()
         return
-      case "l":
-        onToggleLossless?()
-        return
-      case "g":
-        onTogglePointerLock?()
-        return
-      case "f":
-        onToggleFullScreen?()
-        return
-      case "0":
+      }
+      if ch == "0" {
         onToggleFillMode?()
         return
-      // Map macOS Cmd+C/V/X/A/Z -> Linux Ctrl+C/V/X/A/Z in desktop/non-FPS mode for natural RDP UX
-      case "c", "v", "x", "a", "z":
-        if !fpsPointerLock, let evdev = KeycodeMap.macToEvdev(event.keyCode) {
+      }
+
+      // In desktop modes, map common macOS Cmd+<key> editing/browser shortcuts directly to Linux
+      // Ctrl+<key> (preserving Shift for Cmd+Shift+Z Redo / Cmd+Shift+T Reopen Tab), matching
+      // Microsoft Windows App (RDP) ergonomics without colliding with Cmd+F in-app Find.
+      if isDesktopSession && !fpsPointerLock {
+        let desktopMapped: Set<String> = [
+          "c", "v", "x", "a", "z", "s", "w", "t", "l", "p", "n", "f", "r",
+        ]
+        if let ch, desktopMapped.contains(ch), let evdev = KeycodeMap.macToEvdev(event.keyCode) {
+          let withShift = flags.contains(.shift)
           onInput?(.keyEvent(evdevCode: 29, pressed: true))
+          if withShift { onInput?(.keyEvent(evdevCode: 42, pressed: true)) }
           onInput?(.keyEvent(evdevCode: evdev, pressed: true))
           onInput?(.keyEvent(evdevCode: evdev, pressed: false))
+          if withShift { onInput?(.keyEvent(evdevCode: 42, pressed: false)) }
           onInput?(.keyEvent(evdevCode: 29, pressed: false))
           return
         }
-      default:
-        super.keyDown(with: event)
-        return
+      } else {
+        switch ch {
+        case "i":
+          onToggleHud?()
+          return
+        case "l":
+          onToggleLossless?()
+          return
+        case "g":
+          onTogglePointerLock?()
+          return
+        case "f":
+          onToggleFullScreen?()
+          return
+        case "c", "v", "x", "a", "z":
+          if !fpsPointerLock, let evdev = KeycodeMap.macToEvdev(event.keyCode) {
+            onInput?(.keyEvent(evdevCode: 29, pressed: true))
+            onInput?(.keyEvent(evdevCode: evdev, pressed: true))
+            onInput?(.keyEvent(evdevCode: evdev, pressed: false))
+            onInput?(.keyEvent(evdevCode: 29, pressed: false))
+            return
+          }
+        default:
+          break
+        }
       }
+      super.keyDown(with: event)
+      return
     }
     // Ignore macOS auto-repeat ticks so holding WASD in FPS games never stutters
     if event.isARepeat { return }
@@ -605,6 +727,7 @@ public final class KagamiMetalNSView: MTKView, MTKViewDelegate {
 
 public struct MetalVideoRepresentable: NSViewRepresentable {
   @ObservedObject var session: KagamiSession
+  var isHoveringOverlayControls: Bool = false
 
   private func bindView(_ view: KagamiMetalNSView) {
     KagamiMetalNSView.activeViewForDiag = view
@@ -633,6 +756,12 @@ public struct MetalVideoRepresentable: NSViewRepresentable {
     }
     view.onToggleFillMode = { [weak session] in
       DispatchQueue.main.async { session?.fillScreenMode.toggle() }
+    }
+    view.onRefreshRequested = { [weak session] in
+      DispatchQueue.main.async { session?.requestKeyframe(reason: "shortcut_refresh") }
+    }
+    view.onFullScreenChanged = { [weak session] isFS in
+      DispatchQueue.main.async { session?.isPlayerFullScreen = isFS }
     }
     view.onWindowResized = { [weak session] size in
       guard let session,
@@ -665,8 +794,14 @@ public struct MetalVideoRepresentable: NSViewRepresentable {
   }
 
   public func updateNSView(_ nsView: KagamiMetalNSView, context: Context) {
+    let appId = session.activeAppId ?? ""
     nsView.fpsPointerLock = session.fpsPointerLock
     nsView.fillScreenMode = session.fillScreenMode
+    nsView.isDesktopSession = (appId == "live-desktop" || appId == "desktop")
+    nsView.suppressLocalCursor =
+      (appId == "live-desktop") && session.hideLocalCursorInLiveDesktop
+    nsView.isHoveringOverlayControls = isHoveringOverlayControls
+
     if let win = nsView.window {
       var behavior = win.collectionBehavior
       if behavior.contains(.fullScreenNone)
@@ -677,6 +812,15 @@ public struct MetalVideoRepresentable: NSViewRepresentable {
         behavior.remove(.fullScreenAuxiliary)
         behavior.insert(.fullScreenPrimary)
         win.collectionBehavior = behavior
+      }
+      if session.preferFullScreenOnLaunch {
+        DispatchQueue.main.async {
+          guard session.preferFullScreenOnLaunch else { return }
+          session.preferFullScreenOnLaunch = false
+          if !win.styleMask.contains(.fullScreen) {
+            win.toggleFullScreen(nil)
+          }
+        }
       }
     }
     // Always ensure active view stays wired even if SwiftUI reuses/reopens the Window scene!
@@ -689,7 +833,6 @@ public struct MetalVideoRepresentable: NSViewRepresentable {
         nsView.updatePixelBuffer(existing)
       }
     } else if nsView.hasPixelBuffer {
-      // Clear stale frame from previous game so it never ghosts behind the next app's loading screen!
       nsView.clearPixelBuffer()
     }
   }

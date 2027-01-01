@@ -127,23 +127,25 @@ struct KagamiMacApp: App {
     .windowResizability(.contentMinSize)
     .commands {
       CommandMenu("Stream") {
-        Button(session.showHud ? "隐藏指示条" : "显示指示条") {
+        Button(session.showHud ? "取消常驻控制栏" : "常驻控制栏") {
           session.showHud.toggle()
         }
-        .keyboardShortcut("i", modifiers: .command)
+        .keyboardShortcut("i", modifiers: [.control, .command])
 
         Button(session.losslessRefinementEnabled ? "关闭无损文字锐化" : "开启无损文字锐化") {
           session.toggleLosslessRefinement()
         }
-        .keyboardShortcut("l", modifiers: .command)
+        .keyboardShortcut("l", modifiers: [.control, .command])
 
         Button(session.fpsPointerLock ? "退出 FPS 锁鼠" : "开启 FPS 锁鼠") {
           session.fpsPointerLock.toggle()
         }
-        .keyboardShortcut("g", modifiers: .command)
+        .keyboardShortcut("g", modifiers: [.control, .command])
 
         Button("切换全屏模式") {
-          guard let win = NSApp.keyWindow else { return }
+          guard let win = KagamiMetalNSView.activeViewForDiag?.window ?? NSApp.keyWindow else {
+            return
+          }
           var behavior = win.collectionBehavior
           behavior.remove(.fullScreenNone)
           behavior.remove(.fullScreenAuxiliary)
@@ -151,7 +153,7 @@ struct KagamiMacApp: App {
           win.collectionBehavior = behavior
           win.toggleFullScreen(nil)
         }
-        .keyboardShortcut("f", modifiers: .command)
+        .keyboardShortcut("f", modifiers: [.control, .command])
 
         Button(session.fillScreenMode ? "恢复原始比例" : "铺满全屏画面") {
           session.fillScreenMode.toggle()
@@ -163,7 +165,7 @@ struct KagamiMacApp: App {
         Button("刷新当前画面") {
           session.requestKeyframe(reason: "menu_refresh")
         }
-        .keyboardShortcut("r", modifiers: .command)
+        .keyboardShortcut("r", modifiers: [.option, .command])
 
         Button("重新连接主机") {
           session.reconnectNow()
