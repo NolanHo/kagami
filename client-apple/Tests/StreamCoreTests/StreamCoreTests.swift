@@ -187,11 +187,25 @@ struct StreamCoreTests {
     pkt.append(contentsOf: [0x00, 0x00, 0x00, UInt8(tileBytes.count)])
     pkt.append(contentsOf: tileBytes)
 
-    let overlay = try #require(St444Decoder.decodePacket(payload: pkt, fullWidth: 256, fullHeight: 256))
+    let overlay = try #require(
+      St444Decoder.decodePacket(payload: pkt, fullWidth: 256, fullHeight: 256)
+    )
     #expect(overlay.resetMask)
+    #expect(overlay.scrollDy == 0)
     #expect(overlay.tiles.count == 1)
     let t = overlay.tiles[0]
     #expect(t.x == 64 && t.y == 128 && t.width == 4 && t.height == 2)
     #expect(t.cbCrBytes == [200, 90, 200, 90, 200, 90, 201, 88, 200, 90, 200, 90, 200, 90, 200, 90])
+
+    // Verify backward-compatible 6-byte Scroll-Aware ST-444 header (scrollDy = -24).
+    var scrollPkt = Data()
+    scrollPkt.append(contentsOf: [0x00, 0x00, 0x02, 0x00])  // tileCount=0, flags=hasScroll
+    scrollPkt.append(contentsOf: [0xFF, 0xE8])  // i16(-24) big-endian
+    let scrollOverlay = try #require(
+      St444Decoder.decodePacket(payload: scrollPkt, fullWidth: 256, fullHeight: 256)
+    )
+    #expect(!scrollOverlay.resetMask)
+    #expect(scrollOverlay.scrollDy == -24)
+    #expect(scrollOverlay.tiles.isEmpty)
   }
 }

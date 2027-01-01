@@ -18,6 +18,7 @@ mod headless;
 mod pipeline;
 mod portal;
 mod protocol;
+mod qa_suite;
 mod test_source;
 mod va_enc;
 
@@ -112,6 +113,14 @@ struct Args {
     /// Run built-in embedded wlroots-0.20 Zero-Copy DMA-BUF vs CPU-Copy VA-API benchmark
     #[arg(long, default_value_t = false)]
     bench_dmabuf: bool,
+
+    /// Run zero-human full-stack automated E2E QA suite against a live kagami-host daemon
+    #[arg(long, default_value_t = false)]
+    qa_suite: bool,
+
+    /// Target address for --qa-suite (defaults to local kagami-host.service)
+    #[arg(long, default_value = "127.0.0.1:48910")]
+    qa_target: SocketAddr,
 }
 
 #[derive(Clone)]
@@ -668,6 +677,9 @@ async fn main() -> Result<()> {
     }
     if args.bench_dmabuf {
         return run_dmabuf_benchmark();
+    }
+    if args.qa_suite {
+        return qa_suite::run_qa_suite(args.qa_target).await;
     }
     let config_dir = default_config_dir();
     let identity = cert::load_or_generate(&config_dir, &args.san_ip)?;

@@ -8,8 +8,8 @@
     .legend { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #374151; }
   </style>
   <rect width="760" height="355" fill="#FFFFFF" rx="8"/>
-  <text x="28" y="30" class="title">Fig 4. End-to-End Motion-to-Photon Pipeline Breakdown (AMD 780M <-> Apple M5 120Hz)</text>
-  <text x="28" y="48" class="sub">Combining Zero-Copy DMA-BUF (5.9ms), 3.3ms QUIC RTT, Apple M5 AV1/HEVC Decode (1.6-2.4ms) & VSync PLL (2.0ms)</text>
+  <text x="28" y="30" class="title">Fig 4. End-to-End Motion-to-Photon Pipeline Breakdown (AMD 780M &lt;-&gt; Apple M5 120Hz)</text>
+  <text x="28" y="48" class="sub">Combining Zero-Copy DMA-BUF (5.9ms), 3.3ms QUIC RTT, Apple M5 AV1/HEVC Decode (1.6-2.4ms) &amp; VSync PLL (2.0ms)</text>
   <rect x="28" y="62" width="11" height="11" rx="2" fill="#C84B31"/>
   <text x="44" y="72" class="legend">Host Capture + VA-API Encode</text>
   <rect x="242.0" y="62" width="11" height="11" rx="2" fill="#1F6F54"/>

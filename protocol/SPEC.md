@@ -155,6 +155,23 @@ Offset  Size  Type     Field
 
 When `frame_kind == 2` and `FLAG_FULL_FRAME` is clear, clients composite the decoded lossless PNG at `(rect_x, rect_y, rect_w, rect_h)` over the current video framebuffer.
 
+### 4.1 Scroll-Aware ST-444 Chroma Payload (`frame_kind == 4`)
+
+When `frame_kind == 4` (`ST444_CHROMA`), the payload carries a compact header followed by `tile_count` QOI-compressed BT.709 `(Cb, Cr)` tiles:
+
+```text
+Offset  Size  Type     Field
+------  ----  -------  -----------------------------------------------------
+0       2     u16_be   tile_count (number of encoded 64×64 chroma tiles)
+2       1     u8       flags:
+                         bit 0 (0x01) = RESET_MASK (clear client 4:4:4 mask before upload)
+                         bit 1 (0x02) = HAS_SCROLL_DY (6-byte header with i16_be scroll_dy)
+3       1     u8       reserved = 0
+[4]     [2]   i16_be   scroll_dy (present iff HAS_SCROLL_DY; positive = shift VRAM chroma up)
+```
+
+Each tile entry consists of `[u16 x][u16 y][u16 w][u16 h][u32 encoded_len][QOI-CbCr bytes]` using 4 opcodes (`00xxxxxx` RUN 1..64, `01xxxxxx` 64-slot INDEX, `10xxxyyy` 3-bit signed DIFF, `0xFE Cb Cr` LITERAL). Clients first shift persistent chroma and mask textures vertically by `scroll_dy` on the GPU (`MTLBlitCommandEncoder`), then upload only newly exposed edge tiles.
+
 ---
 
 ## 5. Optional QUIC Datagram FEC Shard (`0x20`)

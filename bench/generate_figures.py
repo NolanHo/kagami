@@ -6,6 +6,7 @@ Generates crisp, publication-grade vector SVG figures directly from `bench/resul
 into `docs/figures/` for Kagami's Technical Report.
 """
 
+import html
 import json
 import re
 from pathlib import Path
@@ -29,6 +30,8 @@ C_KAGAMI_DARK = "#1F6F54" # Matcha green (secondary hero)
 
 
 def svg_wrap(w: int, h: int, title: str, subtitle: str, body: str) -> str:
+    title_esc = html.escape(title)
+    sub_esc = html.escape(subtitle)
     return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
   <style>
     .title {{ font: 600 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: {C_TEXT}; }}
@@ -39,8 +42,8 @@ def svg_wrap(w: int, h: int, title: str, subtitle: str, body: str) -> str:
     .legend {{ font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: {C_AXIS}; }}
   </style>
   <rect width="{w}" height="{h}" fill="{C_BG}" rx="8"/>
-  <text x="28" y="30" class="title">{title}</text>
-  <text x="28" y="48" class="sub">{subtitle}</text>
+  <text x="28" y="30" class="title">{title_esc}</text>
+  <text x="28" y="48" class="sub">{sub_esc}</text>
   {body}
 </svg>
 '''
@@ -52,13 +55,14 @@ def gen_fig1_text_psnr(data: dict):
     x0, y0, pw, ph = 64, 92, 668, 224
     max_y = 50.0
     wl_order = [
-        ("galgame_vn", "Galgame / Visual Novel\n(30% Text Box)"),
-        ("ide_slg_code", "Dark IDE / SLG Scroll\n(100% Syntax Text)"),
-        ("fps_3d_hud", "3D FPS + Corner HUD\n(6.8% Telemetry HUD)"),
+        ("galgame_vn", "Galgame / Visual Novel\n(29% Text Box)"),
+        ("ide_slg_code", "Dark IDE Scroll\n(100% Syntax Text)"),
+        ("fps_3d_hud", "3D FPS + Corner HUD\n(5.5% Telemetry HUD)"),
     ]
     series = [
         ("krdp_h264_420", "KRDP H.264 4:2:0", C_KRDP),
         ("sunshine_hevc_420", "Sunshine HEVC 4:2:0", C_SUNSHINE),
+        ("rdp_avc444v2", "RDP AVC444v2 (2x H.264)", C_AV1),
         ("kagami_av1_st444", "Kagami AV1 + ST-444", C_KAGAMI_DARK),
         ("kagami_hevc_st444", "Kagami HEVC + ST-444", C_KAGAMI),
     ]
@@ -66,9 +70,9 @@ def gen_fig1_text_psnr(data: dict):
     # Legend
     lx = 28
     for _, label, col in series:
-        parts.append(f'<rect x="{lx}" y="62" width="11" height="11" rx="2" fill="{col}"/>')
-        parts.append(f'<text x="{lx+16}" y="72" class="legend">{label}</text>')
-        lx += len(label) * 7 + 34
+        parts.append(f'<rect x="{lx}" y="62" width="10" height="10" rx="2" fill="{col}"/>')
+        parts.append(f'<text x="{lx+14}" y="71" class="legend">{label}</text>')
+        lx += len(label) * 6.0 + 22
 
     # Y gridlines
     for tick in range(0, 51, 10):
@@ -79,8 +83,8 @@ def gen_fig1_text_psnr(data: dict):
     parts.append(f'<line x1="{x0}" y1="{y0+ph}" x2="{x0+pw}" y2="{y0+ph}" stroke="{C_AXIS}" stroke-width="1.2"/>')
 
     gw = pw / len(wl_order)
-    bw = 34
-    gap = 8
+    bw = 28
+    gap = 6
     for gi, (wk, wlabel) in enumerate(wl_order):
         gx = x0 + gi * gw + (gw - (len(series) * bw + (len(series) - 1) * gap)) / 2
         for si, (sk, _, col) in enumerate(series):
@@ -287,12 +291,80 @@ def gen_fig4_pipeline_breakdown():
     (FIG_DIR / "fig4_pipeline_breakdown.svg").write_text(svg, encoding="utf-8")
 
 
+def gen_fig5_scroll_st444_vs_avc444(data: dict):
+    """Fig 5: Real Bandwidth Comparison — Dual-Stream RDP AVC444v2 vs. Sunshine vs. Kagami Scroll-Aware ST-444."""
+    w, h = 760, 385
+    x0, y0, pw, ph = 64, 92, 668, 224
+    wl_order = [
+        ("static_reading", "Static Reading\n(Idle 0% Change)"),
+        ("galgame_vn", "Galgame / VN\n(29% Text Box)"),
+        ("ide_slg_code", "IDE 12px Scroll\n(720 px/s Text)"),
+        ("fps_3d_hud", "3D FPS + HUD\n(5.5% Corner HUD)"),
+    ]
+    series = [
+        ("rdp_avc444v2", "RDP AVC444v2 (Dual-Stream 4:4:4)", C_KRDP),
+        ("sunshine_hevc_420", "Sunshine HEVC (4:2:0 Only)", C_SUNSHINE),
+        ("kagami_hevc_st444", "Kagami HEVC + Scroll ST-444", C_KAGAMI),
+        ("kagami_av1_st444", "Kagami AV1 + Scroll ST-444", C_KAGAMI_DARK),
+    ]
+    # Auto-scale Y axis cleanly above max measured bitrate
+    max_val = max(
+        data["workloads"][wk][sk]["bitrate_mbps"]
+        for wk, _ in wl_order
+        for sk, _, _ in series
+        if wk in data["workloads"] and sk in data["workloads"][wk]
+    )
+    max_y = max(35.0, float(int((max_val + 9) // 10) * 10))
+    step = 10 if max_y <= 50 else 15
+
+    parts = []
+    lx = 28
+    for _, label, col in series:
+        parts.append(f'<rect x="{lx}" y="62" width="11" height="11" rx="2" fill="{col}"/>')
+        parts.append(f'<text x="{lx+15}" y="72" class="legend">{label}</text>')
+        lx += len(label) * 5.9 + 24
+
+    for tick in range(0, int(max_y) + 1, step):
+        yy = y0 + ph - (tick / max_y) * ph
+        parts.append(f'<line x1="{x0}" y1="{yy:.1f}" x2="{x0+pw}" y2="{yy:.1f}" stroke="{C_GRID}" stroke-width="1"/>')
+        parts.append(f'<text x="{x0-8}" y="{yy+4:.1f}" text-anchor="end" class="tick">{tick}</text>')
+    parts.append(f'<text x="18" y="{y0+ph/2:.1f}" transform="rotate(-90 18 {y0+ph/2:.1f})" text-anchor="middle" class="axis">Measured Total Bitrate (Mbps)</text>')
+    parts.append(f'<line x1="{x0}" y1="{y0+ph}" x2="{x0+pw}" y2="{y0+ph}" stroke="{C_AXIS}" stroke-width="1.2"/>')
+
+    gw = pw / len(wl_order)
+    bw = 28
+    gap = 6
+    for gi, (wk, wlabel) in enumerate(wl_order):
+        gx = x0 + gi * gw + (gw - (len(series) * bw + (len(series) - 1) * gap)) / 2
+        for si, (sk, _, col) in enumerate(series):
+            val = data["workloads"][wk][sk]["bitrate_mbps"]
+            bh = max(2.0, (val / max_y) * ph)
+            bx = gx + si * (bw + gap)
+            by = y0 + ph - bh
+            parts.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw}" height="{bh:.1f}" rx="3" fill="{col}"/>')
+            parts.append(f'<text x="{bx+bw/2:.1f}" y="{by-5:.1f}" text-anchor="middle" class="val">{val:.1f}</text>')
+        lines = wlabel.split("\n")
+        cx = x0 + gi * gw + gw / 2
+        parts.append(f'<text x="{cx:.1f}" y="{y0+ph+18}" text-anchor="middle" class="axis">{lines[0]}</text>')
+        parts.append(f'<text x="{cx:.1f}" y="{y0+ph+33}" text-anchor="middle" class="sub">{lines[1]}</text>')
+
+    svg = svg_wrap(
+        w, h,
+        "Fig 5. Total Bandwidth: Dual-Stream RDP AVC444v2 vs. Scroll-Aware ST-444 & Static Skip",
+        "AMD Radeon 780M VCN 4.0 (1080p60): 4:4:4 text clarity at lower bandwidth than Dual-Stream RDP & ~0 Mbps idle",
+        "\n  ".join(parts),
+    )
+    (FIG_DIR / "fig5_scroll_st444_vs_avc444.svg").write_text(svg, encoding="utf-8")
+
+
 def main():
     data = json.loads(RESULTS.read_text(encoding="utf-8"))
     gen_fig1_text_psnr(data)
     gen_fig2_dmabuf_speedup(data)
     gen_fig3_transport_ablation(data)
     gen_fig4_pipeline_breakdown()
+    if "static_reading" in data.get("workloads", {}):
+        gen_fig5_scroll_st444_vs_avc444(data)
     for p in sorted(FIG_DIR.glob("*.svg")):
         print(f"Generated {p.relative_to(ROOT)} ({p.stat().st_size} bytes)")
 

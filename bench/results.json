@@ -6,127 +6,210 @@
   },
   "workloads": {
     "galgame_vn": {
+      "rdp_avc444v2": {
+        "full_psnr_db": 37.89,
+        "text_psnr_db": 33.42,
+        "text_ssim": 0.9839,
+        "bitrate_mbps": 11.44,
+        "primary_mbps": 4.93,
+        "chroma_stream_mbps": 6.51,
+        "encode_ms_per_frame": 5.75
+      },
       "krdp_h264_420": {
-        "full_psnr_db": 34.76,
-        "text_psnr_db": 29.88,
-        "text_ssim": 0.9818,
-        "bitrate_mbps": 15.29,
-        "encode_ms_per_frame": 10.46
+        "full_psnr_db": 34.48,
+        "text_psnr_db": 29.4,
+        "text_ssim": 0.9806,
+        "bitrate_mbps": 4.93,
+        "encode_ms_per_frame": 2.92
       },
       "sunshine_hevc_420": {
-        "full_psnr_db": 34.88,
-        "text_psnr_db": 29.98,
+        "full_psnr_db": 34.81,
+        "text_psnr_db": 29.73,
         "text_ssim": 0.9823,
-        "bitrate_mbps": 13.88,
-        "encode_ms_per_frame": 10.11
+        "bitrate_mbps": 3.89,
+        "encode_ms_per_frame": 2.9
       },
       "kagami_hevc_st444": {
-        "full_psnr_db": 44.31,
-        "text_psnr_db": 43.45,
-        "text_ssim": 0.9986,
-        "bitrate_mbps": 14.72,
-        "st444_overhead_mbps": 0.84,
-        "text_area_pct": 30.0
+        "full_psnr_db": 44.41,
+        "text_psnr_db": 43.43,
+        "text_ssim": 0.9988,
+        "bitrate_mbps": 4.81,
+        "st444_overhead_mbps": 0.93,
+        "st444_naive_overhead_mbps": 0.93,
+        "text_area_pct": 28.9
       },
       "kagami_av1_420": {
-        "full_psnr_db": 34.72,
-        "text_psnr_db": 29.83,
-        "text_ssim": 0.9813,
-        "bitrate_mbps": 8.64,
-        "encode_ms_per_frame": 9.87
+        "full_psnr_db": 34.57,
+        "text_psnr_db": 29.52,
+        "text_ssim": 0.9765,
+        "bitrate_mbps": 2.15,
+        "encode_ms_per_frame": 2.73
       },
       "kagami_av1_st444": {
-        "full_psnr_db": 43.79,
-        "text_psnr_db": 42.62,
+        "full_psnr_db": 43.98,
+        "text_psnr_db": 43.15,
         "text_ssim": 0.9982,
-        "bitrate_mbps": 9.48,
-        "st444_overhead_mbps": 0.84,
-        "text_area_pct": 30.0
+        "bitrate_mbps": 3.08,
+        "st444_overhead_mbps": 0.93,
+        "st444_naive_overhead_mbps": 0.93,
+        "text_area_pct": 28.9
       }
     },
     "ide_slg_code": {
+      "rdp_avc444v2": {
+        "full_psnr_db": 21.81,
+        "text_psnr_db": 21.81,
+        "text_ssim": 0.823,
+        "bitrate_mbps": 44.14,
+        "primary_mbps": 18.13,
+        "chroma_stream_mbps": 26.01,
+        "encode_ms_per_frame": 5.86
+      },
       "krdp_h264_420": {
-        "full_psnr_db": 22.41,
-        "text_psnr_db": 22.41,
-        "text_ssim": 0.9185,
-        "bitrate_mbps": 49.29,
-        "encode_ms_per_frame": 10.49
+        "full_psnr_db": 23.1,
+        "text_psnr_db": 23.1,
+        "text_ssim": 0.9251,
+        "bitrate_mbps": 18.13,
+        "encode_ms_per_frame": 3.03
       },
       "sunshine_hevc_420": {
-        "full_psnr_db": 22.58,
-        "text_psnr_db": 22.58,
-        "text_ssim": 0.9227,
-        "bitrate_mbps": 48.84,
-        "encode_ms_per_frame": 10.43
+        "full_psnr_db": 23.16,
+        "text_psnr_db": 23.16,
+        "text_ssim": 0.9282,
+        "bitrate_mbps": 16.8,
+        "encode_ms_per_frame": 2.91
       },
       "kagami_hevc_st444": {
-        "full_psnr_db": 42.34,
-        "text_psnr_db": 42.34,
-        "text_ssim": 0.9984,
-        "bitrate_mbps": 51.64,
-        "st444_overhead_mbps": 2.8,
+        "full_psnr_db": 42.94,
+        "text_psnr_db": 42.94,
+        "text_ssim": 0.9986,
+        "bitrate_mbps": 19.98,
+        "st444_overhead_mbps": 3.18,
+        "st444_naive_overhead_mbps": 266.89,
         "text_area_pct": 100.0
       },
       "kagami_av1_420": {
-        "full_psnr_db": 22.09,
-        "text_psnr_db": 22.09,
-        "text_ssim": 0.9149,
-        "bitrate_mbps": 36.79,
-        "encode_ms_per_frame": 10.29
+        "full_psnr_db": 23.08,
+        "text_psnr_db": 23.08,
+        "text_ssim": 0.9261,
+        "bitrate_mbps": 14.54,
+        "encode_ms_per_frame": 2.92
       },
       "kagami_av1_st444": {
-        "full_psnr_db": 40.63,
-        "text_psnr_db": 40.63,
-        "text_ssim": 0.9974,
-        "bitrate_mbps": 39.59,
-        "st444_overhead_mbps": 2.8,
+        "full_psnr_db": 42.49,
+        "text_psnr_db": 42.49,
+        "text_ssim": 0.9985,
+        "bitrate_mbps": 17.72,
+        "st444_overhead_mbps": 3.18,
+        "st444_naive_overhead_mbps": 266.89,
         "text_area_pct": 100.0
       }
     },
     "fps_3d_hud": {
+      "rdp_avc444v2": {
+        "full_psnr_db": 21.95,
+        "text_psnr_db": 23.33,
+        "text_ssim": 0.5939,
+        "bitrate_mbps": 44.36,
+        "primary_mbps": 16.73,
+        "chroma_stream_mbps": 27.63,
+        "encode_ms_per_frame": 5.79
+      },
       "krdp_h264_420": {
-        "full_psnr_db": 25.79,
-        "text_psnr_db": 22.48,
-        "text_ssim": 0.7941,
-        "bitrate_mbps": 28.27,
-        "encode_ms_per_frame": 9.94
+        "full_psnr_db": 24.95,
+        "text_psnr_db": 22.33,
+        "text_ssim": 0.7729,
+        "bitrate_mbps": 16.73,
+        "encode_ms_per_frame": 2.95
       },
       "sunshine_hevc_420": {
-        "full_psnr_db": 25.76,
-        "text_psnr_db": 22.65,
-        "text_ssim": 0.7661,
-        "bitrate_mbps": 29.08,
-        "encode_ms_per_frame": 10.23
+        "full_psnr_db": 25.47,
+        "text_psnr_db": 22.56,
+        "text_ssim": 0.7624,
+        "bitrate_mbps": 17.3,
+        "encode_ms_per_frame": 2.91
       },
       "kagami_hevc_st444": {
-        "full_psnr_db": 26.39,
-        "text_psnr_db": 40.29,
-        "text_ssim": 0.7717,
-        "bitrate_mbps": 29.27,
-        "st444_overhead_mbps": 0.19,
-        "text_area_pct": 6.8
+        "full_psnr_db": 25.94,
+        "text_psnr_db": 40.35,
+        "text_ssim": 0.7669,
+        "bitrate_mbps": 17.89,
+        "st444_overhead_mbps": 0.59,
+        "st444_naive_overhead_mbps": 0.59,
+        "text_area_pct": 5.4
       },
       "kagami_av1_420": {
-        "full_psnr_db": 23.86,
-        "text_psnr_db": 22.17,
-        "text_ssim": 0.6855,
-        "bitrate_mbps": 20.52,
-        "encode_ms_per_frame": 10.13
+        "full_psnr_db": 22.96,
+        "text_psnr_db": 21.5,
+        "text_ssim": 0.6604,
+        "bitrate_mbps": 15.56,
+        "encode_ms_per_frame": 2.85
       },
       "kagami_av1_st444": {
-        "full_psnr_db": 24.3,
-        "text_psnr_db": 37.76,
-        "text_ssim": 0.6908,
-        "bitrate_mbps": 20.71,
-        "st444_overhead_mbps": 0.19,
-        "text_area_pct": 6.8
+        "full_psnr_db": 23.28,
+        "text_psnr_db": 34.48,
+        "text_ssim": 0.6656,
+        "bitrate_mbps": 16.15,
+        "st444_overhead_mbps": 0.59,
+        "st444_naive_overhead_mbps": 0.59,
+        "text_area_pct": 5.4
+      }
+    },
+    "static_reading": {
+      "rdp_avc444v2": {
+        "full_psnr_db": 33.04,
+        "text_psnr_db": 33.04,
+        "text_ssim": 0.9808,
+        "bitrate_mbps": 6.81,
+        "primary_mbps": 5.33,
+        "chroma_stream_mbps": 1.49,
+        "encode_ms_per_frame": 5.71
+      },
+      "krdp_h264_420": {
+        "full_psnr_db": 29.26,
+        "text_psnr_db": 29.26,
+        "text_ssim": 0.9685,
+        "bitrate_mbps": 5.33,
+        "encode_ms_per_frame": 2.92
+      },
+      "sunshine_hevc_420": {
+        "full_psnr_db": 29.33,
+        "text_psnr_db": 29.33,
+        "text_ssim": 0.9688,
+        "bitrate_mbps": 6.41,
+        "encode_ms_per_frame": 2.88
+      },
+      "kagami_hevc_st444": {
+        "full_psnr_db": 43.36,
+        "text_psnr_db": 43.36,
+        "text_ssim": 0.9985,
+        "bitrate_mbps": 0.11,
+        "st444_overhead_mbps": 0.0,
+        "st444_naive_overhead_mbps": 0.0,
+        "text_area_pct": 100.0
+      },
+      "kagami_av1_420": {
+        "full_psnr_db": 29.0,
+        "text_psnr_db": 29.0,
+        "text_ssim": 0.9649,
+        "bitrate_mbps": 3.43,
+        "encode_ms_per_frame": 2.77
+      },
+      "kagami_av1_st444": {
+        "full_psnr_db": 43.02,
+        "text_psnr_db": 43.02,
+        "text_ssim": 0.9983,
+        "bitrate_mbps": 0.06,
+        "st444_overhead_mbps": 0.0,
+        "st444_naive_overhead_mbps": 0.0,
+        "text_area_pct": 100.0
       }
     }
   },
   "cli_benchmarks": {
-    "--bench-st444": "=== Kagami ST-444 + VA-API 32-Region Hardware ROI Benchmark (1920x1080) ===\nContent Classifier : 1.78 ms | text_tiles=191 (37.5% screen) | merged_roi_boxes=11\nST-444 Chroma Pack : 5.81 ms | payload=156.7 KiB (25.9x vs raw 4:4:4 chroma)\nText-Region PSNR   : YUV 4:2:0 ceiling = 25.08 dB  vs  ST-444 4:4:4 = 60.43 dB (+35.35 dB)\nSilicon hevc_vaapi : no-ROI 4.79 ms/frame (35.3 KiB/f) | 32-ROI 4.32 ms/frame (39.7 KiB/f)\nSilicon av1_vaapi  : no-ROI 7.53 ms/frame (25.5 KiB/f) | 32-ROI 7.13 ms/frame (27.5 KiB/f)\n",
-    "--bench-dmabuf": "=== Kagami Embedded wlroots-0.20 Zero-Copy DMA-BUF vs CPU-Copy Benchmark ===\nResolution   Codec         CPU-Copy (ms)   DMA-BUF (ms)      Speedup\n\u001b[2m2027-01-01T16:13:36.508091Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mkagami_host::compositor\u001b[0m\u001b[2m:\u001b[0m Embedded wlroots-0.20 headless compositor started \u001b[3msock\u001b[0m\u001b[2m=\u001b[0mwayland-0 \u001b[3mw\u001b[0m\u001b[2m=\u001b[0m1920 \u001b[3mh\u001b[0m\u001b[2m=\u001b[0m1080 \u001b[3mcname\u001b[0m\u001b[2m=\u001b[0m\"hevc_vaapi\"\n1920x1080    hevc_vaapi             5.57           3.49        1.60x  (frames=30, dmabuf=true)\n\u001b[2m2027-01-01T16:13:36.979555Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mkagami_host::compositor\u001b[0m\u001b[2m:\u001b[0m Embedded wlroots-0.20 headless compositor started \u001b[3msock\u001b[0m\u001b[2m=\u001b[0mwayland-0 \u001b[3mw\u001b[0m\u001b[2m=\u001b[0m1920 \u001b[3mh\u001b[0m\u001b[2m=\u001b[0m1080 \u001b[3mcname\u001b[0m\u001b[2m=\u001b[0m\"av1_vaapi\"\n1920x1080    av1_vaapi              8.90           7.29        1.22x  (frames=30, dmabuf=true)\n\u001b[2m2027-01-01T16:13:37.520202Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mkagami_host::compositor\u001b[0m\u001b[2m:\u001b[0m Embedded wlroots-0.20 headless compositor started \u001b[3msock\u001b[0m\u001b[2m=\u001b[0mwayland-0 \u001b[3mw\u001b[0m\u001b[2m=\u001b[0m2560 \u001b[3mh\u001b[0m\u001b[2m=\u001b[0m1440 \u001b[3mcname\u001b[0m\u001b[2m=\u001b[0m\"hevc_vaapi\"\n2560x1440    hevc_vaapi             9.20           5.80        1.59x  (frames=30, dmabuf=true)\n\u001b[2m2027-01-01T16:13:38.182946Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mkagami_host::compositor\u001b[0m\u001b[2m:\u001b[0m Embedded wlroots-0.20 headless compositor started \u001b[3msock\u001b[0m\u001b[2m=\u001b[0mwayland-0 \u001b[3mw\u001b[0m\u001b[2m=\u001b[0m2560 \u001b[3mh\u001b[0m\u001b[2m=\u001b[0m1440 \u001b[3mcname\u001b[0m\u001b[2m=\u001b[0m\"av1_vaapi\"\n2560x1440    av1_vaapi             13.79          10.76        1.28x  (frames=30, dmabuf=true)\n",
-    "--bench-fec": "=== Kagami v0.3 Reed-Solomon GF(2^8) FEC vs NACK Benchmark ===\nFrame size: 64 KiB, max shard: 1100 B, trials/scenario: 120\nLoss%      FEC%       Enc (MB/s)     Dec (MB/s)     FEC Recovery   NACK Extra RTT  \n1%         10%        333.0          1492.2         100.0%         57/120 frames\n5%         18%        187.2          435.6          100.0%         116/120 frames\n10%        25%        140.2          262.0          100.0%         120/120 frames\n",
+    "--bench-st444": "=== Kagami ST-444 + VA-API 32-Region Hardware ROI Benchmark (1920x1080) ===\nContent Classifier : 2.09 ms | text_tiles=191 (37.5% screen) | merged_roi_boxes=11\nST-444 Chroma Pack : 6.04 ms | payload=156.7 KiB (25.9x vs raw 4:4:4 chroma)\nText-Region PSNR   : YUV 4:2:0 ceiling = 25.08 dB  vs  ST-444 4:4:4 = 60.43 dB (+35.35 dB)\nSilicon hevc_vaapi : no-ROI 5.18 ms/frame (35.3 KiB/f) | 32-ROI 4.09 ms/frame (39.7 KiB/f)\nSilicon av1_vaapi  : no-ROI 8.32 ms/frame (25.5 KiB/f) | 32-ROI 8.45 ms/frame (27.5 KiB/f)\n",
+    "--bench-dmabuf": "=== Kagami Embedded wlroots-0.20 Zero-Copy DMA-BUF vs CPU-Copy Benchmark ===\nResolution   Codec         CPU-Copy (ms)   DMA-BUF (ms)      Speedup\n\u001b[2m2027-01-01T16:47:15.672556Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mkagami_host::compositor\u001b[0m\u001b[2m:\u001b[0m Embedded wlroots-0.20 headless compositor started \u001b[3msock\u001b[0m\u001b[2m=\u001b[0mwayland-0 \u001b[3mw\u001b[0m\u001b[2m=\u001b[0m1920 \u001b[3mh\u001b[0m\u001b[2m=\u001b[0m1080 \u001b[3mcname\u001b[0m\u001b[2m=\u001b[0m\"hevc_vaapi\"\n1920x1080    hevc_vaapi             5.05           3.63        1.39x  (frames=30, dmabuf=true)\n\u001b[2m2027-01-01T16:47:16.149662Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mkagami_host::compositor\u001b[0m\u001b[2m:\u001b[0m Embedded wlroots-0.20 headless compositor started \u001b[3msock\u001b[0m\u001b[2m=\u001b[0mwayland-0 \u001b[3mw\u001b[0m\u001b[2m=\u001b[0m1920 \u001b[3mh\u001b[0m\u001b[2m=\u001b[0m1080 \u001b[3mcname\u001b[0m\u001b[2m=\u001b[0m\"av1_vaapi\"\n1920x1080    av1_vaapi              9.04           7.03        1.29x  (frames=30, dmabuf=true)\n\u001b[2m2027-01-01T16:47:16.687759Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mkagami_host::compositor\u001b[0m\u001b[2m:\u001b[0m Embedded wlroots-0.20 headless compositor started \u001b[3msock\u001b[0m\u001b[2m=\u001b[0mwayland-0 \u001b[3mw\u001b[0m\u001b[2m=\u001b[0m2560 \u001b[3mh\u001b[0m\u001b[2m=\u001b[0m1440 \u001b[3mcname\u001b[0m\u001b[2m=\u001b[0m\"hevc_vaapi\"\n2560x1440    hevc_vaapi             9.24           5.99        1.54x  (frames=30, dmabuf=true)\n\u001b[2m2027-01-01T16:47:17.346175Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mkagami_host::compositor\u001b[0m\u001b[2m:\u001b[0m Embedded wlroots-0.20 headless compositor started \u001b[3msock\u001b[0m\u001b[2m=\u001b[0mwayland-0 \u001b[3mw\u001b[0m\u001b[2m=\u001b[0m2560 \u001b[3mh\u001b[0m\u001b[2m=\u001b[0m1440 \u001b[3mcname\u001b[0m\u001b[2m=\u001b[0m\"av1_vaapi\"\n2560x1440    av1_vaapi             13.54          10.89        1.24x  (frames=30, dmabuf=true)\n",
+    "--bench-fec": "=== Kagami v0.3 Reed-Solomon GF(2^8) FEC vs NACK Benchmark ===\nFrame size: 64 KiB, max shard: 1100 B, trials/scenario: 120\nLoss%      FEC%       Enc (MB/s)     Dec (MB/s)     FEC Recovery   NACK Extra RTT  \n1%         10%        330.7          1438.2         100.0%         57/120 frames\n5%         18%        184.7          433.4          100.0%         116/120 frames\n10%        25%        136.5          252.8          100.0%         120/120 frames\n",
     "--bench-transport": "=== Kagami Cross-Layer QUIC Transport Ablation (60fps, 36 KiB/frame, RTT=6.0ms, 600 frames/run) ===\nChannel                    Mode                   P50ms   P95ms   P99ms    Stall%      FEC%\nClean LAN (0%)             TCP/Reliable (RDP)       3.7     4.4     4.5      0.0%      0.0%\n                           UDP+PLI (No FEC)         3.7     4.4     4.5      0.0%      0.0%\n                           Fixed-15% RS-FEC         4.1     4.8     4.9      0.0%     15.0%\n                           Kagami Cross-Layer       3.7     4.4     4.5      0.0%      0.0%\nMild Random (2%, Lb=1.2)   TCP/Reliable (RDP)      10.3    41.5    57.0     45.7%      0.0%\n                           UDP+PLI (No FEC)        14.9    21.0    21.1     83.3%      0.0%\n                           Fixed-15% RS-FEC         4.1     4.8     4.9      0.0%     15.0%\n                           Kagami Cross-Layer       4.1     4.8     4.9      0.0%     10.4%\nWi-Fi Burst (5%, Lb=3.0)   TCP/Reliable (RDP)      69.2   153.1   172.2     50.0%      0.0%\n                           UDP+PLI (No FEC)        15.0    20.9    21.1     87.3%      0.0%\n                           Fixed-15% RS-FEC         4.3    13.2    13.9      9.3%     15.0%\n                           Kagami Cross-Layer       4.2     4.9    12.4      0.8%     28.2%\nHeavy Burst (10%, Lb=4.0)  TCP/Reliable (RDP)     175.7   184.3   184.4     64.8%      0.0%\n                           UDP+PLI (No FEC)        14.8    20.9    21.1     94.2%      0.0%\n                           Fixed-15% RS-FEC         4.4    13.7    14.0     25.3%     15.0%\n                           Kagami Cross-Layer       4.2    12.1    12.6      2.3%     37.5%\n"
   }
 }

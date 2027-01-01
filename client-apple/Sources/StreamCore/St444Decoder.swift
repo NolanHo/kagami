@@ -26,12 +26,21 @@ public struct St444OverlayFrame: Sendable {
   public let fullWidth: Int
   public let fullHeight: Int
   public let resetMask: Bool
+  /// Optional vertical scroll shift in pixels (positive = scrolled up) for GPU chroma reuse.
+  public let scrollDy: Int
   public let tiles: [St444DecodedTile]
 
-  public init(fullWidth: Int, fullHeight: Int, resetMask: Bool, tiles: [St444DecodedTile]) {
+  public init(
+    fullWidth: Int,
+    fullHeight: Int,
+    resetMask: Bool,
+    scrollDy: Int = 0,
+    tiles: [St444DecodedTile]
+  ) {
     self.fullWidth = fullWidth
     self.fullHeight = fullHeight
     self.resetMask = resetMask
+    self.scrollDy = scrollDy
     self.tiles = tiles
   }
 }
@@ -47,12 +56,21 @@ public enum St444Decoder {
     let bytes = [UInt8](payload)
     guard bytes.count >= 4 else { return nil }
     let tileCount = Int((UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
-    let resetMask = (bytes[2] & 0x01) != 0
-    guard tileCount > 0 && tileCount <= 1024 else { return nil }
+    let flags = bytes[2]
+    let resetMask = (flags & 0x01) != 0
+    let hasScroll = (flags & 0x02) != 0
+    var offset = 4
+    var scrollDy = 0
+    if hasScroll {
+      guard bytes.count >= 6 else { return nil }
+      let rawU16 = (UInt16(bytes[4]) << 8) | UInt16(bytes[5])
+      scrollDy = Int(Int16(bitPattern: rawU16))
+      offset = 6
+    }
+    guard tileCount <= 1024 && (tileCount > 0 || hasScroll) else { return nil }
 
     var tiles: [St444DecodedTile] = []
     tiles.reserveCapacity(tileCount)
-    var offset = 4
 
     for _ in 0..<tileCount {
       guard offset + 12 <= bytes.count else { break }
@@ -67,7 +85,7 @@ public enum St444Decoder {
         | Int(bytes[offset + 11])
       offset += 12
 
-      guard w > 0, h > 0, w <= 64, h <= 64,
+      guard w > 0, h > 0, w <= 64, h <= 256,
         x + w <= fullWidth, y + h <= fullHeight,
         encLen > 0, offset + encLen <= bytes.count
       else {
@@ -81,11 +99,12 @@ public enum St444Decoder {
       tiles.append(St444DecodedTile(x: x, y: y, width: w, height: h, cbCrBytes: cbCr))
     }
 
-    guard !tiles.isEmpty else { return nil }
+    guard !tiles.isEmpty || hasScroll else { return nil }
     return St444OverlayFrame(
       fullWidth: fullWidth,
       fullHeight: fullHeight,
       resetMask: resetMask,
+      scrollDy: scrollDy,
       tiles: tiles
     )
   }

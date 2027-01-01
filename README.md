@@ -13,8 +13,8 @@ Existing remote tools optimize for the wrong extremes:
 **Kagami** turns remote Linux apps and games into **first-class local Cloud Apps（云 App）**:
 1. **Native Cloud App Lifecycle (`kagami-host`)**: Runs silently via `systemd --user` + linger with **0% GPU usage when idle**. Clicking any Cloud App in the macOS Console spins up an isolated headless Wayland compositor (`labwc -S` + XWayland) on the host GPU render node with live dynamic output resize (`wlr-randr`), dedicated zero-contention Wayland input thread, and **native auto-close** — clicking "Quit" inside the projected app immediately shuts down the remote sandbox (0% GPU) and closes the local macOS window automatically.
 2. **Washi & Ink Native macOS Console + Auto-Hide Floating Control Dock**: Calm Japanese-minimalist macOS client featuring live cached desktop/app thumbnails, one-click **Window / Full-Screen Launch**, **single-cursor mode** for KDE desktops (zero double-cursor ghosting), **bidirectional macOS ↔ KDE Klipper clipboard sync** with native `⌘C/⌘V/⌘F/⌘S/⌘W/⌘T` → `Ctrl` mapping, silky trackpad & wheel scrolling, and exponential-backoff **auto-reconnect + sleep/wake recovery**.
-3. **ST-444 Selective 4:4:4 Chroma-Boost + 32-Region VA-API Hardware ROI**: Classifies `64×64` dirty tiles into `ActiveTextUi` vs. `NaturalMotion`, drives AMD/Intel VCN hardware `VAEncMiscParameterTypeROI` ($\Delta\text{QP} \approx -14$) via direct `libva + libavcodec`, and transmits QOI-compressed BT.709 `(Cb, Cr)` chroma *exclusively* for active text tiles fused in a single-pass Apple Metal fragment shader (`+13.5` to `+19.8 dB` text PSNR over 4:2:0 streamers even while scrolling at 60/120 fps).
-4. **Embedded `wlroots-0.20` Multi-Plane DCC Zero-Copy DMA-BUF + Rootless Multi-Window Atlas**: Imports GPU VRAM buffers directly via `DRM_PRIME_2` (`1.59×` faster host encode at `2560×1440`, `5.80 ms`), intercepts `wp_cursor_shape_v1` for **0 ms 120 Hz local hardware cursors**, and projects `xdg_toplevel` windows as independent native macOS `NSWindow`s from a single hardware encode/decode stream.
+3. **Scroll-Aware ST-444 Selective 4:4:4 Chroma-Boost + 32-Region VA-API Hardware ROI + Zero-Bandwidth Static Skip**: Classifies `64×64` dirty tiles into `ActiveTextUi` vs. `NaturalMotion`, drives AMD/Intel VCN hardware `VAEncMiscParameterTypeROI` ($\Delta\text{QP} \approx -14$) via direct `libva + libavcodec`, reuses scrolled chroma in GPU VRAM (`MTLBlitCommandEncoder`, cutting 720 px/s IDE scrolling chroma traffic **`83.9×`** to `3.18 Mbps`), and skips unchanged static frames (`0.06–0.11 Mbps` idle reading — **`58×–114×`** lower than Sunshine & RDP AVC444v2) while boosting UI text PSNR **`+13.7` to `+19.8 dB`** over 4:2:0 streamers at **`2.2×–3.7×` lower total bitrate** than Dual-Stream Microsoft RDP `AVC444v2`.
+4. **Embedded `wlroots-0.20` Multi-Plane DCC Zero-Copy DMA-BUF + Rootless Multi-Window Atlas**: Imports GPU VRAM buffers directly via `DRM_PRIME_2` (`1.54×` faster host encode at `2560×1440`, `5.99 ms`), intercepts `wp_cursor_shape_v1` for **0 ms 120 Hz local hardware cursors**, and projects `xdg_toplevel` windows as independent native macOS `NSWindow`s from a single hardware encode/decode stream.
 5. **Cross-Layer Frame-Semantic QUIC + Gilbert-Elliott Adaptive RS-FEC + VSync PLL**: Online 2-state Markov burst-loss estimation jointly splits `mini-GCC` bandwidth between video and Cauchy `GF(2^8)` RS-FEC over RFC 9221 Datagrams (`0%` overhead on clean LAN; `11.6×` fewer stalls than static 15% FEC under 5% Wi-Fi bursts), while `CVDisplayLink` phase feedback locks host capture `~2.0 ms` ahead of macOS 120 Hz ProMotion VSync.
 6. **Hardware AV1 Screen Content Coding (`palette-mode` + `allow-intrabc`) + HEVC + Isolated Opus Audio (`0x11`)**: Full end-to-end AMD VCN 4.0 ↔ Apple Silicon VideoToolbox AV1 & HEVC hardware acceleration (`1.56 ms` AV1 decode, `3.33 ms` QUIC RTT) with isolated stereo 48 kHz 20 ms PipeWire Opus audio.
 7. **Independent Input Lock & Telemetry HUD**:
@@ -61,6 +61,7 @@ kagami/
 │       ├── audio.rs               # Isolated PipeWire stereo sink + system monitor Opus encoder
 │       ├── portal.rs              # Live KDE Plasma XDG Portal (cursor_mode=1 0ms cursor)
 │       ├── protocol.rs            # kagami/1 wire framing (AV1, ST-444, CursorShape, Rootless)
+│       ├── qa_suite.rs            # Zero-human 8-scenario full-stack QUIC E2E QA harness
 │       ├── cert.rs                # Persistent ECDSA P-256 TLS identity + SHA-256 fingerprint
 │       └── test_source.rs         # Built-in Visual Novel & Strategy Grid diagnostic generator
 └── client-apple/                  # Pure SwiftPM Apple Cloud App client (zero external deps)
@@ -87,6 +88,7 @@ cargo build --release
 ./target/release/kagami-host --bench-dmabuf
 ./target/release/kagami-host --bench-transport
 ./target/release/kagami-host --bench-fec
+./target/release/kagami-host --qa-suite     # Verify all 8 live QUIC E2E invariants (~7.3s)
 ./target/release/kagami-host --bind 0.0.0.0:48910 --codec hevc
 ```
 

@@ -579,6 +579,7 @@ impl MediaPipeline {
                 let mut classifier = ContentClassifier::new();
                 let mut last_bitrate = bitrate_flag.load(Ordering::Relaxed);
                 let mut reset_st444_mask = true;
+                let mut last_encoded_at = Instant::now() - Duration::from_secs(2);
 
                 let mut encode_one = |raw: &[u8], w: u32, h: u32, is_rgbx: bool| {
                     if w != enc.width() || h != enc.height() {
@@ -625,6 +626,17 @@ impl MediaPipeline {
                     } else {
                         None
                     };
+
+                    // Amazon DCV / AnyDesk DeskRT-style Zero-Bandwidth Static Frame Skip:
+                    // When zero pixels changed and no IDR is requested, skip hardware re-encoding
+                    // (dropping idle bandwidth to ~0 Mbps) while preserving a 1 Hz keepalive frame.
+                    if !want_idr
+                        && analysis.as_ref().is_some_and(|a| a.is_frame_static)
+                        && last_encoded_at.elapsed() < Duration::from_millis(950)
+                    {
+                        return;
+                    }
+
                     let rois = if roi_on {
                         analysis
                             .as_ref()
@@ -636,6 +648,7 @@ impl MediaPipeline {
 
                     match enc.encode_cpu(raw, w * 4, is_rgbx, rois, want_idr) {
                         Ok(Some(encoded)) => {
+                            last_encoded_at = Instant::now();
                             let enc_us = t0.elapsed().as_micros().min(250_000) as u32;
                             let flags = (if encoded.is_keyframe {
                                 FLAG_KEYFRAME
@@ -658,11 +671,11 @@ impl MediaPipeline {
                             };
                             let _ = frame_tx.try_send(pkt);
 
-                            // Emit compact ST-444 Selective 4:4:4 Chroma-Boost packet ONLY for
-                            // active UI/text tiles so scrolling & animated text stays 4:4:4 sharp!
+                            // Emit compact Scroll-Aware ST-444 Selective 4:4:4 Chroma-Boost packet
+                            // ONLY for newly exposed or mutated UI/text tiles (GPU blit shifts scrolled tiles).
                             if st444_on {
                                 if let Some(a) = &analysis {
-                                    if !a.text_tiles.is_empty() {
+                                    if !a.text_tiles.is_empty() || a.scroll_dy != 0 {
                                         let t_st = Instant::now();
                                         if let Some((st_payload, _cnt)) = encode_st444_packet(
                                             raw,
@@ -670,6 +683,7 @@ impl MediaPipeline {
                                             is_rgbx,
                                             &a.text_tiles,
                                             reset_st444_mask,
+                                            a.scroll_dy,
                                         ) {
                                             reset_st444_mask = false;
                                             let st_pkt = VideoFramePacket {
