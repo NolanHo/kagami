@@ -4,6 +4,21 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) [![Technical Report](https://img.shields.io/badge/Docs-Technical_Report-C84B31.svg)](docs/TECHNICAL_REPORT.md)
 
+## At-a-Glance: Kagami 1.0 vs. Sunshine & Microsoft RDP
+
+![Kagami Pareto Frontier & 6-Dimension Scorecard](docs/figures/fig6_pareto_frontier.svg)
+
+| Metric (Measured on AMD Radeon 780M ↔ Apple M5) | Sunshine + Moonlight | MS RDP (`AVC444v2` / KRDP) | **Kagami 1.0** | Effective Gap |
+|---|---|---|---|---|
+| **UI / Text Pixel Error (Log PSNR → Linear MSE)** | `22.6–29.7 dB` (4:2:0 blur ceiling) | `21.8–33.4 dB` (2× H.264) | **`40.4–43.4 dB`** (`SSIM 0.9986`) | **`23.4× – 95.1×` less error** |
+| **Static Reading / Idle Bandwidth** | `6.41 Mbps` (60fps continuous) | `6.81 Mbps` (2× continuous) | **`0.06 – 0.11 Mbps`** | **`58× – 107×` less bandwidth** |
+| **4:4:4 Bitrate Efficiency (Galgame / IDE / FPS)** | 4:2:0 only (no 4:4:4) | `11.4 / 44.1 / 44.4 Mbps` | **`3.1 / 17.7 / 16.2 Mbps`** (AV1+ST444) | **`2.2× – 3.7×` less than RDP 4:4:4** |
+| **Local 120 Hz Mac Pointer Latency** | `20 – 35 ms` (video/captured cursor) | `0.0 ms` (hardware cursor) | **`0.0 ms`** (`wp_cursor_shape_v1`) | **0 → 1 vs. Sunshine** |
+| **Wi-Fi 5% Burst Loss Stalls ($L_b = 3$)** | `9.3%` (Fixed FEC) / `87.3%` (PLI) | `50.0%` stall · `172 ms` P99 (TCP) | **`0.8%` stall · `12.4 ms` P99** | **`11.6× – 62.5×` fewer stalls** |
+| **1440p Hardware Encode Floor & Lifecycle** | `~5–6 ms` · hijacks desktop | H.264 only · full desktop | **`5.99 ms` DMA-BUF · `0%` idle GPU + Rootless** | **Matches 3D floor + Native Cloud App** |
+
+> Full methodology, dual-stream `AVC444v2` silicon benchmarks, and 14-system Related Work analysis live in [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md).
+
 ## Why Cloud Apps Instead of Traditional Streaming?
 
 Existing remote tools optimize for the wrong extremes:

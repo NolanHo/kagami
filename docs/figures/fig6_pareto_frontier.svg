@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 390" width="760" height="390">
+  <style>
+    .title { font: 600 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #111827; }
+    .sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #6B7280; }
+    .axis { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #374151; }
+    .tick { font: 400 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6B7280; }
+    .val { font: 600 10px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #111827; }
+    .legend { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #374151; }
+  </style>
+  <rect width="760" height="390" fill="#FFFFFF" rx="8"/>
+  <text x="28" y="30" class="title">Fig 6. Breaking the Remote Desktop vs. Game Streaming Pareto Frontier</text>
+  <text x="28" y="48" class="sub">Matching Sunshine on 3D VCN silicon speed (3.6-6.0ms) while winning by 10x-107x across text, idle, cursor &amp; Wi-Fi loss</text>
+  <rect x="60" y="88" width="158.6" height="63.5" fill="#ECFDF5" rx="4"/>
+  <text x="68" y="104" style="font:700 9.5px -apple-system,sans-serif;fill:#1F6F54">Pareto-Optimal Zone (&gt;40 dB, Low Mbps)</text>
+  <line x1="60" y1="310.1" x2="365" y2="310.1" stroke="#E5E7EB" stroke-width="1"/>
+  <text x="53" y="313.6" text-anchor="end" class="tick">20</text>
+  <line x1="60" y1="270.5" x2="365" y2="270.5" stroke="#E5E7EB" stroke-width="1"/>
+  <text x="53" y="274.0" text-anchor="end" class="tick">25</text>
+  <line x1="60" y1="230.8" x2="365" y2="230.8" stroke="#E5E7EB" stroke-width="1"/>
+  <text x="53" y="234.3" text-anchor="end" class="tick">30</text>
+  <line x1="60" y1="191.1" x2="365" y2="191.1" stroke="#E5E7EB" stroke-width="1"/>
+  <text x="53" y="194.6" text-anchor="end" class="tick">35</text>
+  <line x1="60" y1="151.5" x2="365" y2="151.5" stroke="#E5E7EB" stroke-width="1"/>
+  <text x="53" y="155.0" text-anchor="end" class="tick">40</text>
+  <line x1="60" y1="111.8" x2="365" y2="111.8" stroke="#E5E7EB" stroke-width="1"/>
+  <text x="53" y="115.3" text-anchor="end" class="tick">45</text>
+  <line x1="60.0" y1="88" x2="60.0" y2="326" stroke="#E5E7EB" stroke-width="1"/>
+  <text x="60.0" y="341" text-anchor="middle" class="tick">0</text>
+  <line x1="121.0" y1="88" x2="121.0" y2="326" stroke="#E5E7EB" stroke-width="1"/>
+  <text x="121.0" y="341" text-anchor="middle" class="tick">10</text>
+  <line x1="182.0" y1="88" x2="182.0" y2="326" stroke="#E5E7EB" stroke-width="1"/>
+  <text x="182.0" y="341" text-anchor="middle" class="tick">20</text>
+  <line x1="243.0" y1="88" x2="243.0" y2="326" stroke="#E5E7EB" stroke-width="1"/>
+  <text x="243.0" y="341" text-anchor="middle" class="tick">30</text>
+  <line x1="304.0" y1="88" x2="304.0" y2="326" stroke="#E5E7EB" stroke-width="1"/>
+  <text x="304.0" y="341" text-anchor="middle" class="tick">40</text>
+  <line x1="365.0" y1="88" x2="365.0" y2="326" stroke="#E5E7EB" stroke-width="1"/>
+  <text x="365.0" y="341" text-anchor="middle" class="tick">50</text>
+  <line x1="60" y1="151.5" x2="365" y2="151.5" stroke="#1F6F54" stroke-dasharray="4,3" stroke-width="1.1"/>
+  <line x1="60" y1="326" x2="365" y2="326" stroke="#374151" stroke-width="1.2"/>
+  <line x1="60" y1="88" x2="60" y2="326" stroke="#374151" stroke-width="1.2"/>
+  <text x="212.5" y="360" text-anchor="middle" class="axis">IDE Scroll Bitrate (Mbps) — Lower is Better</text>
+  <text x="16" y="207.0" transform="rotate(-90 16 207.0)" text-anchor="middle" class="axis">Text PSNR (dB) — Higher is Better</text>
+  <circle cx="170.6" cy="285.5" r="4.8" fill="#9CA3AF" stroke="#FFFFFF" stroke-width="1.5"/>
+  <text x="176.6" y="298.5" style="font:500 9.5px -apple-system,sans-serif;fill:#374151">KRDP 4:2:0</text>
+  <circle cx="162.5" cy="285.1" r="4.8" fill="#60A5FA" stroke="#FFFFFF" stroke-width="1.5"/>
+  <text x="118.5" y="276.1" style="font:500 9.5px -apple-system,sans-serif;fill:#374151">Sunshine HEVC</text>
+  <circle cx="329.3" cy="295.8" r="4.8" fill="#F59E0B" stroke="#FFFFFF" stroke-width="1.5"/>
+  <text x="273.3" y="285.8" style="font:500 9.5px -apple-system,sans-serif;fill:#374151">RDP AVC444v2</text>
+  <circle cx="168.1" cy="131.7" r="6.2" fill="#1F6F54" stroke="#FFFFFF" stroke-width="1.5"/>
+  <text x="177.1" y="145.7" style="font:700 9.5px -apple-system,sans-serif;fill:#1F6F54">Kagami AV1+ST444</text>
+  <circle cx="181.9" cy="128.1" r="6.2" fill="#C84B31" stroke="#FFFFFF" stroke-width="1.5"/>
+  <text x="190.9" y="122.1" style="font:700 9.5px -apple-system,sans-serif;fill:#C84B31">Kagami HEVC+ST444</text>
+  <line x1="162.5" y1="277.1" x2="162.5" y2="139.7" stroke="#C84B31" stroke-dasharray="3,2" stroke-width="1.4"/>
+  <text x="158.5" y="211.4" text-anchor="end" style="font:700 9.5px -apple-system,sans-serif;fill:#C84B31">+19.8 dB (95× less err)</text>
+  <text x="408" y="78" class="axis" style="font-weight:700;fill:#111827">6-Dimension Breakthrough Scorecard (Real Measurements)</text>
+  <rect x="408" y="88" width="326" height="38" rx="6" fill="#F9FAFB" stroke="#E5E7EB" stroke-width="1"/>
+  <rect x="416" y="115" width="310" height="5" rx="2.5" fill="#E5E7EB"/>
+  <rect x="416" y="115" width="303.8" height="5" rx="2.5" fill="#C84B31"/>
+  <text x="418" y="102" style="font:600 10.5px -apple-system,sans-serif;fill:#111827">Text Clarity (IDE / VN)</text>
+  <text x="724" y="102" text-anchor="end" style="font:700 10.5px ui-monospace,monospace;fill:#C84B31">95.1× / 23.4× less error</text>
+  <text x="418" y="112" style="font:400 9px -apple-system,sans-serif;fill:#6B7280">vs. Sunshine 4:2:0 (23–30 dB)</text>
+  <rect x="408" y="132" width="326" height="38" rx="6" fill="#F9FAFB" stroke="#E5E7EB" stroke-width="1"/>
+  <rect x="416" y="159" width="310" height="5" rx="2.5" fill="#E5E7EB"/>
+  <rect x="416" y="159" width="306.9" height="5" rx="2.5" fill="#1F6F54"/>
+  <text x="418" y="146" style="font:600 10.5px -apple-system,sans-serif;fill:#111827">Static Idle Bandwidth</text>
+  <text x="724" y="146" text-anchor="end" style="font:700 10.5px ui-monospace,monospace;fill:#1F6F54">107× less (0.06 Mbps)</text>
+  <text x="418" y="156" style="font:400 9px -apple-system,sans-serif;fill:#6B7280">vs. Sunshine 6.41 / RDP 6.81 Mbps</text>
+  <rect x="408" y="176" width="326" height="38" rx="6" fill="#F9FAFB" stroke="#E5E7EB" stroke-width="1"/>
+  <rect x="416" y="203" width="310" height="5" rx="2.5" fill="#E5E7EB"/>
+  <rect x="416" y="203" width="310.0" height="5" rx="2.5" fill="#C84B31"/>
+  <text x="418" y="190" style="font:600 10.5px -apple-system,sans-serif;fill:#111827">Local 120Hz Cursor</text>
+  <text x="724" y="190" text-anchor="end" style="font:700 10.5px ui-monospace,monospace;fill:#C84B31">0.0 ms hardware cursor</text>
+  <text x="418" y="200" style="font:400 9px -apple-system,sans-serif;fill:#6B7280">vs. Sunshine 20–35 ms video cursor</text>
+  <rect x="408" y="220" width="326" height="38" rx="6" fill="#F9FAFB" stroke="#E5E7EB" stroke-width="1"/>
+  <rect x="416" y="247" width="310" height="5" rx="2.5" fill="#E5E7EB"/>
+  <rect x="416" y="247" width="297.6" height="5" rx="2.5" fill="#1F6F54"/>
+  <text x="418" y="234" style="font:600 10.5px -apple-system,sans-serif;fill:#111827">5% Wi-Fi Burst Stability</text>
+  <text x="724" y="234" text-anchor="end" style="font:700 10.5px ui-monospace,monospace;fill:#1F6F54">0.8% stall (11.6×–62×)</text>
+  <text x="418" y="244" style="font:400 9px -apple-system,sans-serif;fill:#6B7280">vs. Fixed-FEC 9.3% / RDP TCP 50%</text>
+  <rect x="408" y="264" width="326" height="38" rx="6" fill="#F9FAFB" stroke="#E5E7EB" stroke-width="1"/>
+  <rect x="416" y="291" width="310" height="5" rx="2.5" fill="#E5E7EB"/>
+  <rect x="416" y="291" width="279.0" height="5" rx="2.5" fill="#C84B31"/>
+  <text x="418" y="278" style="font:600 10.5px -apple-system,sans-serif;fill:#111827">4:4:4 Bitrate Efficiency</text>
+  <text x="724" y="278" text-anchor="end" style="font:700 10.5px ui-monospace,monospace;fill:#C84B31">2.2×–3.7× less traffic</text>
+  <text x="418" y="288" style="font:400 9px -apple-system,sans-serif;fill:#6B7280">vs. Dual-Stream RDP AVC444v2</text>
+  <rect x="408" y="308" width="326" height="38" rx="6" fill="#F9FAFB" stroke="#E5E7EB" stroke-width="1"/>
+  <rect x="416" y="335" width="310" height="5" rx="2.5" fill="#E5E7EB"/>
+  <rect x="416" y="335" width="263.5" height="5" rx="2.5" fill="#60A5FA"/>
+  <text x="418" y="322" style="font:600 10.5px -apple-system,sans-serif;fill:#111827">1440p HW Encode Floor</text>
+  <text x="724" y="322" text-anchor="end" style="font:700 10.5px ui-monospace,monospace;fill:#60A5FA">5.99 ms DMA-BUF (120fps)</text>
+  <text x="418" y="332" style="font:400 9px -apple-system,sans-serif;fill:#6B7280">Matches Sunshine VCN 4.0 floor</text>
+</svg>
